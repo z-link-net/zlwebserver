@@ -42,7 +42,7 @@ rate_limit 令牌桶的**接线层**（P1 修复：TokenBucketFilter 此前造�
 
 ## 7. 过滤器接口契约
 
-A 层过滤器采用 before/after 双阶段接口（`preHandle` / `postHandle`，参见 `AccessLogFilter` 与 [../api-alignment.md](../api-alignment.md) §4）；`ConnectionState` 预留 `FilterBefore` / `FilterAfter` 状态位。当前生产预检顺序（pipeline.zig `applyRequestGates`）：
+A 层过滤器采用 before/after 双阶段接口（`preHandle` / `postHandle`，参见 `AccessLogFilter` 与 [13-开发者接口与扩展契约](13-api-extension.md) §3）；`ConnectionState` 预留 `FilterBefore` / `FilterAfter` 状态位。当前生产预检顺序（pipeline.zig `applyRequestGates`）：
 
 ```
 firewall(403) → guard(429) → 路由/处理器

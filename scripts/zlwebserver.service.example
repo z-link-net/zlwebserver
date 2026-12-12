@@ -18,7 +18,7 @@
 
 [Unit]
 Description=ZLWebserver HTTP Server (ZLStack Userspace Data Plane)
-Documentation=file:///usr/local/share/doc/zlstack/ARCHITECTURE.md
+Documentation=file:///usr/local/share/doc/zlstack/CONFIG_REFERENCE.md
 Wants=network-online.target zlstack.service
 After=network-online.target zlstack.service
 # 启动风暴保护：配置/驱动错误时进程会 fail-closed 退出，避免无限重启。

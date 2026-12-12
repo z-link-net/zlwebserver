@@ -16,8 +16,8 @@
 
 | 旧写法（旧文档/旧 toml 常见） | 现状 | 迁移动作 |
 |------|------|----------|
-| `worker.max_conns_per_worker`（见 [../07_tuning.md](../07_tuning.md)） | 字段在**顶层** `max_conns_per_worker`，TOML 生效 | env `ZLWEBSERVER_MAX_CONNS_PER_WORKER` 优先；上限受 worker 容量和缓冲池 8192 约束（[18](18-performance-capacity.md) §2） |
-| `buffer_size` / `pool_size`（见 [../07_tuning.md](../07_tuning.md)） | 编译期常量 `BufferPool(4096, 8192)`，不可配 | 删除该配置项；容量按 [18](18-performance-capacity.md) §1 估算 |
+| `worker.max_conns_per_worker`（见 [18](18-performance-capacity.md) §5） | 字段在**顶层** `max_conns_per_worker`，TOML 生效 | env `ZLWEBSERVER_MAX_CONNS_PER_WORKER` 优先；上限受 worker 容量和缓冲池 8192 约束（[18](18-performance-capacity.md) §2） |
+| `buffer_size` / `pool_size`（见 [18](18-performance-capacity.md) §1） | 编译期常量 `BufferPool(4096, 8192)`，不可配 | 删除该配置项；容量按 [18](18-performance-capacity.md) §1 估算 |
 | `[logging] level = "debug"` | 解析器无 `logging` 分支 | 删除；日志级别是编译期 `std_options.log_level`（[main.zig](../../src/main.zig)） |
 | `driver = "user"`（toml 顶层） | 已支持，配置文件优先 | 保留/使用 toml `driver` 键；仅在未配置时兼容旧 `ZLWEBSERVER_DRIVER`（弃用告警） |
 | `enable_http3 = true` | 非 config 文件仅 env 赋值，无判定分支 | 改用编译期 `-Dhttp3` |

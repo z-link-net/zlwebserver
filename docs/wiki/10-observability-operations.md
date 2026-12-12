@@ -2,7 +2,7 @@
 
 状态：CURRENT（2026-12-11 源码核查）
 
-> 核对源：[filter/metrics.zig](../../src/filter/metrics.zig)、[observability/](../../src/observability/)、[core/trace.zig](../../src/core/trace.zig)、[main_lifecycle.zig](../../src/main_lifecycle.zig)。原运维详版：[../06_operations.md](../06_operations.md)。
+> 核对源：[filter/metrics.zig](../../src/filter/metrics.zig)、[observability/](../../src/observability/)、[core/trace.zig](../../src/core/trace.zig)、[main_lifecycle.zig](../../src/main_lifecycle.zig)。
 
 ## 1. 每秒自报告（定时器线程）
 
