@@ -54,5 +54,5 @@
 
 - 原设计文档（保留）：[../01_guide.md](../01_guide.md)、[../02_architecture.md](../02_architecture.md)、[../04_config.md](../04_config.md)、[../06_operations.md](../06_operations.md)、[../07_tuning.md](../07_tuning.md)、[../08_proxy_wiring_design.md](../08_proxy_wiring_design.md)
 - 接口对齐：[../api-alignment.md](../api-alignment.md)
-- 平台层（zlstack）压测与双机基准：[../../../zlstack/scripts/run_stepped_bench.sh](../../../zlstack/scripts/run_stepped_bench.sh)、[../../../zlstack/docs/dual-host-benchmark.md](../../../zlstack/docs/dual-host-benchmark.md)
+- 平台层（zlstack）压测与双机基准：[../../../zlstack/scripts/bench/http/run_stepped_bench.sh](../../../zlstack/scripts/bench/http/run_stepped_bench.sh)、[../../../zlstack/docs/dual-host-benchmark.md](../../../zlstack/docs/dual-host-benchmark.md)
 - 项目 README：[../../README.md](../../README.md)
