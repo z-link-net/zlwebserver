@@ -52,7 +52,9 @@
 
 ## 相关外部文档
 
-- 原设计文档（保留）：[../01_guide.md](../01_guide.md)、[../02_architecture.md](../02_architecture.md)、[../04_config.md](../04_config.md)、[../06_operations.md](../06_operations.md)、[../07_tuning.md](../07_tuning.md)、[../08_proxy_wiring_design.md](../08_proxy_wiring_design.md)
-- 接口对齐：[../api-alignment.md](../api-alignment.md)
-- 平台层（zlstack）压测与双机基准：[../../../zlstack/scripts/run_stepped_bench.sh](../../../zlstack/scripts/run_stepped_bench.sh)、[../../../zlstack/docs/dual-host-benchmark.md](../../../zlstack/docs/dual-host-benchmark.md)
+- 中文速览：[../overview.md](../overview.md)
+- 英文概览（English overview）：[../overview_en.md](../overview_en.md)
+- 原设计文档（保留）：[../08_proxy_wiring_design.md](../08_proxy_wiring_design.md)（代理/WS/gRPC 接线设计稿，TARGET）
+- 旧编号文档（`01_guide` / `02_architecture` / `04_config` / `06_operations` / `07_tuning` / `api-alignment` / `flow-request-pipeline` 中英共 14 篇）已移除：内容与 Wiki 重合且部分命令/模块已漂移，统一以本 Wiki 为唯一事实来源。
+- 平台层（zlstack）压测与双机基准：[../../../zlstack/scripts/bench/http/run_stepped_bench.sh](../../../zlstack/scripts/bench/http/run_stepped_bench.sh)、[../../../zlstack/docs/dual-host-benchmark.md](../../../zlstack/docs/dual-host-benchmark.md)
 - 项目 README：[../../README.md](../../README.md)

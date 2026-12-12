@@ -2,7 +2,7 @@
 
 状态：CURRENT（2026-12-11 源码核查）
 
-> 核对源：[filter/metrics.zig](../../src/filter/metrics.zig)、[observability/](../../src/observability/)、[core/trace.zig](../../src/core/trace.zig)、[main_lifecycle.zig](../../src/main_lifecycle.zig)。原运维详版：[../06_operations.md](../06_operations.md)。
+> 核对源：[filter/metrics.zig](../../src/filter/metrics.zig)、[observability/](../../src/observability/)、[core/trace.zig](../../src/core/trace.zig)、[main_lifecycle.zig](../../src/main_lifecycle.zig)。
 
 ## 1. 每秒自报告（定时器线程）
 
@@ -66,11 +66,11 @@ ZLWEBSERVER_WATCHDOG|streak={d}|active={d}|total={d}|rx={d}|tx={d}
 
 | 场景 | 命令 |
 |------|------|
-| 生产启动（zlstack/AF_XDP） | `bash start_webserver.sh`（内嵌绝对路径；启停细节亦见 `zlstack/scripts/start_af_xdp.sh`） |
+| 生产启动（zlstack/AF_XDP） | `bash start_webserver.sh`（内嵌绝对路径；启停细节亦见 `zlstack/scripts/ops/start_af_xdp.sh`） |
 | 本地快速起测 | `bash run_bench.sh`（设大页 + 单实例） |
 | 代理端到端自检 | `bash scripts/proxy_e2e_check.sh`（回源/精确路由不劫持/502/健康检查自愈/WS 透传/netem RTT/c=50 并发/多上游容灾，8 项） |
 | 模块基准 | `bash bench_af_xdp.sh` / `bash bench_tap_vs_xdp.sh` |
-| 阶梯压测（全链路） | `../zlstack/scripts/run_stepped_bench.sh` |
+| 阶梯压测（全链路） | `../zlstack/scripts/bench/http/run_stepped_bench.sh` |
 
 ## 8. 故障排查速查
 

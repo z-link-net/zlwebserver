@@ -2,7 +2,7 @@
 
 状态：CURRENT（2026-12-11 源码核查）
 
-> 核对源：[core/config.zig](../../src/core/config.zig)、[core/config_types.zig](../../src/core/config_types.zig)、[core/config_parse.zig](../../src/core/config_parse.zig)、[../../zlwebserver.toml](../../zlwebserver.toml)、[../../src/main.zig](../../src/main.zig) `applyEnvOverrides`。原详版：[../04_config.md](../04_config.md)。
+> 核对源：[core/config.zig](../../src/core/config.zig)、[core/config_types.zig](../../src/core/config_types.zig)、[core/config_parse.zig](../../src/core/config_parse.zig)、[../../zlwebserver.toml](../../zlwebserver.toml)、[../../src/main.zig](../../src/main.zig) `applyEnvOverrides`。
 
 ## 1. 配置文件加载
 
@@ -40,7 +40,7 @@
 
 ## 4. `[tuning]`（11 项，默认值 → toml 覆盖）
 
-`control_reap_budget`(4096→8192)、`control_accept_budget`(2048→32768)、`control_outgoing_budget`(2048→8192)、`control_busy_poll_interval`(8→4)、`profile_sample_rate`(128→0)、`zero_copy_tx`(false→按 toml)、`reap_batch_size`(256→1024)、`adaptive_spin_count`(64→64)、`shm_magazine_capacity`(512)、`shm_magazine_batch_refill`(256)、`h2_max_streams`(0→沿用编译期容量)。逐项语义见 [04-线程模型与调度](04-threading-scheduling.md) §9；调优方法论见 [../07_tuning.md](../07_tuning.md)。
+`control_reap_budget`(4096→8192)、`control_accept_budget`(2048→32768)、`control_outgoing_budget`(2048→8192)、`control_busy_poll_interval`(8→4)、`profile_sample_rate`(128→0)、`zero_copy_tx`(false→按 toml)、`reap_batch_size`(256→1024)、`adaptive_spin_count`(64→64)、`shm_magazine_capacity`(512)、`shm_magazine_batch_refill`(256)、`h2_max_streams`(0→沿用编译期容量)。逐项语义见 [04-线程模型与调度](04-threading-scheduling.md) §9；调优方法论见 [18-性能与容量规划](18-performance-capacity.md) §5。
 
 - `zero_copy_tx`：默认 **false**；仅 AF_XDP/DPDK 类后端可开启，其他后端必须保持关闭（后端无该方法时静默忽略）。
 - `h2_max_streams`：默认 0 = 沿用编译期容量（`-Dh2-max-streams`，上限 128）；非 0 时被钳制到 `[1, 编译期容量]`，同时决定 HTTP/2 SETTINGS 通告值与每连接流槽位数。

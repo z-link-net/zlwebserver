@@ -90,7 +90,7 @@ grep -rn "MAX_CONNS_PER_WORKER" src start_webserver.sh
 
 ## 6. 性能数字的正确口径
 
-- 本页不复述联调 QPS 数值：权威数据统一见 `zlstack/docs/dual-host-benchmark.md`，脚本在 `zlstack/scripts/run_stepped_bench.sh`。
+- 本页不复述联调 QPS 数值：权威数据统一见 `zlstack/docs/dual-host-benchmark.md`，脚本在 `zlstack/scripts/bench/http/run_stepped_bench.sh`。
 - 该类数字通常是「与 zlstackd 多实例横向扩展、单端口」的联调口径，**不是单机单实例基准**，不可线性外推到 1 实例。
 - 本仓不含基准结果文件。
 - 本地并发回归零失败只证明正确性，**不等价于生产容量**（[15](15-limitations-roadmap.md) §4.4）。
@@ -103,7 +103,7 @@ grep -rn "MAX_CONNS_PER_WORKER" src start_webserver.sh
 | 模块级 AF_XDP | `bash bench_af_xdp.sh` | **双机**脚本：SUT `192.168.2.149`、发包机 `192.168.2.31`、网卡 `ens18`，结果落 `/tmp/zl_bench_*` |
 | TAP vs XDP 对比 | `bash bench_tap_vs_xdp.sh` | 同上双机前提 |
 | 代理端到端自检 | `bash scripts/proxy_e2e_check.sh` | 8 项：回源 / 不劫持精确路由 / 502 / 健康检查自愈 / WS 透传 / netem RTT / c=50 / 多上游容灾 |
-| 全链路阶梯 | `../zlstack/scripts/run_stepped_bench.sh` | 并发阶梯 + 时延分位，跨仓工具链 |
+| 全链路阶梯 | `../zlstack/scripts/bench/http/run_stepped_bench.sh` | 并发阶梯 + 时延分位，跨仓工具链 |
 | 通用负载生成 | `../zlbench` | 独立基准项目（协议/场景可配） |
 
 观测提示：`=== DIAGNOSTIC METRICS ===` 与 `[LIFECYCLE_METRICS]` 是 `std.log.info`，在编译期 `.warn` 下**被丢弃**（见 [10](10-observability-operations.md) §1 注）。压测期间请读 `/var/run/{zlstack,zlwebserver}/{metrics,timeout,app_stage}` 或看 `[WORKER_PATH_DIAG]`（warn 级）。

@@ -65,7 +65,7 @@ zig build -Denable-zlstack=false -Doptimize=ReleaseFast   # posix 内核栈
 | 脚本 | 用途 |
 |------|------|
 | [../../start_webserver.sh](../../start_webserver.sh) | 生产启停：以内嵌绝对路径拉起 `zig-out/bin/zlwebserver` + `zlwebserver.toml`（脚本内 `ROOT_DIR` 指向 zlstack 目录） |
-| [../../run_bench.sh](../../run_bench.sh) | 极简本地压测拉起（设置大页并启动单实例）；生产运维启停请使用 `zlstack/scripts/start_af_xdp.sh` |
+| [../../run_bench.sh](../../run_bench.sh) | 极简本地压测拉起（设置大页并启动单实例）；生产运维启停请使用 `zlstack/scripts/ops/start_af_xdp.sh` |
 | [../../bench_af_xdp.sh](../../bench_af_xdp.sh) | 模块级单机 AF_XDP 基准 |
 | [../../bench_tap_vs_xdp.sh](../../bench_tap_vs_xdp.sh) | TAP vs AF_XDP 对比基准（开发自测用） |
 | [../../scripts/proxy_e2e_check.sh](../../scripts/proxy_e2e_check.sh) | 反向代理本地端到端验证（8 项场景） |

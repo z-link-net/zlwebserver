@@ -75,7 +75,7 @@ NIC (AF_XDP/DPDK/TAP)                    posix socket
                                     tx_pool → Net.send / sendLent 零拷贝
 ```
 
-详细逐步流转见 [05-请求流水线](05-request-pipeline.md) 与 [../flow-request-pipeline.md](../flow-request-pipeline.md)。
+详细逐步流转见 [05-请求流水线](05-request-pipeline.md) 与 [21-解耦适配器内部架构](21-decoupled-adapter-internals.md)。
 
 ## 相关页面
 

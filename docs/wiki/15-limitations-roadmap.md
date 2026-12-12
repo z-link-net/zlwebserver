@@ -81,17 +81,17 @@
 
 | 位置 | 过时陈述 | 代码事实 |
 |------|----------|----------|
-| [docs/api-alignment.md](../api-alignment.md) | 「proxy 已实现，未接入路由器」 | P3 已接线：`notFoundHandler` → `proxy_mod.routeMatch` → `beginProxy`（[router_gen.zig](../../src/router/router_gen.zig) `notFoundHandler`） |
-| [docs/api-alignment.md](../api-alignment.md) | 「FirewallFilter 未接入流水线」 | 已接线：H1 pipeline `applyRequestGates`、H2 session `respondStream`、H3 adapter `dispatch` |
+| 旧 `api-alignment.md`（已移除） | 「proxy 已实现，未接入路由器」 | P3 已接线：`notFoundHandler` → `proxy_mod.routeMatch` → `beginProxy`（[router_gen.zig](../../src/router/router_gen.zig) `notFoundHandler`） |
+| 旧 `api-alignment.md`（已移除） | 「FirewallFilter 未接入流水线」 | 已接线：H1 pipeline `applyRequestGates`、H2 session `respondStream`、H3 adapter `dispatch` |
 | 旧版 [README.md](../../README.md) 静态服务行 | 「H2/H3 统一分发暂不回退」 | `dispatchUnified` 已有 `getFileData` 回退（非流式路径） |
 | 旧版 [README.md](../../README.md) 监控段 | `[METRICS] 活跃连接: …` | 实际输出为 10 项诊断指标 + 生命周期单行 |
 | 旧版 [config.zig](../../src/core/config.zig) 注释 | 「最大并发 QUIC 流数，默认 100」 | 代码默认 `16384` |
-| [docs/01_guide.md](../01_guide.md) FAQ | 「WebSocket 协议编解码库已实现（RFC 6455），尚无服务端处理器」 | 本仓无 RFC 6455 模块；WS 走代理桥裸字节透传 |
-| [docs/07_tuning.md](../07_tuning.md) | 「`worker.max_conns_per_worker` 默认 131072/worker」 | 字段是顶层 `max_conns_per_worker`，配置与 env 均生效，实际门限受 worker 容量和 8192 缓冲池限制（见 [18](18-performance-capacity.md) §2） |
-| [docs/07_tuning.md](../07_tuning.md) | `buffer_size=8192`、`pool_size=4096`、`RxPool = BufferPool(16384, 4096)` | 参数顺序与值均不符：实际 `BufferPool(4096, 8192)` → 4KiB × 8192 = 32 MiB/池，rx+tx 共 **64 MiB/Worker** |
-| [docs/07_tuning.md](../07_tuning.md) | 「路径参数最多 8 个（`params: [8]Param`）」 | 生产路由是 comptime 精确表，**无路径参数捕获**；`params` 属性属未接线的 [radix_router.zig](../../src/router/radix_router.zig) |
-| [docs/07_tuning.md](../07_tuning.md) | 「路由节点无硬限制（`std.StringHashMap`）」 | 生产路由为编译期 Wyhash 表，仅 3 条精确路由；StringHashMap 同样属 radix_router |
-| [docs/07_tuning.md](../07_tuning.md) | 「请求行受 8192 字节限制」「头部无硬限制」 | 请求行+头部合计上限 **16 KiB**（`max_header_bytes`，[parser_gen.zig](../../src/protocol/http1/parser_gen.zig)），超限 413 |
+| 旧 `01_guide.md`（已移除） FAQ | 「WebSocket 协议编解码库已实现（RFC 6455），尚无服务端处理器」 | 本仓无 RFC 6455 模块；WS 走代理桥裸字节透传 |
+| 旧 `07_tuning.md`（已移除） | 「`worker.max_conns_per_worker` 默认 131072/worker」 | 字段是顶层 `max_conns_per_worker`，配置与 env 均生效，实际门限受 worker 容量和 8192 缓冲池限制（见 [18](18-performance-capacity.md) §2） |
+| 旧 `07_tuning.md`（已移除） | `buffer_size=8192`、`pool_size=4096`、`RxPool = BufferPool(16384, 4096)` | 参数顺序与值均不符：实际 `BufferPool(4096, 8192)` → 4KiB × 8192 = 32 MiB/池，rx+tx 共 **64 MiB/Worker** |
+| 旧 `07_tuning.md`（已移除） | 「路径参数最多 8 个（`params: [8]Param`）」 | 生产路由是 comptime 精确表，**无路径参数捕获**；`params` 属性属未接线的 [radix_router.zig](../../src/router/radix_router.zig) |
+| 旧 `07_tuning.md`（已移除） | 「路由节点无硬限制（`std.StringHashMap`）」 | 生产路由为编译期 Wyhash 表，仅 3 条精确路由；StringHashMap 同样属 radix_router |
+| 旧 `07_tuning.md`（已移除） | 「请求行受 8192 字节限制」「头部无硬限制」 | 请求行+头部合计上限 **16 KiB**（`max_header_bytes`，[parser_gen.zig](../../src/protocol/http1/parser_gen.zig)），超限 413 |
 
 > 本 Wiki 已按代码事实修正上述内容；旧文档仅作历史参考，冲突时以源码与本 Wiki 为准。逐项迁移写法（旧字段→现状字段/编译选项）见 [19-升级与迁移指南](19-migration-compatibility.md) §2。
 
