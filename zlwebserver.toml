@@ -1,0 +1,88 @@
+# 网络驱动选择：driver = "user" | "user-direct" | "kernel"
+# 未配置时按构建形态取默认值（-Denable-zlstack=true 为 user-direct，否则 kernel）。
+# 仅在未配置 driver 时兼容旧环境变量 ZLWEBSERVER_DRIVER（启动时打印弃用告警）。
+# driver = "user-direct"
+workers = 8
+port = 8080
+http2_port = 8443
+#开启http3 必须开启tls
+http3_port = 9443
+#enable_http3 = true
+static_root = "www"
+# 每个 Worker 的连接容量与最大连接上限（8 个 Worker 合计支持 26.2 万连接）
+worker_capacity = 32768
+max_conns_per_worker = 32768
+
+# 指标/超时快照写入目录（metrics、timeout、app_stage 等 proc 文件）
+[metrics]
+proc_dir = "/var/run/zlstack"
+
+[keepalive]
+idle_timeout_secs = 60
+max_requests = 0
+
+[tuning]
+# Worker 单轮事件收割批处理预算（单轮从底层取出的最大事件数）
+control_reap_budget = 8192
+# 新连接并发 accept 批量预算（单轮从协议栈提取的最大连接数，调高至 32768 支持 50k+ 瞬发）
+control_accept_budget = 32768
+# 待发数据刷新批量预算（扩至 8192 加速高并发响应下发）
+control_outgoing_budget = 8192
+# 忙碌轮询退避节拍（稳态每 4 轮驱动一次，新连接靠 hasPendingAccepts 即时响应）
+control_busy_poll_interval = 64
+# 性能耗时采样率（每 N 个请求采样一次 clock_gettime，0 为禁用）
+profile_sample_rate = 0
+# 开启直接 UMEM 借出零拷贝发送（sendLent），在非 AF_XDP/DPDK 模式下需关闭
+zero_copy_tx = true
+# Worker 单次从底层 Shard 批量拉取的事件条数（扩至 1024 增强批处理吞吐）
+reap_batch_size = 1024
+# 自适应轮询（Adaptive Polling）陷入内核睡眠前的 CPU 自旋次数（设为 64，避免高并发下盲目自旋）
+adaptive_spin_count = 256
+# SHM 共享内存每个线程私有 Magazine 容量（默认 512，上限 1024，降低跨核自旋锁抢占）
+shm_magazine_capacity = 512
+# SHM 共享内存 Magazine 批量预充/归还步长（默认 256）
+shm_magazine_batch_refill = 256
+
+# [logging] 段当前不被解析器识别（启动会告警并整体忽略）；日志级别由编译期 .warn 固定。
+# 需要访问日志请使用下方 [access_log]。
+# [logging]
+# level = "debug"
+
+# 访问日志（默认关闭，零配置零影响；开启后固定写入 /tmp/zlwebserver_access.log）
+# 启动时读取，修改需重启；也可用 ZLWEBSERVER_ACCESS_LOG=true 覆盖。
+# [access_log]
+# enabled = true
+
+# =========================================================================
+# 阶段三：TLS 传输层安全配置 (基于 zlcore.traits.tls / sw_engine)
+# =========================================================================
+[tls]
+enabled = true
+
+cert_file = "certs/server.crt"
+key_file = "certs/server.key"
+# ocsp_file = "certs/ocsp.der"
+# 加密套件动态配置（可在运行时配置切换，严禁硬编码）：
+# 支持选项：
+#   - "aes_128_gcm"        (TLS_AES_128_GCM_SHA256: 硬件 AES-NI 加速，默认首选)
+#   - "aes_256_gcm"        (TLS_AES_256_GCM_SHA384: 256 位高强度硬件加速)
+#   - "chacha20_poly1305"  (TLS_CHACHA20_POLY1305_SHA256: 纯软件流式密码学最佳实践)
+#   - "sm4_gcm"            (TLCP/TLS1.3 SM4-GCM-SM3: 国家商用密码算法)
+#   - "mlkem768_x25519"    (TLS_MLKEM768_X25519_SHA256: NIST ML-KEM-768 + X25519 抗量子攻击混合后量子密码算法)
+cipher_suite = "aes_128_gcm"
+
+# [firewall]
+# enabled = true
+# blacklist = "192.0.2.10"
+# unknown_peer = "reject" # 默认 allow；reject 会拒绝无法提供 IPv4 身份的来源
+
+[proxy]
+enabled = true
+path_prefix = "/nginx"
+connect_timeout_ms = 2000
+bridge_idle_timeout_ms = 60000
+max_buffered_request = 65536
+health_check_interval_ms = 2000
+
+[[upstreams]]
+node = "unix:/var/run/nginx-proxy-test.sock"

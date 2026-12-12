@@ -1,0 +1,392 @@
+//! HTTP/2 帧处理与请求派发。
+// ============================================================================
+// HTTP/2 帧处理与请求派发（HTTP/2 Frames）
+//
+// 自 session.zig 拆分（2026-12-05）：HEADERS 头块解码与统一路由派发、
+// SETTINGS/PING/HEADERS/CONTINUATION/DATA/WINDOW_UPDATE/RST_STREAM 处理。
+// session.zig 保留前导码/帧循环/缓冲紧凑。
+// ============================================================================
+const std = @import("std");
+const ctx_mod = @import("../../pipeline/context.zig");
+const shared = @import("../../core/shared_state.zig");
+const hot = @import("../../core/hot_counters.zig");
+const http_types = @import("../../core/http_types.zig");
+const router_gen = @import("../../router/router_gen.zig");
+const hpack = @import("hpack.zig");
+const parser_gen = @import("../http1/parser_gen.zig");
+const preflight = @import("../../filter/preflight.zig");
+
+const c = @import("session_constants.zig");
+const resp = @import("session_response.zig");
+const stream = @import("session_stream.zig");
+
+/// 从 :method 伪头字面量映射到内部 Method（未知一律 GET，与旧行为一致）。
+fn methodFromPseudo(v: []const u8) http_types.Method {
+    if (std.mem.eql(u8, v, "POST")) return .POST;
+    if (std.mem.eql(u8, v, "PUT")) return .PUT;
+    if (std.mem.eql(u8, v, "DELETE")) return .DELETE;
+    if (std.mem.eql(u8, v, "HEAD")) return .HEAD;
+    if (std.mem.eql(u8, v, "OPTIONS")) return .OPTIONS;
+    if (std.mem.eql(u8, v, "PATCH")) return .PATCH;
+    return .GET;
+}
+
+/// 解码完整头部块并派发请求。**fail-closed**：
+/// - HPACK 解压失败（非法索引/Huffman 损坏）→ 连接级 COMPRESSION_ERROR，GOAWAY + 返回错误关闭连接；
+/// - 头字段数超 h2_max_headers → 流级 PROTOCOL_ERROR（RST 该流，连接继续服务其它流）。
+/// 绝不回退默认 GET /（旧实现吞掉 decode 错误伪造空请求，属 fail-open）。
+fn dispatchHeaderBlock(
+    ctx: *ctx_mod.RequestContext,
+    stream_id: u32,
+    block: []const u8,
+    end_stream: bool,
+) !void {
+    // 连接级 HPACK 解码器（动态表跨请求保持）：惰性分配自 conn_gpa，仅 H2 连接付出。
+    if (ctx.h2_decoder == null) {
+        const d = ctx.conn_gpa.create(hpack.Decoder) catch return error.OutOfMemory;
+        d.* = hpack.Decoder.init(ctx.conn_gpa);
+        ctx.h2_decoder = d;
+    }
+    const decoder = ctx.h2_decoder.?;
+    decoder.beginRequest(ctx.arena.allocator()); // 本次请求的临时串走 arena
+    var hp_headers: [ctx_mod.h2_max_headers]hpack.HeaderField = undefined;
+    const n = decoder.decode(block, &hp_headers) catch |err| {
+        switch (err) {
+            error.HpackTooManyHeaders => {
+                resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+                return;
+            },
+            else => {
+                std.log.warn("HPACK decode failed conn={} stream={} err={} block_len={}", .{ ctx.id, stream_id, err, block.len });
+                resp.writeGoaway(ctx, c.ERR_COMPRESSION);
+                return error.H2CompressionError;
+            },
+        }
+    };
+
+    var req_path: []const u8 = "/";
+    var req_method: http_types.Method = .GET;
+    for (hp_headers[0..n]) |h| {
+        if (std.mem.eql(u8, h.name, ":path")) {
+            req_path = h.value;
+        } else if (std.mem.eql(u8, h.name, ":method")) {
+            req_method = methodFromPseudo(h.value);
+        }
+    }
+
+    // P0：槽位满回 REFUSED_STREAM（避免客户端悬挂）
+    const slot = stream.openStream(ctx, stream_id) orelse {
+        resp.writeRstStream(ctx, stream_id, c.ERR_REFUSED_STREAM);
+        return;
+    };
+    slot.method = req_method;
+    slot.setPath(req_path);
+    slot.body.clearRetainingCapacity();
+
+    if (end_stream) {
+        var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
+        for (hp_headers[0..n], 0..) |h, i| {
+            entries[i] = .{ .name = h.name, .value = h.value };
+        }
+        respondStream(ctx, slot, stream_id, req_method, req_path, &.{}, entries[0..n]);
+    }
+    // 无 END_STREAM：等待后续 DATA 汇聚请求体
+}
+
+/// 统一派发 + 响应（含 guard 限流检查）。s 必须为已激活槽位。
+fn respondStream(
+    ctx: *ctx_mod.RequestContext,
+    s: *ctx_mod.H2StreamState,
+    stream_id: u32,
+    method: http_types.Method,
+    path: []const u8,
+    body: []const u8,
+    hdr_entries: []const http_types.HeaderEntry,
+) void {
+    // WAF L3/L4 + 令牌桶限流：判定顺序收敛到 filter/preflight.zig（H2 是 TCP 连接，
+    // ctx.peer_ip4/peer_known 在 accept 已填）。命中回**帧内** 403/429：
+    // 二进制帧不能塞 H1 明文文本，用 emitResponseHeaders 保持分帧正确。
+    switch (preflight.decideCtx(ctx)) {
+        .allow => {},
+        .firewall_reject => {
+            const msg = "forbidden";
+            if (resp.emitResponseHeaders(ctx, stream_id, 403, msg.len > 0)) {
+                resp.sendResponseBody(ctx, s, stream_id, msg, false);
+            } else {
+                stream.releaseStream(ctx, s);
+            }
+            return;
+        },
+        .guard_reject => {
+            const msg = "rate limited";
+            if (resp.emitResponseHeaders(ctx, stream_id, 429, msg.len > 0)) {
+                resp.sendResponseBody(ctx, s, stream_id, msg, false);
+            } else {
+                stream.releaseStream(ctx, s);
+            }
+            return;
+        },
+    }
+
+    const req = http_types.HttpRequest{
+        .method = method,
+        .uri = path,
+        .version = .http2,
+        .stream_id = stream_id,
+        .headers = .{ .entries = hdr_entries },
+        .body = body,
+    };
+    var res = http_types.HttpResponse{};
+    router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
+
+    const head_only = method == .HEAD;
+    if (!resp.emitResponseHeaders(ctx, stream_id, res.status, res.body.len > 0 and !head_only)) {
+        stream.releaseStream(ctx, s); // tx 满：丢弃本响应（与旧行为一致），但必须回收槽位
+        return;
+    }
+    if (res.body.len == 0 or head_only) {
+        stream.releaseStream(ctx, s);
+    } else {
+        resp.sendResponseBody(ctx, s, stream_id, res.body, res.body_stable);
+    }
+    ctx.request_count += 1;
+    hot.responseComplete();
+}
+
+/// SETTINGS 帧（RFC 7540 §6.5）。
+pub fn handleSettingsFrame(ctx: *ctx_mod.RequestContext, frame_flags: u8, payload: []const u8) !void {
+    // ACK 直接消费 (RFC 7540 §6.5.3)
+    if ((frame_flags & 0x01) != 0) return;
+    // §6.5：SETTINGS 负载必须为 6 字节倍数，残段为连接级 PROTOCOL_ERROR
+    // （旧实现静默丢弃残段）
+    if (payload.len % 6 != 0) {
+        resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+        return error.H2ProtocolError;
+    }
+    resp.appendBytes(ctx, &c.SETTINGS_ACK);
+    // 应用设置项（§6.5.2）：目前仅 INITIAL_WINDOW_SIZE 影响发送行为
+    var pidx: usize = 0;
+    while (pidx + 6 <= payload.len) {
+        const id = std.mem.readInt(u16, payload[pidx..][0..2], .big);
+        const value = std.mem.readInt(u32, payload[pidx + 2 ..][0..4], .big);
+        pidx += 6;
+        if (id == 4) {
+            if (value > 0x7FFFFFFF) {
+                // 窗口超 2^31-1：连接级 FLOW_CONTROL_ERROR (RFC 7540 §6.9.2)
+                return error.H2FlowControlError;
+            }
+            const new_win: i64 = @intCast(value);
+            const delta = new_win - ctx.h2_stream_init_window;
+            ctx.h2_stream_init_window = new_win;
+            if (delta != 0) {
+                for (&ctx.h2_streams) |*st| {
+                    if (!st.active) continue;
+                    st.tx_window += delta;
+                    if (st.tx_window > c.WINDOW_MAX) return error.H2FlowControlError;
+                }
+            }
+        }
+        if (id == 5) {
+            // 对端 SETTINGS_MAX_FRAME_SIZE（§6.5.2）：合法范围 [2^14, 2^24-1]，
+            // 越界为连接级 PROTOCOL_ERROR；据此封顶我们发出的 DATA 帧大小。
+            if (value < 16384 or value > 16777215) {
+                resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+                return error.H2ProtocolError;
+            }
+            ctx.h2_peer_max_frame_size = value;
+        }
+        // 其余设置项（如 MAX_CONCURRENT_STREAMS）仅记录 ACK，不改变发送行为
+    }
+}
+
+/// PING 帧（RFC 7540 §6.7）。
+pub fn handlePingFrame(ctx: *ctx_mod.RequestContext, frame_flags: u8, payload: []const u8) !void {
+    // §6.7：非 ACK 的 PING 负载必须恰为 8 字节 → 否则连接级 FRAME_SIZE_ERROR
+    // （旧实现静默忽略畸形 PING）
+    if ((frame_flags & 0x01) == 0 and payload.len != 8) {
+        resp.writeGoaway(ctx, c.ERR_FRAME_SIZE);
+        return error.H2ProtocolError;
+    }
+    // 收到客户端的 PING 时回复 PING ACK (RFC 7540 §6.7)
+    if ((frame_flags & 0x01) == 0 and payload.len == 8) {
+        var ping_ack: [17]u8 = undefined;
+        resp.writeFrameHeader(ping_ack[0..9], 8, 0x06, 0x01, 0);
+        @memcpy(ping_ack[9..17], payload);
+        resp.appendBytes(ctx, &ping_ack);
+    }
+}
+
+/// HEADERS 帧（应用层 HTTP 请求，RFC 7540 §6.2）。
+pub fn handleHeadersFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_flags: u8, payload: []const u8) !void {
+    // §5.1/§8.1：客户端-initiated 流号必须为奇数，流 0 不得承载 HEADERS；
+    // 违规为连接级 PROTOCOL_ERROR（旧实现 continue 静默吞帧，攻击者可
+    // 零成本灌注偶数流头）
+    if (stream_id == 0 or stream_id & 1 == 0) {
+        resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+        return error.H2ProtocolError;
+    }
+    var hpack_block = payload;
+    if (frame_flags & 0x08 != 0) { // PADDED（§6.2：pad_len 必须落在块内，否则连接级 PROTOCOL_ERROR）
+        if (hpack_block.len == 0) {
+            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            return error.H2ProtocolError;
+        }
+        const pad_len = hpack_block[0];
+        if (hpack_block.len < 1 + @as(usize, pad_len)) {
+            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            return error.H2ProtocolError;
+        }
+        hpack_block = hpack_block[1 .. hpack_block.len - pad_len];
+    }
+    if (frame_flags & 0x20 != 0) { // PRIORITY（§6.2：必须携带 5 字节前置）
+        if (hpack_block.len < 5) {
+            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            return error.H2ProtocolError;
+        }
+        hpack_block = hpack_block[5..];
+    }
+    const end_stream = (frame_flags & 0x01) != 0;
+    if (frame_flags & 0x04 != 0) {
+        // END_HEADERS：块已完整，解码 + 派发（fail-closed）
+        try dispatchHeaderBlock(ctx, stream_id, hpack_block, end_stream);
+    } else {
+        // 无 END_HEADERS：进入聚合，等待 CONTINUATION（§6.10）。
+        // 必须拷贝进 arena：rx_buffer 稍后会被压缩/复用，不能持有其切片。
+        if (hpack_block.len > ctx_mod.h2_max_header_block_bytes) {
+            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            return error.H2ProtocolError;
+        }
+        ctx.h2_hdr_block.clearRetainingCapacity();
+        ctx.h2_hdr_block.appendSlice(ctx.conn_gpa, hpack_block) catch {
+            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            return error.H2ProtocolError;
+        };
+        ctx.h2_hdr_stream_id = stream_id;
+        ctx.h2_hdr_end_stream = end_stream;
+        ctx.h2_hdr_pending = true;
+    }
+}
+
+/// CONTINUATION 帧（RFC 7540 §6.10）。
+pub fn handleContinuationFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_flags: u8, payload: []const u8) !void {
+    if (!ctx.h2_hdr_pending or stream_id != ctx.h2_hdr_stream_id) {
+        resp.writeGoaway(ctx, c.ERR_PROTOCOL); // 无对应 HEADERS / 流号不匹配
+        return error.H2ProtocolError;
+    }
+    if (ctx.h2_hdr_block.items.len + payload.len > ctx_mod.h2_max_header_block_bytes) {
+        resp.writeGoaway(ctx, c.ERR_PROTOCOL); // 无界聚合防护
+        return error.H2ProtocolError;
+    }
+    ctx.h2_hdr_block.appendSlice(ctx.conn_gpa, payload) catch {
+        resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+        return error.H2ProtocolError;
+    };
+    if (frame_flags & 0x04 != 0) { // END_HEADERS → 块齐备，整体解码派发
+        const end_stream = ctx.h2_hdr_end_stream;
+        const sid = ctx.h2_hdr_stream_id;
+        try dispatchHeaderBlock(ctx, sid, ctx.h2_hdr_block.items, end_stream);
+        ctx.h2_hdr_block.clearRetainingCapacity();
+        ctx.h2_hdr_pending = false;
+        ctx.h2_hdr_end_stream = false;
+        ctx.h2_hdr_stream_id = 0;
+    }
+}
+
+/// DATA 帧（RFC 7540 §6.1）。
+pub fn handleDataFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_flags: u8, payload: []const u8) !void {
+    // §6.1：流 0 上的 DATA 为连接级 PROTOCOL_ERROR（旧实现对僵尸流静默归还窗口）
+    if (stream_id == 0) {
+        resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+        return error.H2ProtocolError;
+    }
+    var data = payload;
+    if (frame_flags & 0x08 != 0) { // PADDED（§6.1：pad_len 必须落在帧内）
+        if (data.len == 0) {
+            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            return error.H2ProtocolError;
+        }
+        const pad_len = data[0];
+        if (data.len < 1 + @as(usize, pad_len)) {
+            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            return error.H2ProtocolError;
+        }
+        data = data[1 .. data.len - pad_len];
+    }
+    const is_end_stream = (frame_flags & 0x01) != 0;
+    if (stream.findStream(ctx, stream_id)) |s| {
+        // P2-config：请求体上限沿用 max_body_bytes（与 H1 同一配置）
+        if (s.body.items.len + data.len > parser_gen.max_body_bytes) {
+            resp.writeRstStream(ctx, stream_id, c.ERR_CANCEL);
+            stream.releaseStream(ctx, s);
+            resp.accountRx(ctx, null, data.len); // 连接级窗口仍需归还
+            return;
+        }
+        if (data.len > 0) {
+            s.body.appendSlice(ctx.conn_gpa, data) catch {
+                resp.writeRstStream(ctx, stream_id, c.ERR_CANCEL);
+                stream.releaseStream(ctx, s);
+                return;
+            };
+        }
+        resp.accountRx(ctx, s, data.len);
+        if (is_end_stream) {
+            respondStream(ctx, s, stream_id, s.method, s.getPath(), s.body.items, &.{});
+        }
+    } else {
+        // 已重置/从未打开的僵尸流：不缓存数据，但必须归还连接级窗口 (§6.1)
+        resp.accountRx(ctx, null, data.len);
+    }
+}
+
+/// WINDOW_UPDATE 帧（RFC 7540 §6.9）。
+pub fn handleWindowUpdateFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, payload: []const u8) !void {
+    // §6.9：负载必须恰为 4 字节 → 否则连接级 FRAME_SIZE_ERROR
+    if (payload.len != 4) {
+        resp.writeGoaway(ctx, c.ERR_FRAME_SIZE);
+        return error.H2ProtocolError;
+    }
+    const increment = std.mem.readInt(u32, payload[0..4], .big);
+    if (increment == 0) {
+        // RFC 7540 §6.9.1: 增量为 0 是 PROTOCOL_ERROR（保持旧实现的宽容策略）
+        std.log.warn("H2: WINDOW_UPDATE increment=0 conn={} stream={}", .{ ctx.id, stream_id });
+        return;
+    }
+    if (stream_id == 0) {
+        const new_win = ctx.h2_conn_tx_window + @as(i64, increment);
+        if (new_win > c.WINDOW_MAX) return error.H2FlowControlError;
+        ctx.h2_conn_tx_window = new_win;
+        for (&ctx.h2_streams) |*st| {
+            if (st.active) resp.flushPendingData(ctx, st);
+        }
+    } else if (stream.findStream(ctx, stream_id)) |st| {
+        const new_win = st.tx_window + @as(i64, increment);
+        if (new_win > c.WINDOW_MAX) {
+            resp.writeRstStream(ctx, stream_id, c.ERR_FLOW_CONTROL);
+            stream.releaseStream(ctx, st);
+            return;
+        }
+        st.tx_window = new_win;
+        resp.flushPendingData(ctx, st);
+    }
+}
+
+/// RST_STREAM 帧（RFC 7540 §6.4）。
+pub fn handleRstStreamFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, payload: []const u8) !void {
+    // §6.4：负载必须恰为 4 字节（错误码）→ 否则连接级 FRAME_SIZE_ERROR
+    if (payload.len != 4) {
+        resp.writeGoaway(ctx, c.ERR_FRAME_SIZE);
+        return error.H2ProtocolError;
+    }
+    // P0-fix：对端重置流必须立即回收槽位（旧实现不清理 → 4 槽泄漏耗尽后全连接瘫痪）
+    if (stream.findStream(ctx, stream_id)) |st| {
+        stream.releaseStream(ctx, st);
+    }
+}
+
+/// 本轮输入帧处理完毕：对仍滞留响应的流再按当前窗口尝试冲刷一次。
+/// 覆盖「窗口在帧间恢复但无新 WINDOW_UPDATE 触发」的边角情形。
+pub fn flushAllPendingStreams(ctx: *ctx_mod.RequestContext) void {
+    for (&ctx.h2_streams) |*st| {
+        if (st.active) resp.flushPendingData(ctx, st);
+    }
+}

@@ -1,0 +1,483 @@
+//! HTTP/1 请求行与头部解析器。
+const std = @import("std");
+const ctx_mod = @import("../../pipeline/context.zig");
+const SimdParser = @import("simd_parser.zig").SimdParser;
+
+const max_header_bytes = 16 * 1024;
+/// 请求体字节上限（P2-config: 此前编译期硬编码；main 启动/热加载时以
+/// cfg.max_body_bytes 覆盖，H2 会话 body 上限共用该值）。默认 1MB 兼容旧行为。
+pub var max_body_bytes: usize = 1024 * 1024;
+
+fn parseContentLength(value: []const u8) !usize {
+    const trimmed = std.mem.trim(u8, value, " \t");
+    if (trimmed.len == 0) return error.InvalidContentLength;
+    for (trimmed) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidContentLength;
+    }
+    return std.fmt.parseInt(usize, trimmed, 10) catch error.InvalidContentLength;
+}
+
+/// 拒绝请求方法/目标中的控制字符（RFC 9112 §2.2/§3.2.2：请求行仅可见 ASCII）。
+/// 核心防御：裸 0x0A(LF)/0x0D 等经 path 混入 → access_log 以 `path={s}` 原样落盘（行以 \n 结尾）
+/// 会伪造出假日志行（log forging）。fast/slow 两条解析路径均汇聚于 setRequestFraming，故在此单点校验。
+fn validRequestTarget(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7F) return false;
+    }
+    return true;
+}
+
+/// 设置精确的请求边界。不支持的传输编码会被拒绝，
+/// 而不是让其编码字节被解释为另一个请求。
+fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end: usize) !bool {
+    if (!validRequestTarget(ctx.method) or !validRequestTarget(ctx.path)) return error.InvalidRequest;
+    const header_len = std.math.add(usize, header_end, 4) catch return error.InvalidRequest;
+    if (header_len > max_header_bytes) return error.RequestTooLarge;
+
+    var content_length: ?usize = null;
+    var has_transfer_encoding = false;
+    var lines = std.mem.splitSequence(u8, data[0..header_end], "\r\n");
+    _ = lines.next(); // request line
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        // 过时的折叠字段可能向中间层隐藏分帧头部。
+        if (line[0] == ' ' or line[0] == '\t') return error.InvalidRequest;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidRequest;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const value = line[colon + 1 ..];
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            has_transfer_encoding = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            const parsed = try parseContentLength(value);
+            if (content_length) |previous| {
+                if (previous != parsed) return error.ConflictingContentLength;
+            } else {
+                content_length = parsed;
+            }
+        }
+    }
+    if (has_transfer_encoding and content_length != null) return error.AmbiguousRequestFraming;
+    if (has_transfer_encoding) return error.UnsupportedTransferEncoding;
+
+    const body_len = content_length orelse 0;
+    if (body_len > max_body_bytes) return error.RequestTooLarge;
+    const request_len = std.math.add(usize, header_len, body_len) catch return error.RequestTooLarge;
+    if (request_len > ctx.rx_buffer.len and !ctx.hasZeroCopyRx()) return error.RequestTooLarge;
+    if (request_len > data.len) {
+        ctx.req_len = request_len;
+        return false;
+    }
+
+    ctx.body = data[header_len..request_len];
+    ctx.req_len = request_len;
+    return true;
+}
+
+/// HTTP/1.1 高性能解析器 (C: 极致特化)
+/// 支持所有常见 HTTP 方法的 SIMD 快速路径 + 向量化空格搜索 + 零拷贝请求视图
+/// 仅对未知/非常规方法降级到 slowParse 慢速路径
+/// 慢速路径：通用 HTTP 请求行 + 头部解析
+/// 仅用于未知方法或解析异常时的兜底
+fn slowParse(ctx: *ctx_mod.RequestContext, data: []const u8) !bool {
+    var line_it = std.mem.splitSequence(u8, data, "\r\n");
+    const first_line = line_it.next() orelse return false;
+
+    var word_it = std.mem.splitScalar(u8, first_line, ' ');
+    ctx.method = word_it.next() orelse "";
+    ctx.path = word_it.next() orelse "";
+
+    ctx.keep_alive = true;
+    while (line_it.next()) |line| {
+        if (line.len == 0) break;
+        applyConnectionHeader(line, &ctx.keep_alive);
+    }
+    const header_end = SimdParser.findHeaderDelim(data) orelse return false;
+    return try setRequestFraming(ctx, data, header_end);
+}
+
+/// 单次解析一行 Connection 头并更新 keep_alive（大小写不敏感，close-wins）。
+/// 由 fast path 与 slowParse 共用，保证两条解析路径语义一致。
+fn applyConnectionHeader(line: []const u8, keep_alive: *bool) void {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return;
+    const name = std.mem.trim(u8, line[0..colon], " \t");
+    if (!std.ascii.eqlIgnoreCase(name, "connection")) return;
+    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    if (std.mem.indexOf(u8, val, "close") != null or std.mem.indexOf(u8, val, "Close") != null) {
+        keep_alive.* = false;
+    }
+}
+
+/// 主解析入口 (SIMD 加速版)
+/// 1. 先检查完整头部边界 \r\n\r\n，防止半包解析崩溃
+/// 2. 对所有常见 HTTP 方法（GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS）使用 SIMD 向量化搜索路径结尾空格
+/// 3. 快速检测 Connection: close 决定 keep_alive 标志
+/// 4. 提取 Method、Path 为零拷贝切片（直接引用原始 buffer）
+pub fn parse(ctx: *ctx_mod.RequestContext) !bool {
+    const data = ctx.requestBytes();
+
+    // P1-PERF 2026-09-08 (Task8): 消除全包 \r\n\r\n 双重扫描。
+    // 优先复用 pipeline ReadRxBuffer 阶段预先捕获的 ctx.header_end_pos；
+    // 若未预先捕获（如直接调用或未粘包首包），使用 32 字节 SIMD 向量搜索。
+    const header_end = if (ctx.header_end_pos) |pos| blk: {
+        ctx.header_end_pos = null;
+        break :blk pos;
+    } else (SimdParser.findHeaderDelim(data) orelse {
+        if (data.len >= max_header_bytes) return error.RequestTooLarge;
+        return false; // 等待更多数据
+    });
+
+    // 常见 HTTP 方法快速路径：命中则返回路径起始偏移，未命中落到 slowParse。
+    const path_start = matchKnownMethod(ctx, data) orelse return slowParse(ctx, data);
+
+    const final_path_end = findPathEnd(data, path_start, header_end) orelse return slowParse(ctx, data);
+    ctx.path = data[path_start..final_path_end];
+
+    if (!applyConnectionHeaders(ctx, data, final_path_end, header_end)) return slowParse(ctx, data);
+
+    return try setRequestFraming(ctx, data, header_end);
+}
+
+/// 常见 HTTP 方法前缀匹配。命中时写入 ctx.method 并返回路径起始偏移；未命中返回 null。
+/// 使用前 4 字节预检查 + 少量尾字符校验，减少完整比较次数。
+fn matchKnownMethod(ctx: *ctx_mod.RequestContext, data: []const u8) ?usize {
+    if (data.len < 4) return null;
+    const first_4 = std.mem.readInt(u32, data[0..4], .little);
+    if (first_4 == 0x20544547) { // "GET " = 0x20 0x54 0x45 0x47 (little-endian)
+        ctx.method = data[0..3];
+        return 4;
+    } else if (data.len >= 5 and first_4 == 0x54534f50 and data[4] == ' ') { // "POST "
+        ctx.method = data[0..4];
+        return 5;
+    } else if (first_4 == 0x20545550) { // "PUT " = 0x20 0x54 0x55 0x50
+        ctx.method = data[0..3];
+        return 4;
+    } else if (data.len >= 7 and first_4 == 0x454c4544 and data[4] == 'T' and data[5] == 'E' and data[6] == ' ') { // "DELETE "
+        ctx.method = data[0..6];
+        return 7;
+    } else if (data.len >= 6 and first_4 == 0x43544150 and data[4] == 'H' and data[5] == ' ') { // "PATCH "
+        ctx.method = data[0..5];
+        return 6;
+    } else if (data.len >= 5 and first_4 == 0x44414548 and data[4] == ' ') { // "HEAD "
+        ctx.method = data[0..4];
+        return 5;
+    } else if (data.len >= 8 and first_4 == 0x4954504f and data[4] == 'O' and data[5] == 'N' and data[6] == 'S' and data[7] == ' ') { // "OPTIONS "
+        ctx.method = data[0..7];
+        return 8;
+    }
+    return null;
+}
+
+/// 在请求行内定位路径结束空格：16 字节 SIMD 块扫描 + 尾部标量兜底。
+fn findPathEnd(data: []const u8, path_start: usize, limit: usize) ?usize {
+    var i: usize = path_start;
+    while (i + 16 <= limit) {
+        const chunk: @Vector(16, u8) = data[i..][0..16].*;
+        const space: @Vector(16, u8) = @splat(' ');
+        const cmp = chunk == space;
+        const cmp_u8 = @select(u8, cmp, @as(@Vector(16, u8), @splat(1)), @as(@Vector(16, u8), @splat(0)));
+        const val: u128 = @bitCast(cmp_u8);
+        if (val != 0) {
+            const idx = @ctz(val) / 8;
+            return i + idx;
+        }
+        i += 16;
+    }
+    while (i < limit) {
+        if (data[i] == ' ') return i;
+        i += 1;
+    }
+    return null;
+}
+
+/// 单次线性扫描 headers，仅处理 Connection 头（大小写不敏感，close-wins）。
+/// 需要落到 slowParse 时返回 false。
+fn applyConnectionHeaders(ctx: *ctx_mod.RequestContext, data: []const u8, final_path_end: usize, header_end: usize) bool {
+    const first_line_end = std.mem.indexOfPos(u8, data, final_path_end, "\r\n") orelse return false;
+    if (first_line_end + 2 > header_end) return false;
+    const headers_part = data[first_line_end + 2 .. header_end];
+
+    ctx.keep_alive = true;
+    var h_it = std.mem.splitSequence(u8, headers_part, "\r\n");
+    while (h_it.next()) |line| {
+        if (line.len == 0) break;
+        applyConnectionHeader(line, &ctx.keep_alive);
+    }
+    return true;
+}
+
+test "parser_gen: parser reads request line from zero-copy request view" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx_storage: [64]u8 = undefined;
+    var tx_storage: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 7,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+    };
+
+    const req =
+        "GET /hello HTTP/1.1\r\n" ++
+        "Host: example\r\n" ++
+        "Connection: close\r\n\r\n";
+
+    ctx.setRxZeroCopy(req, @ptrFromInt(1), null);
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("GET", ctx.method);
+    try std.testing.expectEqualStrings("/hello", ctx.path);
+    try std.testing.expect(!ctx.keep_alive);
+}
+
+test "parser_gen: parser handles all common HTTP methods with SIMD fast path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx_storage: [256]u8 = undefined;
+    var tx_storage: [256]u8 = undefined;
+
+    const methods = [_]struct { req: []const u8, method: []const u8, path: []const u8 }{
+        .{ .req = "GET /index.html HTTP/1.1\r\n\r\n", .method = "GET", .path = "/index.html" },
+        .{ .req = "POST /api/submit HTTP/1.1\r\n\r\n", .method = "POST", .path = "/api/submit" },
+        .{ .req = "PUT /resource/1 HTTP/1.1\r\n\r\n", .method = "PUT", .path = "/resource/1" },
+        .{ .req = "DELETE /resource/1 HTTP/1.1\r\n\r\n", .method = "DELETE", .path = "/resource/1" },
+        .{ .req = "PATCH /resource/1 HTTP/1.1\r\n\r\n", .method = "PATCH", .path = "/resource/1" },
+        .{ .req = "HEAD /index.html HTTP/1.1\r\n\r\n", .method = "HEAD", .path = "/index.html" },
+        .{ .req = "OPTIONS /api HTTP/1.1\r\n\r\n", .method = "OPTIONS", .path = "/api" },
+    };
+
+    for (methods) |m| {
+        var ctx = ctx_mod.RequestContext{
+            .id = 1,
+            .arena = arena,
+            .rx_buffer = rx_storage[0..],
+            .tx_buffer = tx_storage[0..],
+        };
+        ctx.setRxZeroCopy(m.req, @ptrFromInt(1), null);
+        try std.testing.expect(try parse(&ctx));
+        try std.testing.expectEqualStrings(m.method, ctx.method);
+        try std.testing.expectEqualStrings(m.path, ctx.path);
+    }
+}
+
+test "parser_gen: parser handles keep-alive and Content-Length correctly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx_storage: [256]u8 = undefined;
+    var tx_storage: [256]u8 = undefined;
+
+    // 测试：带 Connection close 与 body 的 POST
+    {
+        var ctx = ctx_mod.RequestContext{
+            .id = 9,
+            .arena = arena,
+            .rx_buffer = rx_storage[0..],
+            .tx_buffer = tx_storage[0..],
+        };
+        const req =
+            "POST /api/v1/submit HTTP/1.1\r\n" ++
+            "Host: localhost\r\n" ++
+            "Connection: close\r\n" ++
+            "Content-Length: 10\r\n\r\n" ++
+            "1234567890";
+        ctx.setRxZeroCopy(req, @ptrFromInt(1), null);
+        try std.testing.expect(try parse(&ctx));
+        try std.testing.expectEqualStrings("POST", ctx.method);
+        try std.testing.expectEqualStrings("/api/v1/submit", ctx.path);
+        try std.testing.expect(!ctx.keep_alive);
+        try std.testing.expectEqual(req.len, ctx.req_len);
+        try std.testing.expectEqualStrings("1234567890", ctx.body);
+    }
+}
+
+test "parser_gen: parser falls back to slowParse for unknown methods" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx_storage: [256]u8 = undefined;
+    var tx_storage: [256]u8 = undefined;
+
+    var ctx = ctx_mod.RequestContext{
+        .id = 10,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+    };
+    const req = "TRACE /debug HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    ctx.setRxZeroCopy(req, @ptrFromInt(1), null);
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("TRACE", ctx.method);
+    try std.testing.expectEqualStrings("/debug", ctx.path);
+    try std.testing.expect(!ctx.keep_alive);
+}
+
+test "parser_gen: Content-Length frames body and preserves a pipelined request in one buffer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx: [512]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 21, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+    const first = "POST /submit HTTP/1.1\r\nContent-Length: 4\r\n\r\ndata";
+    const second = "GET /next HTTP/1.1\r\n\r\n";
+    const combined = first ++ second;
+    @memcpy(rx[0..combined.len], combined);
+    ctx.rx_len = combined.len;
+
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("data", ctx.body);
+    try std.testing.expectEqual(first.len, ctx.req_len);
+
+    ctx.resetForNextRequest();
+    try std.testing.expectEqual(second.len, ctx.rx_len);
+    try std.testing.expectEqualStrings(second, rx[0..ctx.rx_len]);
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("GET", ctx.method);
+    try std.testing.expectEqualStrings("/next", ctx.path);
+    try std.testing.expectEqualStrings("", ctx.body);
+    try std.testing.expectEqual(second.len, ctx.req_len);
+}
+
+test "parser_gen: Content-Length waits for fragmented body before setting request boundary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx: [512]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 22, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+    const headers = "POST /submit HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
+    const partial = headers ++ "da";
+    const next = "GET /after HTTP/1.1\r\n\r\n";
+    @memcpy(rx[0..partial.len], partial);
+    ctx.rx_len = partial.len;
+    try std.testing.expect(!(try parse(&ctx)));
+    try std.testing.expectEqual(headers.len + 4, ctx.req_len);
+
+    const rest = "ta" ++ next;
+    @memcpy(rx[ctx.rx_len .. ctx.rx_len + rest.len], rest);
+    ctx.rx_len += rest.len;
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("data", ctx.body);
+    try std.testing.expectEqual(headers.len + 4, ctx.req_len);
+
+    ctx.resetForNextRequest();
+    try std.testing.expectEqualStrings(next, rx[0..ctx.rx_len]);
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("/after", ctx.path);
+}
+
+test "parser_gen: Content-Length accepts zero and identical duplicates but rejects ambiguity and invalid values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx: [512]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 23, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+
+    const zero = "POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    @memcpy(rx[0..zero.len], zero);
+    ctx.rx_len = zero.len;
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("", ctx.body);
+    try std.testing.expectEqual(zero.len, ctx.req_len);
+
+    ctx.resetForNextRequest();
+    const repeated = "POST / HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 2\r\n\r\nok";
+    @memcpy(rx[0..repeated.len], repeated);
+    ctx.rx_len = repeated.len;
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("ok", ctx.body);
+
+    ctx.resetForNextRequest();
+    const conflict = "POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc";
+    @memcpy(rx[0..conflict.len], conflict);
+    ctx.rx_len = conflict.len;
+    try std.testing.expectError(error.ConflictingContentLength, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const malformed = [_][]const u8{
+        "POST / HTTP/1.1\r\nContent-Length:\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\nx",
+        "POST / HTTP/1.1\r\nContent-Length: 184467440737095516160\r\n\r\n",
+    };
+    for (malformed) |request| {
+        @memcpy(rx[0..request.len], request);
+        ctx.rx_len = request.len;
+        try std.testing.expectError(error.InvalidContentLength, parse(&ctx));
+        ctx.resetForNextRequest();
+    }
+}
+
+test "parser_gen: Transfer-Encoding is rejected and never treated as a following request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 24, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+
+    const chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n";
+    @memcpy(rx[0..chunked.len], chunked);
+    ctx.rx_len = chunked.len;
+    try std.testing.expectError(error.UnsupportedTransferEncoding, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const ambiguous = "POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\ndata";
+    @memcpy(rx[0..ambiguous.len], ambiguous);
+    ctx.rx_len = ambiguous.len;
+    try std.testing.expectError(error.AmbiguousRequestFraming, parse(&ctx));
+}
+
+test "parser_gen: HTTP1 framing bounds headers and bodies and rejects folded framing fields" {
+    var rx: [max_header_bytes + 64]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 25, .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .rx_buffer = &rx, .tx_buffer = &tx };
+    defer ctx.deinit();
+    @memset(&rx, 'x');
+    ctx.rx_len = max_header_bytes;
+    try std.testing.expectError(error.RequestTooLarge, parse(&ctx));
+    const too_large = "POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n";
+    @memcpy(rx[0..too_large.len], too_large);
+    ctx.rx_len = too_large.len;
+    try std.testing.expectError(error.RequestTooLarge, parse(&ctx));
+    const folded = "POST / HTTP/1.1\r\nX: a\r\n Content-Length: 2\r\n\r\nok";
+    @memcpy(rx[0..folded.len], folded);
+    ctx.rx_len = folded.len;
+    try std.testing.expectError(error.InvalidRequest, parse(&ctx));
+}
+
+test "parser_gen: parser rejects control char (bare LF) in request path — log-forging guard" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rx: [64]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 1,
+        .arena = arena,
+        .rx_buffer = rx[0..],
+        .tx_buffer = tx[0..],
+    };
+    const req = "GET /a\nb HTTP/1.1\r\n\r\n";
+    @memcpy(rx[0..req.len], req);
+    ctx.rx_len = req.len;
+    try std.testing.expectError(error.InvalidRequest, parse(&ctx));
+}
+
+test "parser_gen: parser accepts clean request path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rx: [64]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 1,
+        .arena = arena,
+        .rx_buffer = rx[0..],
+        .tx_buffer = tx[0..],
+    };
+    const req = "GET /a/b HTTP/1.1\r\n\r\n";
+    @memcpy(rx[0..req.len], req);
+    ctx.rx_len = req.len;
+    try std.testing.expect(try parse(&ctx));
+}

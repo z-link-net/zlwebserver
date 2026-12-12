@@ -1,0 +1,84 @@
+# zlwebserver systemd 服务文件示例
+#
+# 安装:
+#   sudo install -m 0644 zlwebserver.service.example /etc/systemd/system/zlwebserver.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now zlwebserver.service
+#
+# 模式切换：只改配置文件 /etc/zlstack/zlwebserver.toml 顶层 driver 键，
+# 本 unit 不设置 ZLWEBSERVER_DRIVER（该环境变量仅作未配置时的兼容兜底）。
+#   driver = "user"         # 解耦适配器，需要 zlstackd
+#   driver = "user-direct"  # 直连 zlcore 用户态 socket，需要 zlstackd（zlstack 构建默认）
+#   driver = "kernel"       # Linux 内核 POSIX 栈，不依赖 zlstackd
+#
+# 因此这里用 Wants= 而不是 Requires=：kernel 模式可在无 zlstackd 时启动。
+# 若固定使用 user/user-direct，可改成 Requires=zlstack.service。
+# driver/端口/worker 数变更需 restart；guard/firewall/max_body_bytes/Alt-Svc 等
+# 可由 SIGHUP 触发热加载（systemctl reload zlwebserver）。
+
+[Unit]
+Description=ZLWebserver HTTP Server (ZLStack Userspace Data Plane)
+Documentation=file:///usr/local/share/doc/zlstack/ARCHITECTURE.md
+Wants=network-online.target zlstack.service
+After=network-online.target zlstack.service
+# 启动风暴保护：配置/驱动错误时进程会 fail-closed 退出，避免无限重启。
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# 与 zlstackd 共用非 root 用户；应用层通过 UDS + SHM 访问数据面。
+User=zlstack
+Group=zlstack
+WorkingDirectory=/var/lib/zlstack
+EnvironmentFile=-/etc/zlstack/zlstack.env
+# zlcore 从该文件读取 worker 拓扑；driver=user/user-direct 时还需与 zlstackd 共用同一文件。
+Environment=ZLSTACK_CONFIG_FILE=/etc/zlstack/zlstack.toml
+Environment=ZLSTACK_IPC_PATH=/run/zlstack/zlstack.sock
+Environment=LD_LIBRARY_PATH=/usr/local/lib/zlstack
+
+RuntimeDirectory=zlstack
+RuntimeDirectoryMode=0750
+StateDirectory=zlstack
+StateDirectoryMode=0750
+LogsDirectory=zlstack
+LogsDirectoryMode=0750
+
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zlwebserver
+
+# 配置存在性检查（服务用户需可读）。
+ExecStartPre=/bin/sh -c 'test -r /etc/zlstack/zlwebserver.toml || { echo "missing /etc/zlstack/zlwebserver.toml" >&2; exit 1; }'
+
+# 配置文件路径固定；driver 由文件内容决定。
+ExecStart=/usr/local/bin/zlwebserver -c /etc/zlstack/zlwebserver.toml
+# 仅对支持热加载的字段生效；driver 变更必须 restart。
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# ---- 安全加固 ----
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

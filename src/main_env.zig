@@ -1,0 +1,149 @@
+//! 启动环境与配置入口。
+// ============================================================================
+// 启动环境与配置入口（Main Env）
+//
+// 自 main.zig 拆分（2026-12-05）：命令行/环境变量/配置路径解析与运行时长、
+// 排空超时、绑定延迟等启动参数；main_boot / main_lifecycle 共用。
+// ============================================================================
+const std = @import("std");
+const build_options = @import("build_options");
+const config = @import("core/config.zig");
+
+pub var cli_config_path: ?[]const u8 = null;
+
+pub fn envValue(name: [:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name) orelse return null;
+    return std.mem.span(raw);
+}
+
+pub fn parseCliConfig(args: std.process.Args) ?[]const u8 {
+    var pending = false;
+    for (args.vector[1..]) |arg_ptr| {
+        const arg = std.mem.span(arg_ptr);
+        if (pending) return arg;
+        if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
+            pending = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--config=")) return arg["--config=".len..];
+    }
+    return null;
+}
+
+pub fn configPath() []const u8 {
+    if (cli_config_path) |path| return path;
+    if (envValue("ZLWEBSERVER_CONFIG")) |path| return path;
+    if (envValue("ZLWEBSERVER_CONFIG_FILE")) |path| return path;
+    return config.detectConfigPath();
+}
+
+/// 构建形态对应的默认驱动。
+pub fn defaultDriver() config.NetworkDriver {
+    return if (build_options.enable_zlstack) .user_direct else .kernel;
+}
+
+/// 当前构建是否包含指定驱动。
+pub fn driverSupportedByBuild(driver: config.NetworkDriver) bool {
+    if (comptime !build_options.enable_zlstack) {
+        return driver == .kernel;
+    }
+    return true;
+}
+
+/// 解析实际生效的网络驱动。
+/// 优先级：配置文件 driver 键 > ZLWEBSERVER_DRIVER（兼容兜底，告警）> 构建默认值。
+/// 构建未包含所需驱动时 fail-closed，禁止静默降级到其它驱动。
+pub fn resolveDriver(cfg: *const config.Config) !config.NetworkDriver {
+    const driver = if (cfg.driver != .auto)
+        cfg.driver
+    else if (envValue("ZLWEBSERVER_DRIVER")) |raw| blk: {
+        std.log.warn("ZLWEBSERVER_DRIVER 已弃用，请改用配置文件中的 driver 键", .{});
+        break :blk try config.NetworkDriver.parse(raw);
+    } else defaultDriver();
+
+    if (!driverSupportedByBuild(driver)) {
+        std.log.err("driver '{s}' 需要 -Denable-zlstack=true 构建，本二进制仅支持 'kernel'", .{driver.name()});
+        return error.DriverUnavailableInBuild;
+    }
+    return driver;
+}
+
+/// 环境变量覆盖声明：新增变量只需加一行，解析失败保留旧值。
+const EnvSpec = union(enum) {
+    u16: struct { names: []const [:0]const u8, ptr: *u16 },
+    u32: struct { names: []const [:0]const u8, ptr: *u32 },
+    usize: struct { names: []const [:0]const u8, ptr: *usize },
+    boolean: struct { names: []const [:0]const u8, ptr: *bool },
+    string: struct { names: []const [:0]const u8, ptr: *[]const u8 },
+};
+
+fn lookupEnv(names: []const [:0]const u8) ?[]const u8 {
+    for (names) |name| {
+        if (envValue(name)) |value| return value;
+    }
+    return null;
+}
+
+pub fn applyEnvOverrides(cfg: *config.Config) void {
+    const specs = [_]EnvSpec{
+        .{ .u16 = .{ .names = &.{"ZLWEBSERVER_PORT"}, .ptr = &cfg.port } },
+        .{ .u16 = .{ .names = &.{ "ZLWEBSERVER_HTTP2_PORT", "ZLWEBSERVER_TLS_PORT" }, .ptr = &cfg.tls.port } },
+        .{ .u16 = .{ .names = &.{ "ZLWEBSERVER_HTTP3_PORT", "ZLWEBSERVER_QUIC_PORT" }, .ptr = &cfg.quic_port } },
+        .{ .u16 = .{ .names = &.{"ZLWEBSERVER_WORKERS"}, .ptr = &cfg.workers } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_MAX_CONCURRENT_STREAMS"}, .ptr = &cfg.max_concurrent_streams } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_WORKER_CAPACITY"}, .ptr = &cfg.worker_capacity } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_MAX_CONNS_PER_WORKER"}, .ptr = &cfg.max_conns_per_worker } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_SPIN_COUNT"}, .ptr = &cfg.tuning.adaptive_spin_count } },
+        .{ .usize = .{ .names = &.{ "ZLWEBSERVER_SHM_MAGAZINE_CAPACITY", "ZLCORE_SHM_MAGAZINE_CAPACITY" }, .ptr = &cfg.tuning.shm_magazine_capacity } },
+        .{ .usize = .{ .names = &.{ "ZLWEBSERVER_SHM_MAGAZINE_REFILL", "ZLCORE_SHM_MAGAZINE_REFILL" }, .ptr = &cfg.tuning.shm_magazine_batch_refill } },
+        .{ .boolean = .{ .names = &.{"ZLWEBSERVER_ENABLE_TLS"}, .ptr = &cfg.tls.enabled } },
+        .{ .boolean = .{ .names = &.{"ZLWEBSERVER_ENABLE_HTTP3"}, .ptr = &cfg.enable_http3 } },
+        .{ .boolean = .{ .names = &.{"ZLWEBSERVER_ZERO_COPY_TX"}, .ptr = &cfg.tuning.zero_copy_tx } },
+        .{ .boolean = .{ .names = &.{"ZLWEBSERVER_ACCESS_LOG"}, .ptr = &cfg.access_log.enabled } },
+        .{ .string = .{ .names = &.{"ZLWEBSERVER_ACCESS_LOG_PATH"}, .ptr = &cfg.access_log.path } },
+        .{ .string = .{ .names = &.{"ZLWEBSERVER_TLS_CERT_FILE"}, .ptr = &cfg.tls.cert_file } },
+        .{ .string = .{ .names = &.{"ZLWEBSERVER_TLS_KEY_FILE"}, .ptr = &cfg.tls.key_file } },
+    };
+    for (specs) |spec| switch (spec) {
+        .u16 => |s| {
+            if (lookupEnv(s.names)) |raw| s.ptr.* = std.fmt.parseUnsigned(u16, raw, 10) catch s.ptr.*;
+        },
+        .u32 => |s| {
+            if (lookupEnv(s.names)) |raw| s.ptr.* = std.fmt.parseUnsigned(u32, raw, 10) catch s.ptr.*;
+        },
+        .usize => |s| {
+            if (lookupEnv(s.names)) |raw| s.ptr.* = std.fmt.parseUnsigned(usize, raw, 10) catch s.ptr.*;
+        },
+        .boolean => |s| {
+            if (lookupEnv(s.names)) |raw| s.ptr.* = std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1");
+        },
+        .string => |s| {
+            if (lookupEnv(s.names)) |raw| s.ptr.* = raw;
+        },
+    };
+}
+
+/// 解析 ZLWEBSERVER_MAX_RUNTIME_SECS；0 表示不限制。
+pub fn parseMaxRuntimeNs() i128 {
+    const raw = envValue("ZLWEBSERVER_MAX_RUNTIME_SECS") orelse return 0;
+    const secs = std.fmt.parseUnsigned(u64, raw, 10) catch return 0;
+    return @as(i128, @intCast(secs)) * std.time.ns_per_s;
+}
+
+/// 解析排空超时秒数（默认 5s）。
+pub fn parseDrainTimeoutSecs() u64 {
+    const raw = envValue("ZLWEBSERVER_DRAIN_TIMEOUT_SECS") orelse return 5;
+    return std.fmt.parseUnsigned(u64, raw, 10) catch 5;
+}
+
+/// 可选启动延迟，用于等待底层驱动就绪。
+pub fn waitBindDelay() void {
+    const raw = envValue("ZLWEBSERVER_BIND_DELAY_MS") orelse return;
+    const delay_ms = std.fmt.parseUnsigned(u64, raw, 10) catch 0;
+    if (delay_ms == 0) return;
+    const req = std.os.linux.timespec{
+        .sec = @intCast(delay_ms / 1000),
+        .nsec = @intCast((delay_ms % 1000) * std.time.ns_per_ms),
+    };
+    _ = std.os.linux.nanosleep(&req, null);
+}

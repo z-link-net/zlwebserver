@@ -1,0 +1,329 @@
+//! 配置结构定义与 TOML 加载器。
+// ============================================================================
+// 配置定义和加载器 (Config)
+//
+// 配置结构体定义和 TOML 格式加载器。
+// 支持端口、Worker 数量、静态文件根目录、上游节点、
+// HTTP/3 开关、QUIC 端口、最大并发流数等配置项。
+// 配置文件格式为简化的 TOML（支持 # 注释和 [section] 分段）。
+// ============================================================================
+const std = @import("std");
+const types = @import("config_types.zig");
+const parser = @import("config_parse.zig");
+
+// 2026-12-05 拆分：配置值类型与上游节点解析移至 config_types.zig，
+// 此处 re-export 以保持既有导入路径与 Config 内部引用不变。
+pub const UpstreamProtocol = types.UpstreamProtocol;
+pub const UpstreamConfig = types.UpstreamConfig;
+pub const parseUpstreamNode = types.parseUpstreamNode;
+pub const KeepAliveConfig = types.KeepAliveConfig;
+pub const TlsConfig = types.TlsConfig;
+pub const TuningConfig = types.TuningConfig;
+pub const ProxyConfig = types.ProxyConfig;
+pub const GuardConfig = types.GuardConfig;
+pub const FirewallConfig = types.FirewallConfig;
+pub const AccessLogConfig = types.AccessLogConfig;
+pub const MetricsConfig = types.MetricsConfig;
+pub const QuicEngineType = types.QuicEngineType;
+pub const QuicCongestionControl = types.QuicCongestionControl;
+pub const NetworkDriver = types.NetworkDriver;
+
+/// 未知配置键告警计数（供测试与运维观测，不影响加载行为）。
+pub var unknown_key_warnings = std.atomic.Value(usize).init(0);
+
+/// 动态探测配置文件路径（兼容子目录运行与工作区根目录测试）
+pub fn detectConfigPath() []const u8 {
+    const rc = std.os.linux.access("zlwebserver.toml", 0);
+    if (std.os.linux.errno(rc) == .SUCCESS) return "zlwebserver.toml";
+    const rc2 = std.os.linux.access("zlwebserver/zlwebserver.toml", 0);
+    if (std.os.linux.errno(rc2) == .SUCCESS) return "zlwebserver/zlwebserver.toml";
+    return "zlwebserver.toml";
+}
+
+/// 检查文件是否存在且当前进程具有读权限 (R_OK = 4)
+pub fn checkFileReadable(path: []const u8) bool {
+    if (path.len == 0) return false;
+    var buf: [1024]u8 = undefined;
+    if (path.len >= buf.len) return false;
+
+    // 1. 直接路径尝试
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const p1: [*:0]const u8 = @ptrCast(buf[0..path.len :0]);
+    if (std.os.linux.errno(std.os.linux.access(p1, 4)) == .SUCCESS) return true;
+
+    // 绝对路径不再尝试相对路径前缀
+    if (std.mem.startsWith(u8, path, "/")) return false;
+
+    // 2. 尝试添加 "zlwebserver/" 前缀（兼容从项目根目录启动）
+    {
+        const prefix = "zlwebserver/";
+        if (prefix.len + path.len < buf.len) {
+            @memcpy(buf[0..prefix.len], prefix);
+            @memcpy(buf[prefix.len .. prefix.len + path.len], path);
+            buf[prefix.len + path.len] = 0;
+            const p2: [*:0]const u8 = @ptrCast(buf[0 .. prefix.len + path.len :0]);
+            if (std.os.linux.errno(std.os.linux.access(p2, 4)) == .SUCCESS) return true;
+        }
+    }
+
+    // 3. 尝试添加 "../" 前缀（兼容从子目录启动）
+    {
+        const prefix = "../";
+        if (prefix.len + path.len < buf.len) {
+            @memcpy(buf[0..prefix.len], prefix);
+            @memcpy(buf[prefix.len .. prefix.len + path.len], path);
+            buf[prefix.len + path.len] = 0;
+            const p3: [*:0]const u8 = @ptrCast(buf[0 .. prefix.len + path.len :0]);
+            if (std.os.linux.errno(std.os.linux.access(p3, 4)) == .SUCCESS) return true;
+        }
+    }
+
+    return false;
+}
+
+/// 全局服务配置
+pub const Config = struct {
+    /// 监听端口，默认 8080
+    port: u16 = types.default_http_port,
+    /// 网络驱动（顶层 driver 键）；auto = 未配置，按构建形态取默认值
+    driver: NetworkDriver = .auto,
+    /// Worker 线程数，默认 1
+    workers: u16 = 1,
+    /// 静态文件根目录，默认 "www"
+    static_root: []const u8 = "www",
+    /// 上游反向代理节点列表
+    upstreams: std.ArrayListUnmanaged(UpstreamConfig),
+    allocator: std.mem.Allocator,
+    /// 是否启用 HTTP/3（QUIC），默认 false（需显式开启，开启时强校验 TLS 1.3）
+    enable_http3: bool = false,
+    /// QUIC 引擎实现：hybrid (ngtcp2) 或 native (纯 Zig 自研)；默认 native
+    /// （hybrid 需构建时显式 -Dengine=hybrid/both 链接 ngtcp2，否则运行时回退 native）
+    quic_engine_type: QuicEngineType = .native,
+    /// QUIC 拥塞控制算法：cubic (默认) / reno / bbr / bbr2 / bbr3
+    quic_congestion_control: QuicCongestionControl = .cubic,
+    /// QUIC / HTTP/3 监听端口，默认 9443
+    quic_port: u16 = types.default_quic_port,
+    /// 最大并发 QUIC 流数，默认 100
+    max_concurrent_streams: u32 = 16384,
+    /// 每个 Worker 的连接容量，默认 131072 (128K)
+    worker_capacity: u32 = 131072,
+    /// 每个 Worker 允许的最大连接数，默认 131072 (128K)
+    max_conns_per_worker: u32 = 131072,
+    /// HTTP Keep-Alive 配置
+    keepalive: KeepAliveConfig = .{},
+    /// 性能调优配置
+    tuning: TuningConfig = .{},
+    /// 阶段三：TLS 配置
+    tls: TlsConfig = .{},
+    /// 反向代理配置（P3）
+    proxy: ProxyConfig = .{},
+    /// 流量守卫配置（[guard] 段，默认关闭）
+    guard: GuardConfig = .{},
+    /// L3/L4 防火墙配置（[firewall] 段，默认关闭）
+    firewall: FirewallConfig = .{},
+    /// 访问日志配置（[access_log] 段，默认关闭）
+    access_log: AccessLogConfig = .{},
+    /// 指标/超时快照配置（[metrics] 段）
+    metrics: MetricsConfig = .{},
+    /// HTTP 请求体字节上限（H1/H2 共用；此前硬编码在 parser 内）
+    max_body_bytes: usize = 1024 * 1024,
+    /// 由解析器分配、由 deinit 统一释放的字符串（所有权追踪，避免指针比较误判）。
+    owned_strings: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    /// 创建默认配置实例
+    pub fn init(allocator: std.mem.Allocator) Config {
+        return .{
+            .upstreams = std.ArrayListUnmanaged(UpstreamConfig).empty,
+            .allocator = allocator,
+        };
+    }
+
+    /// 复制字符串并登记所有权；append 失败时回滚释放，防止泄漏。
+    pub fn dupeOwned(self: *Config, val: []const u8) ![]const u8 {
+        const copy = try self.allocator.dupe(u8, val);
+        errdefer self.allocator.free(copy);
+        try self.owned_strings.append(self.allocator, copy);
+        return copy;
+    }
+
+    /// 释放动态分配的配置资源
+    pub fn deinit(self: *Config) void {
+        for (self.upstreams.items) |item| {
+            self.allocator.free(item.host);
+        }
+        self.upstreams.deinit(self.allocator);
+        for (self.owned_strings.items) |s| self.allocator.free(s);
+        self.owned_strings.deinit(self.allocator);
+    }
+
+    /// TOML 段落状态（同一时刻最多一个为 true；实现见 config_parse.zig）。
+    pub const SectionState = parser.SectionState;
+
+    /// 从 TOML 文件加载配置
+    pub fn load(self: *Config, path: []const u8) !void {
+        const data = try self.readConfigFile(path);
+        defer self.allocator.free(data);
+
+        var sections = SectionState{};
+        var line_it = std.mem.splitScalar(u8, data, '\n');
+        while (line_it.next()) |line| {
+            try self.parseLine(line, &sections);
+        }
+    }
+
+    /// 读取配置文件内容（绝对路径循环读至 EOF，相对路径上限 1MB）。
+    fn readConfigFile(self: *Config, path: []const u8) ![]u8 {
+        if (std.fs.path.isAbsolute(path)) {
+            // P2-fix: 循环读至 EOF。原实现单次 read 且缓冲固定 4096B，
+            // 大于 4KB 的绝对路径配置文件会被静默截断（后半配置丢失）。
+            const zpath = self.allocator.dupeZ(u8, path) catch return error.FileNotFound;
+            defer self.allocator.free(zpath);
+            const fd = std.os.linux.open(zpath.ptr, .{ .ACCMODE = .RDONLY }, 0);
+            if (std.os.linux.errno(fd) != .SUCCESS) return error.FileNotFound;
+            const sfd: i32 = @intCast(fd);
+            defer _ = std.os.linux.close(sfd);
+            var list = std.ArrayList(u8).empty;
+            errdefer list.deinit(self.allocator);
+            var rbuf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.os.linux.read(sfd, &rbuf, rbuf.len);
+                if (std.os.linux.errno(n) != .SUCCESS) return error.ReadError;
+                if (n == 0) break;
+                try list.appendSlice(self.allocator, rbuf[0..@intCast(n)]);
+            }
+            return list.toOwnedSlice(self.allocator) catch |e| return e;
+        }
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        // P2-fix: 上限从 4096 提升到 1MB，避免稍大的相对路径配置文件被误判 FileNotFound
+        return std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(1 << 20)) catch return error.FileNotFound;
+    }
+
+    /// 解析单行：段落头切换状态，键值行按当前段落分发（实现见 config_parse.zig）。
+    pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void {
+        return parser.parseLine(self, line, sections);
+    }
+
+    /// 严格配置合规性校验（Fail-Fast 阻断暗坑）:
+    /// 1. HTTP/3 必须强依赖 TLS (RFC 9000/9001，QUIC 握手加密不可分割，无明文 h3c)。
+    /// 2. 若开启 TLS，cert_file 与 key_file 必须非空且物理存在、具有读权限。
+    /// 3. 若未开启 HTTP/3 且未开启 TLS，则允许作为明文 HTTP/1.1 与 HTTP/2 (h2c) 自由运行。
+    pub fn validate(self: *const Config) !void {
+        if (self.enable_http3) {
+            if (!self.tls.enabled) {
+                std.log.warn(
+                    \\
+                    \\================================================================================
+                    \\ [CONFIG ERROR] HTTP/3 启动阻断: 未启用 TLS 传输层加密！
+                    \\--------------------------------------------------------------------------------
+                    \\ 协议规范说明 (RFC 9000 §5 / RFC 9001 §4):
+                    \\   QUIC 传输协议与 TLS 1.3 握手深度耦合，数据帧全部要求线速加密保护。
+                    \\   标准中不存在明文 HTTP/3（无 "h3c" 模式）。未开启 TLS 握手将彻底卡死。
+                    \\
+                    \\ 解决方案 (二选一):
+                    \\   方案 A (使用安全 HTTP/3):
+                    \\     在配置文件 [tls] 段中开启 TLS 并指定证书与私钥:
+                    \\       [tls]
+                    \\       enabled = true
+                    \\       cert_file = "certs/server.crt"
+                    \\       key_file  = "certs/server.key"
+                    \\
+                    \\   方案 B (使用纯明文 HTTP/1.1 与 HTTP/2 h2c):
+                    \\     在配置文件中显式关闭 HTTP/3:
+                    \\       enable_http3 = false
+                    \\================================================================================
+                    \\
+                , .{});
+                return error.Http3RequiresTls;
+            }
+        }
+
+        if (self.tls.enabled) {
+            if (self.tls.cert_file.len == 0 or self.tls.key_file.len == 0) {
+                std.log.warn(
+                    \\
+                    \\================================================================================
+                    \\ [CONFIG ERROR] TLS 配置缺失: 证书或私钥文件路径未指定！
+                    \\--------------------------------------------------------------------------------
+                    \\ 当前配置:
+                    \\   cert_file = "{s}"
+                    \\   key_file  = "{s}"
+                    \\ 修复方式:
+                    \\   请在 [tls] 段配置有效的 cert_file 与 key_file 路径。
+                    \\================================================================================
+                    \\
+                , .{ self.tls.cert_file, self.tls.key_file });
+                return error.TlsCertificateMissing;
+            }
+
+            if (!checkFileReadable(self.tls.cert_file)) {
+                std.log.warn(
+                    \\
+                    \\================================================================================
+                    \\ [CONFIG ERROR] TLS 证书文件不存在或无读取权限！
+                    \\--------------------------------------------------------------------------------
+                    \\ 探测路径: "{s}"
+                    \\ 修复方式:
+                    \\   请检查证书文件是否存在，或当前用户是否有读取权限。
+                    \\================================================================================
+                    \\
+                , .{self.tls.cert_file});
+                return error.TlsCertFileNotFound;
+            }
+
+            if (!checkFileReadable(self.tls.key_file)) {
+                std.log.warn(
+                    \\
+                    \\================================================================================
+                    \\ [CONFIG ERROR] TLS 私钥文件不存在或无读取权限！
+                    \\--------------------------------------------------------------------------------
+                    \\ 探测路径: "{s}"
+                    \\ 修复方式:
+                    \\   请检查私钥文件是否存在，或当前用户是否有读取权限。
+                    \\================================================================================
+                    \\
+                , .{self.tls.key_file});
+                return error.TlsKeyFileNotFound;
+            }
+
+            if (self.tls.ocsp_file.len > 0 and !checkFileReadable(self.tls.ocsp_file)) {
+                std.log.warn(
+                    \\
+                    \\================================================================================
+                    \\ [CONFIG ERROR] TLS OCSP 文件不存在或无读取权限！
+                    \\--------------------------------------------------------------------------------
+                    \\ 探测路径: "{s}"
+                    \\ 修复方式:
+                    \\   请检查 OCSP 文件是否存在，或留空 ocsp_file 关闭 stapling。
+                    \\================================================================================
+                    \\
+                , .{self.tls.ocsp_file});
+                return error.TlsOcspFileNotFound;
+            }
+        }
+
+        if (self.access_log.enabled) {
+            const path = self.access_log.path;
+            if (path.len == 0 or
+                path.len >= std.fs.max_path_bytes or
+                !std.fs.path.isAbsolute(path) or
+                std.mem.indexOfScalar(u8, path, 0) != null)
+            {
+                std.log.warn("access_log: invalid path '{s}' (must be a non-empty absolute path)", .{path});
+                return error.InvalidAccessLogPath;
+            }
+        }
+
+        if (self.metrics.proc_dir.len > 0) {
+            const dir = self.metrics.proc_dir;
+            if (dir.len >= std.fs.max_path_bytes or
+                !std.fs.path.isAbsolute(dir) or
+                std.mem.indexOfScalar(u8, dir, 0) != null)
+            {
+                std.log.warn("metrics: invalid proc_dir '{s}' (must be an absolute path)", .{dir});
+                return error.InvalidMetricsDir;
+            }
+        }
+    }
+};

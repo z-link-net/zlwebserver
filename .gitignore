@@ -1,0 +1,25 @@
+.workdata
+
+.zig-*
+
+zig-*
+
+CLAUDE.md
+
+.claude
+
+plans
+
+.vscode
+# Added by code-review-graph
+.code-review-graph/
+scratch/
+__pycache__/
+*.pyc
+
+certs
+certs/server.crt
+certs/server.key
+www/big*.bin
+bench.env
+*.env

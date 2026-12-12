@@ -1,0 +1,41 @@
+# 运行时由 ZLWEBSERVER_DRIVER 控制（user / user-direct / kernel），本样例不设置。
+workers = 4
+port = 8080
+http2_port = 8443
+http3_port = 9443
+enable_http3 = true
+quic_engine = "native"
+static_root = "www"
+worker_capacity = 4096
+max_conns_per_worker = 4096
+
+# 指标/超时快照写入目录（metrics、timeout、app_stage 等 proc 文件）
+[metrics]
+proc_dir = "/var/run/zlwebserver"
+
+[keepalive]
+idle_timeout_secs = 60
+max_requests = 0
+
+[tuning]
+control_reap_budget = 8192
+control_accept_budget = 8192
+control_outgoing_budget = 8192
+control_busy_poll_interval = 64
+profile_sample_rate = 0
+zero_copy_tx = false
+reap_batch_size = 512
+adaptive_spin_count = 128
+shm_magazine_capacity = 512
+shm_magazine_batch_refill = 256
+
+# [logging] 段不被解析器识别（启动会告警并整体忽略）；日志级别由编译期 .warn 固定。
+# [logging]
+# level = "info"
+
+[tls]
+enabled = true
+cert_file = "certs/server.crt"
+key_file = "certs/server.key"
+# ocsp_file = "certs/ocsp.der"
+cipher_suite = "aes_128_gcm"

@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ZLWebServer | 下一代用户态 Web 服务器</title>
+    <link rel="stylesheet" href="style.css">
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;700&family=JetBrains+Mono&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="glass-container">
+        <header>
+            <div class="logo">ZL<span>WebServer</span></div>
+            <nav>
+                <span class="badge">ABC Architecture</span>
+                <span class="badge">Kernel Bypass</span>
+            </nav>
+        </header>
+
+        <main>
+            <section class="hero">
+                <h1>突破内核瓶颈，重塑<span>网络极限</span></h1>
+                <p>基于 ZLStack 用户态协议栈，采用 A+B+C 混合架构，为极致性能而生。</p>
+            </section>
+
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <h3>10M+</h3>
+                    <p>并发连接支持</p>
+                </div>
+                <div class="stat-card">
+                    <h3>0ms</h3>
+                    <p>内核上下文切换</p>
+                </div>
+                <div class="stat-card">
+                    <h3>Zero</h3>
+                    <p>内存拷贝损耗</p>
+                </div>
+            </div>
+
+            <div class="terminal">
+                <div class="terminal-header">
+                    <span class="dot red"></span>
+                    <span class="dot yellow"></span>
+                    <span class="dot green"></span>
+                    <span class="title">zlwebserver.toml</span>
+                </div>
+                <pre><code>[server]
+port = 8080
+workers = 16
+static_root = "./www"
+
+[[upstreams]]
+node = "127.0.0.1:9000"</code></pre>
+            </div>
+        </main>
+
+        <footer>
+            <p>© 2026 Z-Link-Net Project. Powered by Zig & ZLStack.</p>
+        </footer>
+    </div>
+    <div class="bg-gradient"></div>
+</body>
+</html>
