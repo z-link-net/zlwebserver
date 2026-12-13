@@ -11,23 +11,57 @@ const config = @import("core/config.zig");
 
 pub var cli_config_path: ?[]const u8 = null;
 
+/// `-d <dir>` 展开后的配置文件路径缓冲；仅启动期写入，长度受 max_path_bytes 限制。
+var cli_config_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+
 pub fn envValue(name: [:0]const u8) ?[]const u8 {
     const raw = std.c.getenv(name) orelse return null;
     return std.mem.span(raw);
 }
 
+/// 解析 CLI 覆盖：`-c/--config <file>` 优先于 `-d/--config-dir <dir>`。
+/// `-d` 等价于 `<dir>/zlwebserver.toml`。
 pub fn parseCliConfig(args: std.process.Args) ?[]const u8 {
-    var pending = false;
-    for (args.vector[1..]) |arg_ptr| {
-        const arg = std.mem.span(arg_ptr);
-        if (pending) return arg;
+    return parseCliArgv(args.vector);
+}
+
+fn parseCliArgv(argv: []const [*:0]const u8) ?[]const u8 {
+    var file: ?[]const u8 = null;
+    var dir: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = std.mem.span(argv[i]);
         if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
-            pending = true;
+            if (i + 1 < argv.len) {
+                i += 1;
+                file = std.mem.span(argv[i]);
+            }
             continue;
         }
-        if (std.mem.startsWith(u8, arg, "--config=")) return arg["--config=".len..];
+        if (std.mem.startsWith(u8, arg, "--config=")) {
+            file = arg["--config=".len..];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--config-dir")) {
+            if (i + 1 < argv.len) {
+                i += 1;
+                dir = std.mem.span(argv[i]);
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--config-dir=")) {
+            dir = arg["--config-dir=".len..];
+        }
     }
+    if (file) |path| return path;
+    if (dir) |directory| return joinConfigDir(directory);
     return null;
+}
+
+fn joinConfigDir(directory: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, directory, "/");
+    if (trimmed.len == 0) return null;
+    return std.fmt.bufPrint(&cli_config_dir_buf, "{s}/zlwebserver.toml", .{trimmed}) catch null;
 }
 
 pub fn configPath() []const u8 {
@@ -146,4 +180,33 @@ pub fn waitBindDelay() void {
         .nsec = @intCast((delay_ms % 1000) * std.time.ns_per_ms),
     };
     _ = std.os.linux.nanosleep(&req, null);
+}
+
+test "main_env: CLI -c prefers config file" {
+    const argv = [_][*:0]const u8{ "zlwebserver", "-c", "/tmp/a.toml" };
+    try std.testing.expectEqualStrings("/tmp/a.toml", parseCliArgv(&argv).?);
+}
+
+test "main_env: CLI --config= accepts inline path" {
+    const argv = [_][*:0]const u8{ "zlwebserver", "--config=/etc/zlwebserver.toml" };
+    try std.testing.expectEqualStrings("/etc/zlwebserver.toml", parseCliArgv(&argv).?);
+}
+
+test "main_env: CLI -d expands directory to zlwebserver.toml" {
+    const argv = [_][*:0]const u8{ "zlwebserver", "-d", "/etc/zlwebserver/" };
+    try std.testing.expectEqualStrings("/etc/zlwebserver/zlwebserver.toml", parseCliArgv(&argv).?);
+}
+
+test "main_env: CLI -c wins over -d regardless of order" {
+    const argv_a = [_][*:0]const u8{ "zlwebserver", "-d", "/etc/zlwebserver", "-c", "/tmp/a.toml" };
+    try std.testing.expectEqualStrings("/tmp/a.toml", parseCliArgv(&argv_a).?);
+    const argv_b = [_][*:0]const u8{ "zlwebserver", "-c", "/tmp/a.toml", "-d", "/etc/zlwebserver" };
+    try std.testing.expectEqualStrings("/tmp/a.toml", parseCliArgv(&argv_b).?);
+}
+
+test "main_env: CLI missing option value is ignored" {
+    const argv = [_][*:0]const u8{ "zlwebserver", "-c" };
+    try std.testing.expect(parseCliArgv(&argv) == null);
+    const argv_dir = [_][*:0]const u8{ "zlwebserver", "-d" };
+    try std.testing.expect(parseCliArgv(&argv_dir) == null);
 }

@@ -50,7 +50,7 @@ cat /var/run/zlwebserver/metrics | head
 | 启动即退出，日志：`issueIpcCommand: received EOF` → `ZLCORE_SESSION_LOST` → `[WORKER_INIT] Worker 0 initWithProvider failed: error.Eof` | 是否带 `-Dhttp3` 且 **未起 zlstackd** | 实测：H3 构建的 QUIC 传输经 zlcore `QuicTransportProvider`（UDS）获取，控制面不可达即 Worker 初始化失败（[worker_ops_init.zig](../../src/core/worker_ops_init.zig) 的 `initWithProvider` 失败路径）。先起 zlstackd，或用 `-Dhttp3=false` 重编 |
 | posix 后端启动后客户端连不上 | `Net.initRuntime failed` | 内核栈驱动初始化失败；确认 `ZLWEBSERVER_DRIVER=posix` |
 | 想确认实际生效配置 | 见 [08](08-configuration.md) §12 | 多个字段是死配置，改 TOML 不生效 |
-| 配置路径不对 | 环境变量优先级 | `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `./zlwebserver.toml`；相对路径以**工作目录**为准，不是二进制所在目录 |
+| 配置路径不对 | 命令行/环境变量优先级 | `-c/--config` → `-d/--config-dir` → `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `./zlwebserver.toml`；相对路径以**工作目录**为准，不是二进制所在目录 |
 
 ## 4. 连接与调度
 

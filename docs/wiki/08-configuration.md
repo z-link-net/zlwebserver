@@ -6,7 +6,7 @@
 
 ## 1. 配置文件加载
 
-- 路径优先级：`ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `zlwebserver.toml`（工作目录）。
+- 路径优先级：`-c/--config <file>` → `-d/--config-dir <dir>`（即 `<dir>/zlwebserver.toml`）→ `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `zlwebserver.toml`（工作目录）。
 - 格式为**简化 TOML 行解析器**（非通用 TOML 库）：支持 `#` 注释、`[section]` 分段、`key = value`；值侧引号与行内 `#` 注释被剥离；`[[upstreams]]` 以段名匹配处理。
 - 读取健壮性（P2-fix 实测）：绝对路径循环读至 EOF、相对路径上限 1MB（旧实现单次 4096B 读会静默截断大文件）。
 - 未知键（顶层或段内）**告警后继续加载**：计数累加到 `config.unknown_key_warnings`（原子变量），已知键仍照常生效；便于发现拼写错误而不中断启动。

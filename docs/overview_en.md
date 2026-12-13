@@ -54,8 +54,8 @@ Full build/deploy details: [02-build-deploy](wiki/02-build-deploy.md).
 ./zig-out/bin/zlwebserver
 ```
 
-Configuration lookup order: `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` →
-`zlwebserver.toml` in the working directory.
+Configuration lookup order: `-c/--config` → `-d/--config-dir` (`<dir>/zlwebserver.toml`) →
+`ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `zlwebserver.toml` in the working directory.
 
 Minimal configuration:
 

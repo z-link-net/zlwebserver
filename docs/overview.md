@@ -51,7 +51,7 @@ zig build test-http3        # Http3Adapter 相关子集
 ./zig-out/bin/zlwebserver
 ```
 
-配置查找顺序：`ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → 工作目录下 `zlwebserver.toml`。
+配置查找顺序：`-c/--config` → `-d/--config-dir`（读取 `<dir>/zlwebserver.toml`）→ `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → 工作目录下 `zlwebserver.toml`。
 
 最小配置：
 

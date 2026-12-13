@@ -10,15 +10,15 @@
 
 > 注：本页行数为当前源码全量重测（2026-12-05）。为打破循环依赖新增 `core/worker_base.zig` 与 `core/worker_ops_test.zig`；为控制文件规模将配置测试拆到 `core/config_test.zig`；为收敛 H1/H2/H3 重复预检新增 `filter/preflight.zig`；入口层 `main.zig` 拆为 `main_env.zig`（环境/配置）、`main_boot.zig`（启动装配）、`main_lifecycle.zig`（信号/主循环/关停）、`main_test.zig`（测试）；`pipeline.zig` 的采样/阶段时钟等冷辅助外提为 `pipeline_stats.zig`，测试外提为 `pipeline_test.zig`（热路径状态机不跨文件）。`io.zig`、`logger_thread.zig`、`sm_crypto.zig`、`radix_router.zig`、`plugins.zig`、`task_pool.zig` **保留为未接线模块**（无生产调用方；已纳入 `main.zig` 测试聚合的编译见证，见 §1.1 说明）。原 `comptime/dummy_zlquic.zig` 桩与未使用的 `build_options_witness.zig` 已删除，QUIC 凭证加载在 `core/quic_credentials.zig`。P3 进一步拆分：`config.zig` 的值类型外提为 `core/config_types.zig`；`tls_engine.zig` 的握手/记录层/测试分别外提为 `tls_engine_handshake.zig`、`tls_engine_io.zig`、`tls_engine_test.zig`；`pipeline_test.zig` 与 `worker_test.zig` 共用 `core/test_mock_net.zig`。随后 P0/P1 继续拆分：解耦 accept/出站、UDP 路由、HTTP/2 session（constants/stream/response/frames）与 pipeline 的 TLS/H2 冷分支外提。
 
-### 1.1 src 根与编译期门面（6 文件 / 1,102 行）
+### 1.1 src 根与编译期门面（6 文件 / 1,240 行）
 
 | 文件 | 行数 | 状态 | 说明 |
 |------|-----|------|------|
 | [main.zig](../../src/main.zig) | 109 | 生产 | 进程入口：`std_options`/信号安装/驱动选择/测试聚合 |
-| [main_env.zig](../../src/main_env.zig) | 115 | 生产 | CLI/环境变量/配置路径、运行时长/排空超时/绑定延迟解析（env 覆盖表驱动） |
+| [main_env.zig](../../src/main_env.zig) | 212 | 生产 | CLI（`-c/--config`、`-d/--config-dir`）/环境变量/配置路径、运行时长/排空超时/绑定延迟解析（env 覆盖表驱动） |
 | [main_boot.zig](../../src/main_boot.zig) | 314 | 生产 | 启动装配：静态/过滤/代理/调优接线、Worker/TLS/监听器/健康检查 |
 | [main_lifecycle.zig](../../src/main_lifecycle.zig) | 336 | 生产 | 运行期：信号/热加载/排空/watchdog/关停回收 |
-| [main_test.zig](../../src/main_test.zig) | 119 | 测试 | 入口层 10 个单测（配置路径/env 覆盖/解析回退/worker 计数/watchdog 判定） |
+| [main_test.zig](../../src/main_test.zig) | 160 | 测试 | 入口层 14 个单测（配置路径/env 覆盖/解析回退/worker 计数/watchdog 判定） |
 | [verify_proxy_dns.zig](../../src/verify_proxy_dns.zig) | 109 | 工具 | 代理 DNS 解析验证工具（独立可执行） |
 
 ### 1.2 core/ —— 调度与框架层（53 文件 / 10,668 行）

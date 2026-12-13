@@ -78,8 +78,18 @@ node = "127.0.0.1:9000"
 ### 3. 运行
 
 ```bash
-./zig-out/bin/zlwebserver
+# 默认：读取当前目录 zlwebserver.toml（不存在则尝试 ./zlwebserver/zlwebserver.toml）
+zlwebserver
+
+# 指定配置文件
+zlwebserver -c /etc/zlwebserver/zlwebserver.toml
+zlwebserver --config=/etc/zlwebserver/zlwebserver.toml
+
+# 指定配置目录：等价于读取 <dir>/zlwebserver.toml
+zlwebserver -d /etc/zlwebserver
 ```
+
+配置路径优先级：`-c/--config` > `-d/--config-dir` > `ZLWEBSERVER_CONFIG` > `ZLWEBSERVER_CONFIG_FILE` > 工作目录探测。相对路径均以**工作目录**为准。
 
 ## 自查监控
 

@@ -48,7 +48,7 @@ zig build -Doptimize=ReleaseFast
 # posix 内核栈路径（无需 AF_XDP 硬件）
 zig build -Denable-zlstack=false -Doptimize=ReleaseFast
 
-# 运行（读取当前目录 zlwebserver.toml，可用 ZLWEBSERVER_CONFIG 指定路径）
+# 运行（默认读取当前目录 zlwebserver.toml；可用 -c <file> 或 -d <dir> 指定）
 ./zig-out/bin/zlwebserver
 ```
 

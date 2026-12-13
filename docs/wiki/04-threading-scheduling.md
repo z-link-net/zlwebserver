@@ -15,7 +15,7 @@
 ## 2. main 启动序列（mainWithNet，main_lifecycle.zig）
 
 1. `trace.initShm()` 初始化追踪共享内存。
-2. `ConfigManager.init(cfg_path)` 加载 TOML（路径优先 `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `zlwebserver.toml`）。
+2. `ConfigManager.init(cfg_path)` 加载 TOML（路径优先 `-c/--config` → `-d/--config-dir` → `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `zlwebserver.toml`）。
 3. `applyEnvOverrides(cfg)`：环境变量覆盖 port/tls.port/enable_http3/quic_port/max_concurrent_streams/worker_capacity/max_conns_per_worker/workers/zero_copy_tx/spin_count。
 4. 静态服务接线：`setStaticRoot` + `initFileCache` + `preloadRoot()`（递归 mmap 预热，限量防地址空间膨胀）。
 5. 安全接线：`guard.forContext(ctx).configure(...)`（含 per-IP）、`firewall.forContext(ctx).configure(...)`（默认进程级实例；ServerInstance 可注入独立实例）。
