@@ -115,7 +115,7 @@ pub const Config = struct {
     rewrite_cur_epoch: u32 = 0,
     /// 多站点规则（[[sites]]）
     sites: std.ArrayListUnmanaged(types.SiteConfig) = .empty,
-    /// [[sites]] 表边界计数：host 为表头；root 仅作用于本表。
+    /// [[sites]] 表边界计数：host 为表头；root/proxy_prefix 仅作用于本表。
     site_epoch: u32 = 0,
     site_cur_epoch: u32 = 0,
     allocator: std.mem.Allocator,
@@ -207,6 +207,10 @@ pub const Config = struct {
         for (self.sites.items) |item| {
             self.allocator.free(item.host);
             self.allocator.free(item.root);
+            self.allocator.free(item.proxy_prefix);
+            self.allocator.free(item.cert_file);
+            self.allocator.free(item.key_file);
+            self.allocator.free(item.ocsp_file);
         }
         self.sites.deinit(self.allocator);
         for (self.owned_strings.items) |s| self.allocator.free(s);
@@ -356,6 +360,17 @@ pub const Config = struct {
                     \\
                 , .{self.tls.ocsp_file});
                 return error.TlsOcspFileNotFound;
+            }
+
+            for (self.sites.items) |site| {
+                if (site.cert_file.len == 0 and site.key_file.len == 0) continue;
+                if (site.cert_file.len == 0 or site.key_file.len == 0) {
+                    std.log.warn("sites: host={s} 的 cert_file/key_file 必须同时配置", .{site.host});
+                    return error.TlsCertificateMissing;
+                }
+                if (!checkFileReadable(site.cert_file)) return error.TlsCertFileNotFound;
+                if (!checkFileReadable(site.key_file)) return error.TlsKeyFileNotFound;
+                if (site.ocsp_file.len > 0 and !checkFileReadable(site.ocsp_file)) return error.TlsOcspFileNotFound;
             }
         }
 

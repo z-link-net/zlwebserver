@@ -87,7 +87,7 @@ cat /var/run/zlwebserver/metrics | head
 | TLS 握手失败 | `[TLS_DBG] TLS 握手失败 conn=…`、`TLS 验证 Client Finished 失败` | 证书/私钥不匹配、客户端 TLS 版本过低（服务端仅 1.3）、SNI 不受理 |
 | TLS 数据解密失败 | `TLS 解密失败 conn=…`、`TLS decryptRecord 失败 conn=… seq=…` | 记录层分片或密钥序错；优先检查是否回退了 P1-fix 记录分片 |
 | 大 HTTPS 响应截断 | 响应在 16KB 边界截断 | 记录分片路径被回退；确认 `encryptAndSend` 按 16384B 分片（[06](06-protocols.md) §4.2） |
-| 请求体上传被拒 | 411（单独 `Transfer-Encoding`）/ 400（TE+CL、CL 冲突、obs-fold） | chunked 不支持；改用 `Content-Length`。注意 2026-10 之前的旧构建是**静默断连无响应** |
+| 请求体上传被拒 | 411（非 chunked/重复 `Transfer-Encoding`）/ 400（TE+CL、CL 冲突、obs-fold、chunk 语法错误） | 精确 `chunked` 已支持；注意 2026-10 之前的旧构建是**静默断连无响应** |
 | 头部过大被拒 | 413 | 头部超 16KB |
 | H3 不通 | `curl --http3` 失败 | 编译未带 `-Dhttp3`、QUIC 端口/防火墙、Alt-Svc 通告端口与实际不一致 |
 

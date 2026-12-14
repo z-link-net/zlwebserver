@@ -173,7 +173,10 @@ pub fn Worker(comptime Net: type) type {
         /// QUIC 协议引擎（抽象驱动句柄，具体引擎由 zlcore 工厂选定）
         quic_engine: ?QuicEngineV2 = null,
         quic_tp_provider: if (build_options.enable_zlstack) ?*zlcore.quic.transport_provider.QuicTransportProvider else ?*anyopaque = null,
-        quic_hs_provider: ?*zlcore.quic.tls_handshake_provider.QuicTlsHandshakeProvider = null,
+        /// QUIC 握手提供者稳定外壳：证书热加载只替换内部凭据，不重建引擎。
+        quic_cert_provider: ?*@import("quic_cert_provider.zig").SwappableProvider = null,
+        /// 已应用的证书热加载代际（Worker 本地缓存）。
+        tls_cert_reload_seq: u64 = 0,
         /// drain 路径 ingest 硬故障累计计数（首发与每 1024 次告警一次）
         udp_ingest_failed: u64 = 0,
         /// 跨 Worker 对等分发无锁环形队列（UDP/QUIC 数据报在 Worker 间高效派发，多生产单消费）
@@ -524,7 +527,36 @@ pub fn Worker(comptime Net: type) type {
 
         /// Phase 4 拆分：实现见 worker_quic.zig
         fn service_maintenance(self: *Self, now: i128, idle_count: *usize, has_event: *bool, loop_iter: usize) void {
+            self.maybeReloadQuicCerts();
             worker_quic.serviceMaintenance(Net, self, now, idle_count, has_event, loop_iter);
+        }
+
+        /// 证书热加载：主线程发布代际后，Worker 在事件循环边界重建 QUIC provider。
+        pub fn maybeReloadQuicCerts(self: *Self) void {
+            const seq = self.server_ctx.tlsCertReloadSeq();
+            if (seq == self.tls_cert_reload_seq) return;
+            const wrapper = self.quic_cert_provider orelse {
+                self.tls_cert_reload_seq = seq;
+                return;
+            };
+            var cert_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var key_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var ocsp_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const snap = self.server_ctx.snapshotTlsCertReload(&cert_buf, &key_buf, &ocsp_buf);
+            self.tls_cert_reload_seq = snap.seq;
+            if (snap.cert_len == 0 or snap.key_len == 0) return;
+            const ocsp: ?[]const u8 = if (snap.ocsp_len > 0) ocsp_buf[0..snap.ocsp_len] else null;
+            const provider = @import("quic_credentials.zig").createWithOcsp(
+                self.allocator,
+                cert_buf[0..snap.cert_len],
+                key_buf[0..snap.key_len],
+                ocsp,
+            ) catch |err| {
+                std.log.err("[Worker {}] QUIC 证书热加载失败: {s}，继续使用旧凭据", .{ self.cpu_id, @errorName(err) });
+                return;
+            };
+            wrapper.replace(provider);
+            std.log.info("[Worker {}] QUIC 证书热加载成功", .{self.cpu_id});
         }
 
         /// Phase 3 拆分：实现见 worker_ops_udp.zig（跨文件调用需 pub）

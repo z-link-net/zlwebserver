@@ -9,13 +9,14 @@
 
 - **P0 静态协议**：条件请求 `304`、单段 `Range` `206/416`、`Date`/`Server`/`Vary`/`ETag`/`Last-Modified`/`Accept-Ranges`、静态 `405` 与 `OPTIONS`/`OPTIONS *` 的 `Allow`；H1/H2/H3 语义一致（H2 经 `emitResponseHeadersEx` HPACK 字面量编码发送响应头）。
 - **P1**：负载均衡 `[proxy].lb`（round_robin 加权 / least_conn / ip_hash）+ `[[upstreams]].weight`；静态预压缩 sidecar 协商（`Accept-Encoding`/`Content-Encoding`/`Vary`）；指令化 `[[redirects]]`/`[[headers]]`/`[[rewrites]]`。
-- **P2**：访问日志轮转（`max_size_bytes`/`keep_files`/`max_age_secs`）；`/metrics` Prometheus 文本（主 H1 监听 + allowlist，默认关闭）；`[logging].level` 运行期过滤（SIGHUP 热加载，编译期上限 info）；`[[sites]]` 按 Host 选静态根目录。
+- **P2**：访问日志轮转（`max_size_bytes`/`keep_files`/`max_age_secs`）；`/metrics` Prometheus 文本（主 H1 监听 + allowlist，默认关闭）；`[logging].level` 运行期过滤（SIGHUP 热加载，编译期上限 info）；`[[sites]]` 按 Host 选静态根目录、站点级代理前缀与站点证书（TCP/TLS 与 HTTP/3 均按 SNI 选择）。
+- **P2 续（证书热加载）**：SIGHUP 同时重载 TCP/TLS 与 HTTP/3 凭据。TCP 侧新握手立即生效，旧凭据按引用计数延迟到在途握手结束后释放；HTTP/3 侧各 Worker 在下一轮事件循环重建 provider，QUIC 引擎与连接状态不变。整引擎不替换，因此无需每连接引擎绑定，也无需 master-worker。
+- **P3 续（chunked 上传）**：HTTP/1.1 精确 `chunked` 解码（支持 chunk 扩展、trailer 解析后跳过），原始分帧保留给代理透传；TE+CL、非 chunked/重复 TE、chunk 语法错误仍显式拒绝。
 - **P4**：编译期容量 `-Dstatic-path-max` / `-Dworker-flush-batch` / `-Dworker-buffer-pool` / `-Dworker-task-queue` / `-Dworker-udp-queue` / `-Ddecouple-conn-queue` / `-Ddecouple-listener-queue` / `-Ddecouple-event-queue`；`[tuning].idle_sleep_*` 运行期退避阈值（热加载）。
-- **仍待做（均为 L/架构级）**：TLS 回源、H2/gRPC 上游、动态路由（`radix_router` 接线）、证书热加载（需每连接引擎绑定/状态迁移，非简单指针替换）、多站点 per-site 代理前缀/证书、P3 协议深度（chunked 上传、trailers、mTLS、会话恢复、h2c）、运行期 on-the-fly 压缩。
+- **仍待做（均为 L/架构级）**：TLS 回源、H2/gRPC 上游、动态路由（`radix_router` 接线）、P3 协议深度（trailers 透传、mTLS、会话恢复、h2c）、运行期 on-the-fly 压缩。
 
-### 本轮未做：两项 P2 的搁置原因
+### 本轮未做：动态路由
 
-- **证书热加载**：[tls_engine.zig](../../src/protocol/tls/tls_engine.zig) 以 `conn_id` 为键在分片表内持有每连接 TLS 状态，`getOrCreateConn`/`decrypt`/`encryptAndSend` 均按 conn 索引。热加载若直接替换引擎指针，存量连接会落到新引擎并丢失握手/密钥/序列状态；需先实现“每连接绑定引擎/状态迁移”，并非简单引用计数可解，故本轮不仓促改。
 - **动态路由（`radix_router`）**：生产路由当前是 comptime 精确 Wyhash 表，[radix_router.zig](../../src/router/radix_router.zig) 仅有测试引用。接线会改变匹配、路径参数捕获及 H1/H2/H3 分发路径，属路由架构重构，需要独立设计与回归，故本轮保持现状。
 
 ## 1. 能力边界四象限
@@ -25,7 +26,7 @@
 | ✅ 已接入（默认开） | 生产路径有调用方，测试覆盖 | HTTP/1.1、HTTP/2、静态服务、指标自报告 |
 | ⚙️ 已接入（默认关） | 需显式配置开启，默认零影响 | 反向代理 `[proxy]`、限流 `[guard]`、防火墙 `[firewall]`、TLS/HTTP3、访问日志 `[access_log]` |
 | 🚧 已实现未接线 | 有代码、无生产调用方；作为后续能力脚手架保留 | [io.zig](../../src/core/io.zig)、[logger_thread.zig](../../src/core/logger_thread.zig)、[sm_crypto.zig](../../src/protocol/tls/sm_crypto.zig)、[radix_router.zig](../../src/router/radix_router.zig)、[plugins.zig](../../src/filter/plugins.zig)、[task_pool.zig](../../src/core/task_pool.zig) |
-| ❌ 未实现 | 无代码路径 | h2c Upgrade、server push、chunked、mTLS、TLS 会话恢复、gRPC 代理 |
+| ❌ 未实现 | 无代码路径 | h2c Upgrade、server push、mTLS、TLS 会话恢复、gRPC 代理 |
 
 ## 2. 死配置与无效开关（实测）
 
@@ -64,8 +65,8 @@
 - **HTTP/1.1 方法语义部分实现**：静态资源非 GET/HEAD 回 405、`OPTIONS`（含 `OPTIONS *`）回 `Allow`；但精确路由仍只看 path（`HEAD /` 返回 body、`CONNECT` 无隧道），属后续项。
 - 静态条件请求 / Range 已三协议接线（`304` 与 `206/416`，含 `Content-Range`），但仅覆盖静态资源；代理/内置路由无 Range 语义。
 - **压缩仅静态预压缩 sidecar**：按 `Accept-Encoding` 选择已存在的 `<file>.gz/.br/.zst` 并回 `Content-Encoding`；运行期不做 on-the-fly 压缩、不支持代理响应压缩，需运维旁路生成变体。
-- **多站点 `[[sites]]` 仅按 Host 选静态根目录**：代理前缀、证书/SNI 按站点区分尚未接线（需重启生效）。
-- **chunked 上传与 `Expect: 100-continue` 均不支持**，只接受 Content-Length 定界（[14](14-protocol-compliance.md) §2）。
+- **多站点 `[[sites]]` 已支持 Host→静态根目录、站点级代理前缀与站点证书（SNI）**：H1 走异步桥，H2/H3 代理仍回 502；TCP/TLS 与 HTTP/3 均按 SNI 选证，未命中回退默认证书。默认证书可 SIGHUP 热加载；站点证书在启动期装载，变更需重启。
+- **chunked 上传已支持（H1）**；`Expect: 100-continue`、trailers 透传仍不支持，trailer 仅解析后丢弃（[14](14-protocol-compliance.md) §2）。
 - **HTTP/2 明文不支持 h2c Upgrade**，只能用 prior knowledge 或 TLS ALPN。
 - **HTTP/2 流并发默认 16，可运行时下调**：`[tuning].h2_max_streams`（0=沿用编译期容量 `-Dh2-max-streams`，默认 16，上限 128）；一旦调小，高并发多流场景会收到 `REFUSED_STREAM`。
 - **HTTP/2 server push / priority / trailers 未实现**，PUSH_PROMISE 直接判协议错误。
@@ -85,7 +86,7 @@
 - **zlstack 构建不能脱离 zlstackd 单独跑**：H3 的 QUIC 传输经 zlcore `QuicTransportProvider`（UDS）建立，无控制面时 Worker 初始化失败退出（见 [17](17-troubleshooting.md) §3、[02](02-build-deploy.md) §5 注）。
 - 指标**格式**以 `[LIFECYCLE_METRICS]` 与 `=== DIAGNOSTIC METRICS ===` 为准（可见性受日志级别限制，见上条）；README 的 `[METRICS] 活跃连接: …` 是早期示意（[10](10-observability-operations.md) §1 注）。
 - Watchdog 必须同时看 `rx/tx` 字节推进，否则桥接流量会被误判停滞（已修复，勿回退）。
-- 热加载只覆盖 `guard` / `firewall` / `max_body_bytes` / `max_header_bytes`，其余字段需重启（[08](08-configuration.md) §11）。
+- 热加载覆盖 `guard` / `firewall` / `max_body_bytes` / `max_header_bytes` / `[access_log]` / `[metrics]` / `[logging].level` / `[tuning]` 与 TCP/TLS 证书；监听、端口、套件、路由表、`[[upstreams]]`、`[[sites]]` 等仍须重启（[08](08-configuration.md) §11）。
 
 ### 4.4 验证覆盖
 
@@ -130,7 +131,7 @@
 | 需要反向代理（HTTP/1.1 上游） | 可上线，但需按 2 倍资源核算连接容量，并跑 `scripts/proxy_e2e_check.sh` |
 | WebSocket | 可用代理桥透传；上线前补双机 `wscat` 验证 |
 | 需要 mTLS / 会话恢复 / 0-RTT | **不满足**，需在 zlcore TLS 层扩展或前置网关 |
-| 需要自定义 TLS 证书 / 私网 CA | 配置 `[tls].cert_file/key_file` 并重启；EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链 + `ocsp_file` staple；不支持真实/公共 CA 生态）；未配置或不可读时 `validate()` 阻断启动 |
+| 需要自定义 TLS 证书 / 私网 CA | 配置 `[tls].cert_file/key_file`；TCP/TLS 换证可 SIGHUP 热加载（HTTP/3 需重启）；EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链 + `ocsp_file` staple；不支持真实/公共 CA 生态）；未配置或不可读时 `validate()` 阻断启动 |
 | 需要 gRPC | **不满足**（设计性搁置） |
 | 需要路径参数路由 | 需先接线 radix_router，或自行在 handler 内解析 |
 | 安全敏感（IP 封禁/限流） | 必须使用 posix 后端；zlstack 后端拿不到对端 IP |

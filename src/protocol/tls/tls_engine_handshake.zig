@@ -15,18 +15,21 @@ const record = @import("tls_record.zig");
 const handshake = @import("tls_handshake.zig");
 const ContentType = handshake.ContentType;
 
-/// 根据配置加载证书与私钥（纯 Zig，无 OpenSSL）
-pub fn setup(engine: *TlsEngine, cert_path: []const u8, key_path: []const u8, ocsp_path: ?[]const u8, port: u16, cipher_suite_name: []const u8) !void {
-    const credentials = try @import("../../core/quic_credentials.zig").createWithOcsp(engine.allocator, cert_path, key_path, ocsp_path);
-    errdefer credentials.destroy();
+/// 校验单条 TLS record 能承载的证书链上限（初始化与热加载共用）。
+pub fn validateProvider(provider: *@import("zlcore").quic.tls_handshake_provider.QuicTlsHandshakeProvider) !void {
     // TCP 当前在单个有界 TLS record 中发送握手。
     // EC 链沿用 7600B 保守上限；ML-DSA 叶+CA 链约 10.9KB，留出 CV/Finished 余量。
-    if (credentials.cert_entries) |entries| {
+    if (provider.cert_entries) |entries| {
         if (entries.len > 20000) return error.TlsCertificateChainTooLarge;
-    } else if (credentials.creds.?.cert_der.len > 7600) {
+    } else if (provider.creds.?.cert_der.len > 7600) {
         return error.TlsCertificateChainTooLarge;
     }
-    engine.credentials = credentials;
+}
+
+/// 根据配置加载证书与私钥（纯 Zig，无 OpenSSL）
+pub fn setup(engine: *TlsEngine, cert_path: []const u8, key_path: []const u8, ocsp_path: ?[]const u8, port: u16, cipher_suite_name: []const u8) !void {
+    const entry = try engine.loadCredentialEntry(cert_path, key_path, ocsp_path);
+    engine.installCredentialEntry(entry);
     engine.port = port;
     engine.cipher_suite = TlsEngine.parseCipherSuite(cipher_suite_name);
     engine.enabled = true;
@@ -79,7 +82,9 @@ fn handleInitialState(engine: *TlsEngine, conn: *TlsConn, conn_id: u64, Net: any
     // 解析 ClientHello 并执行密钥交换
     const record_data = buf[5 .. 5 + record_len];
     try handshake.processClientHello(&conn.keys, record_data);
-    const credentials = engine.credentials orelse return error.TlsCredentialsRequired;
+    const entry = engine.acquireCredentialsForHost(conn.keys.sni) orelse return error.TlsCredentialsRequired;
+    defer engine.releaseCredentials(entry);
+    const credentials = entry.provider;
     if (!@import("zlcore").quic.tls_handshake_provider.QuicTlsHandshakeProvider.clientOffersScheme(record_data, credentials.creds.?.scheme())) return error.NoSupportedSignatureAlgorithm;
 
     // 构建 ServerHello + 加密握手消息

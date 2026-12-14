@@ -173,14 +173,14 @@ pub fn wireRewrites(server_ctx: *server_context.ServerContext, cfg: *const confi
 pub fn wireSites(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
     var loaded: usize = 0;
     for (cfg.sites.items) |s| {
-        if (s.root.len == 0) {
-            std.log.warn("sites: 规则缺少 root，忽略 (host={s})", .{s.host});
+        if (s.root.len == 0 and s.proxy_prefix.len == 0) {
+            std.log.warn("sites: 规则缺少 root/proxy_prefix，忽略 (host={s})", .{s.host});
             continue;
         }
-        if (sites_mod.addFor(server_ctx, s.host, s.root)) {
+        if (sites_mod.addFor(server_ctx, s.host, s.root, s.proxy_prefix)) {
             loaded += 1;
         } else {
-            std.log.warn("sites: 规则快照失败(表满/池满/非法): {s} -> {s}", .{ s.host, s.root });
+            std.log.warn("sites: 规则快照失败(表满/池满/非法): {s} -> root={s} proxy={s}", .{ s.host, s.root, s.proxy_prefix });
         }
     }
     if (loaded > 0) std.log.info("sites: 已装载 {d} 个站点", .{loaded});
@@ -354,6 +354,20 @@ pub fn initTlsEngine(allocator: std.mem.Allocator, cfg: *const config.Config, se
         }
         const ocsp_path: ?[]const u8 = if (cfg.tls.ocsp_file.len > 0) cfg.tls.ocsp_file else null;
         try eng.setup(cfg.tls.cert_file, cfg.tls.key_file, ocsp_path, cfg.tls.port, cfg.tls.cipher_suite);
+        var site_specs: [server_context.max_sites]tls_engine_mod.SiteCertSpec = undefined;
+        var site_count: usize = 0;
+        for (cfg.sites.items) |site| {
+            if (site.cert_file.len == 0 or site.key_file.len == 0) continue;
+            if (site_count >= site_specs.len) break;
+            site_specs[site_count] = .{
+                .host = site.host,
+                .cert_file = site.cert_file,
+                .key_file = site.key_file,
+                .ocsp_file = site.ocsp_file,
+            };
+            site_count += 1;
+        }
+        try eng.setSiteCredentials(site_specs[0..site_count]);
         tls_engine_mod.setEngineFor(server_ctx, eng);
     }
 }

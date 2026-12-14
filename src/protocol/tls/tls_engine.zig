@@ -15,6 +15,7 @@ const record = @import("tls_record.zig");
 const handshake = @import("tls_handshake.zig");
 
 const Mutex = @import("zlcore").utils.mutex.Mutex;
+const QuicProvider = @import("zlcore").quic.tls_handshake_provider.QuicTlsHandshakeProvider;
 
 const CipherSuite = record.CipherSuite;
 const HandshakeState = handshake.HandshakeState;
@@ -47,6 +48,26 @@ pub const TlsShard = struct {
     conns: std.AutoHashMap(u64, TlsConn),
 };
 
+/// 引用计数的已验证凭据。热加载后旧条目不再对新握手可见，
+/// 但仍由正在握手的连接持有，最后一个持有者释放时才销毁。
+pub const CredentialEntry = struct {
+    provider: *QuicProvider,
+    refs: usize = 1,
+};
+
+/// 站点级证书配置（Host/SNI → 证书）。
+pub const SiteCertSpec = struct {
+    host: []const u8,
+    cert_file: []const u8,
+    key_file: []const u8,
+    ocsp_file: []const u8,
+};
+
+pub const SiteCredential = struct {
+    host: []u8,
+    entry: *CredentialEntry,
+};
+
 pub const TlsEngine = struct {
     allocator: std.mem.Allocator,
     enabled: bool = false,
@@ -54,8 +75,11 @@ pub const TlsEngine = struct {
     cipher_suite: CipherSuite = .aes_128_gcm_sha256,
     shards: [NUM_SHARDS]TlsShard = undefined,
 
-    // 不可变的已验证凭据在所有 worker 线程停止前保持存活。
-    credentials: ?*@import("zlcore").quic.tls_handshake_provider.QuicTlsHandshakeProvider = null,
+    // 凭据切换与引用计数串行化；握手仅短暂持锁取引用，不覆盖密码学运算。
+    cred_lock: Mutex = .{},
+    credentials: ?*CredentialEntry = null,
+    site_creds: [server_context.max_sites]SiteCredential = undefined,
+    site_cred_count: usize = 0,
 
     pub fn parseCipherSuite(name: []const u8) CipherSuite {
         if (std.ascii.eqlIgnoreCase(name, "aes_256_gcm") or
@@ -117,12 +141,142 @@ pub const TlsEngine = struct {
             shard.conns.deinit();
         }
 
-        if (self.credentials) |p| p.destroy();
+        if (self.credentials) |entry| self.releaseCredentials(entry);
+        self.deinitSiteCredentials();
     }
 
     pub inline fn getShard(self: *TlsEngine, conn_id: u64) *TlsShard {
         const h = conn_id ^ (conn_id >> 16);
         return &self.shards[h & (NUM_SHARDS - 1)];
+    }
+
+    /// 加载并校验证书/私钥，返回持有 1 个初始引用的条目。
+    pub fn loadCredentialEntry(self: *TlsEngine, cert_path: []const u8, key_path: []const u8, ocsp_path: ?[]const u8) !*CredentialEntry {
+        const provider = try @import("../../core/quic_credentials.zig").createWithOcsp(self.allocator, cert_path, key_path, ocsp_path);
+        errdefer provider.destroy();
+        try tls_handshake.validateProvider(provider);
+        const entry = try self.allocator.create(CredentialEntry);
+        entry.* = .{ .provider = provider };
+        return entry;
+    }
+
+    /// 原子切换凭据；旧条目按引用计数延迟释放。
+    pub fn installCredentialEntry(self: *TlsEngine, entry: *CredentialEntry) void {
+        self.cred_lock.lock();
+        const old = self.credentials;
+        self.credentials = entry;
+        self.cred_lock.unlock();
+        if (old) |previous| self.releaseCredentials(previous);
+    }
+
+    /// SIGHUP 热加载证书：仅替换凭据，端口/套件/监听状态仍需重启。
+    pub fn reloadCredentials(self: *TlsEngine, cert_path: []const u8, key_path: []const u8, ocsp_path: ?[]const u8) !void {
+        const entry = try self.loadCredentialEntry(cert_path, key_path, ocsp_path);
+        self.installCredentialEntry(entry);
+        std.log.info("TLS 证书热加载成功：{s}（新握手生效，存量连接保持）", .{cert_path});
+    }
+
+    /// 握手取凭据引用；调用方必须在用完后 releaseCredentials。
+    pub fn acquireCredentials(self: *TlsEngine) ?*CredentialEntry {
+        self.cred_lock.lock();
+        defer self.cred_lock.unlock();
+        const entry = self.credentials orelse return null;
+        entry.refs += 1;
+        return entry;
+    }
+
+    pub fn releaseCredentials(self: *TlsEngine, entry: *CredentialEntry) void {
+        self.cred_lock.lock();
+        const dead = self.dropEntryLocked(entry);
+        self.cred_lock.unlock();
+        if (dead) self.destroyEntry(entry);
+    }
+
+    fn dropEntryLocked(self: *TlsEngine, entry: *CredentialEntry) bool {
+        _ = self;
+        entry.refs -= 1;
+        return entry.refs == 0;
+    }
+
+    fn destroyEntry(self: *TlsEngine, entry: *CredentialEntry) void {
+        entry.provider.destroy();
+        self.allocator.destroy(entry);
+    }
+
+    fn deinitSiteCredentials(self: *TlsEngine) void {
+        var dead: [server_context.max_sites]*CredentialEntry = undefined;
+        var dead_count: usize = 0;
+        self.cred_lock.lock();
+        for (self.site_creds[0..self.site_cred_count]) |site| {
+            self.allocator.free(site.host);
+            if (self.dropEntryLocked(site.entry)) {
+                dead[dead_count] = site.entry;
+                dead_count += 1;
+            }
+        }
+        self.site_cred_count = 0;
+        self.cred_lock.unlock();
+        for (dead[0..dead_count]) |entry| self.destroyEntry(entry);
+    }
+
+    /// 全量替换站点证书（SIGHUP 与启动共用）；先加载后切换，失败保留旧集合。
+    pub fn setSiteCredentials(self: *TlsEngine, specs: []const SiteCertSpec) !void {
+        var new_hosts: [server_context.max_sites][]u8 = undefined;
+        var new_entries: [server_context.max_sites]*CredentialEntry = undefined;
+        var built: usize = 0;
+        errdefer {
+            for (new_hosts[0..built], new_entries[0..built]) |host, entry| {
+                self.allocator.free(host);
+                entry.provider.destroy();
+                self.allocator.destroy(entry);
+            }
+        }
+        for (specs) |spec| {
+            if (spec.cert_file.len == 0 or spec.key_file.len == 0) continue;
+            if (built >= server_context.max_sites) break;
+            const ocsp: ?[]const u8 = if (spec.ocsp_file.len > 0) spec.ocsp_file else null;
+            const entry = try self.loadCredentialEntry(spec.cert_file, spec.key_file, ocsp);
+            errdefer self.destroyEntry(entry);
+            const host = try self.allocator.dupe(u8, spec.host);
+            new_hosts[built] = host;
+            new_entries[built] = entry;
+            built += 1;
+        }
+
+        var dead: [server_context.max_sites]*CredentialEntry = undefined;
+        var dead_count: usize = 0;
+        self.cred_lock.lock();
+        for (self.site_creds[0..self.site_cred_count]) |site| {
+            self.allocator.free(site.host);
+            if (self.dropEntryLocked(site.entry)) {
+                dead[dead_count] = site.entry;
+                dead_count += 1;
+            }
+        }
+        for (new_hosts[0..built], new_entries[0..built], 0..) |host, entry, i| {
+            self.site_creds[i] = .{ .host = host, .entry = entry };
+        }
+        self.site_cred_count = built;
+        self.cred_lock.unlock();
+        for (dead[0..dead_count]) |entry| self.destroyEntry(entry);
+        std.log.info("TLS 站点证书已装载 {d} 条（按 SNI 选择）", .{built});
+    }
+
+    /// 按 SNI 选择站点凭据；未命中或未提供 SNI 时回退默认凭据。
+    pub fn acquireCredentialsForHost(self: *TlsEngine, host: ?[]const u8) ?*CredentialEntry {
+        self.cred_lock.lock();
+        defer self.cred_lock.unlock();
+        if (host) |name| {
+            for (self.site_creds[0..self.site_cred_count]) |site| {
+                if (std.ascii.eqlIgnoreCase(site.host, name)) {
+                    site.entry.refs += 1;
+                    return site.entry;
+                }
+            }
+        }
+        const entry = self.credentials orelse return null;
+        entry.refs += 1;
+        return entry;
     }
 
     /// 根据配置加载证书与私钥（纯 Zig，无 OpenSSL）
@@ -241,4 +395,48 @@ pub fn currentEngine() ?*TlsEngine {
 
 pub fn setEngine(engine: ?*TlsEngine) void {
     setEngineFor(&server_context.global, engine);
+}
+
+test "tls_engine: reloadCredentials swaps provider and keeps old on failure" {
+    var engine = TlsEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.setup("certs/server.crt", "certs/server.key", null, 8443, "aes_128_gcm");
+    const first = engine.credentials orelse return error.TestUnexpectedResult;
+    try engine.reloadCredentials("certs/server.crt", "certs/server.key", null);
+    const second = engine.credentials orelse return error.TestUnexpectedResult;
+    try std.testing.expect(second != first);
+
+    var failed = false;
+    engine.reloadCredentials("certs/does-not-exist.crt", "certs/server.key", null) catch {
+        failed = true;
+    };
+    try std.testing.expect(failed);
+    try std.testing.expectEqual(second, engine.credentials.?);
+}
+
+test "tls_engine: site credentials selected by SNI with default fallback" {
+    var engine = TlsEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.setup("certs/server.crt", "certs/server.key", null, 8443, "aes_128_gcm");
+
+    const specs = [_]SiteCertSpec{.{
+        .host = "a.example",
+        .cert_file = "certs/server.crt",
+        .key_file = "certs/server.key",
+        .ocsp_file = "",
+    }};
+    try engine.setSiteCredentials(&specs);
+
+    const default_entry = engine.credentials.?;
+    const site_entry = engine.acquireCredentialsForHost("A.EXAMPLE") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(site_entry != default_entry);
+    engine.releaseCredentials(site_entry);
+
+    const fallback = engine.acquireCredentialsForHost("unknown.example") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(default_entry, fallback);
+    engine.releaseCredentials(fallback);
+
+    const no_sni = engine.acquireCredentialsForHost(null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(default_entry, no_sni);
+    engine.releaseCredentials(no_sni);
 }

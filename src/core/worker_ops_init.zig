@@ -178,7 +178,8 @@ fn initRuntimeDefaults(comptime Net: type, self: anytype, cpu_id: usize, capacit
     self.udp_transport = null;
     self.quic_engine = null;
     self.quic_tp_provider = null;
-    self.quic_hs_provider = null;
+    self.quic_cert_provider = null;
+    self.tls_cert_reload_seq = self.server_ctx.tlsCertReloadSeq();
     self.udp_peer_ring = null;
     self.udp_ingest_failed = 0;
     self.local_stats = .{};
@@ -232,8 +233,31 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                 // 注入 QUIC TLS 1.3 握手提供者（由 zlcore 实现，复用 TCP TLS 引擎原语）
                 const ocsp_path: ?[]const u8 = if (cfg.tls.ocsp_file.len > 0) cfg.tls.ocsp_file else null;
                 const hs_provider = try @import("quic_credentials.zig").createWithOcsp(allocator, cfg.tls.cert_file, cfg.tls.key_file, ocsp_path);
-                self.quic_hs_provider = hs_provider;
-                errdefer hs_provider.destroy();
+                const cert_provider_mod = @import("quic_cert_provider.zig");
+                const wrapper = allocator.create(cert_provider_mod.SwappableProvider) catch |err| {
+                    hs_provider.destroy();
+                    return err;
+                };
+                wrapper.* = cert_provider_mod.SwappableProvider.init(allocator, hs_provider);
+                self.quic_cert_provider = wrapper;
+                errdefer {
+                    wrapper.deinit();
+                    allocator.destroy(wrapper);
+                    self.quic_cert_provider = null;
+                }
+                // per-site SNI：启动期装载站点证书；默认证书仍可 SIGHUP 热加载。
+                for (cfg.sites.items) |site| {
+                    if (site.cert_file.len == 0 or site.key_file.len == 0) continue;
+                    const site_ocsp: ?[]const u8 = if (site.ocsp_file.len > 0) site.ocsp_file else null;
+                    const site_provider = @import("quic_credentials.zig").createWithOcsp(allocator, site.cert_file, site.key_file, site_ocsp) catch |err| {
+                        std.log.err("[WORKER_INIT] Worker {} site cert load failed host={s}: {any}", .{ cpu_id, site.host, err });
+                        return err;
+                    };
+                    wrapper.addSite(site.host, site_provider) catch |err| {
+                        site_provider.destroy();
+                        return err;
+                    };
+                }
 
                 const quic_params = cfg.quic;
                 const quic_cfg = zlcore.quic.config.QuicConfig{
@@ -255,7 +279,7 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                     .dispatch_fn = http3_adapter.Http3Adapter.dispatch,
                 };
                 std.log.warn("[WORKER_INIT] Worker {} creating QUIC engine (want={s})...", .{ cpu_id, @tagName(want) });
-                self.quic_engine = zlcore.quic.createEngine(allocator, quic_cfg, want, hs_provider.provider(), dispatcher) catch |err| {
+                self.quic_engine = zlcore.quic.createEngine(allocator, quic_cfg, want, wrapper.provider(), dispatcher) catch |err| {
                     std.log.err("[WORKER_INIT] Worker {} createEngine failed: {any}", .{ cpu_id, err });
                     return err;
                 };
@@ -351,7 +375,11 @@ pub fn deinit(comptime Net: type, self: anytype) void {
         }
         if (self.udp_transport) |*t| t.deinit();
         if (self.quic_engine) |e| e.deinit();
-        if (self.quic_hs_provider) |p| p.destroy();
+        if (self.quic_cert_provider) |p| {
+            p.deinit();
+            self.allocator.destroy(p);
+            self.quic_cert_provider = null;
+        }
         if (comptime build_options.enable_zlstack) {
             if (self.quic_tp_provider) |p| p.destroy();
         }

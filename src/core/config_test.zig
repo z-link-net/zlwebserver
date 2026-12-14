@@ -752,6 +752,12 @@ test "config: [[sites]] parses host/root per table" {
         \\[[sites]]
         \\host = "b.example"
         \\root = "/srv/b"
+        \\[[sites]]
+        \\host = "c.example"
+        \\proxy_prefix = "/api/"
+        \\cert_file = "certs/server.crt"
+        \\key_file = "certs/server.key"
+        \\ocsp_file = "certs/ocsp.der"
     ;
     const w = std.os.linux.write(sfd, body.ptr, body.len);
     if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
@@ -759,9 +765,16 @@ test "config: [[sites]] parses host/root per table" {
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();
     try cfg.load("zig-test-sites.toml");
-    try std.testing.expectEqual(@as(usize, 2), cfg.sites.items.len);
+    try std.testing.expectEqual(@as(usize, 3), cfg.sites.items.len);
     try std.testing.expectEqualStrings("a.example", cfg.sites.items[0].host);
     try std.testing.expectEqualStrings("/srv/a", cfg.sites.items[0].root);
+    try std.testing.expectEqualStrings("", cfg.sites.items[0].proxy_prefix);
     try std.testing.expectEqualStrings("b.example", cfg.sites.items[1].host);
     try std.testing.expectEqualStrings("/srv/b", cfg.sites.items[1].root);
+    try std.testing.expectEqualStrings("c.example", cfg.sites.items[2].host);
+    try std.testing.expectEqualStrings("", cfg.sites.items[2].root);
+    try std.testing.expectEqualStrings("/api", cfg.sites.items[2].proxy_prefix);
+    try std.testing.expectEqualStrings("certs/server.crt", cfg.sites.items[2].cert_file);
+    try std.testing.expectEqualStrings("certs/server.key", cfg.sites.items[2].key_file);
+    try std.testing.expectEqualStrings("certs/ocsp.der", cfg.sites.items[2].ocsp_file);
 }

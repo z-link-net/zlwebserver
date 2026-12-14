@@ -65,7 +65,7 @@
 | HTTP/2 明文 | 仅 prior knowledge，**无 h2c Upgrade** | 客户端需 `--http2-prior-knowledge` |
 | HTTP/2 并发流 | 16（编译期 `h2_max_streams`） | 高并发客户端需增加连接数 |
 | 代理在 H2/H3 | 命中 `[proxy]` 前缀**同步 502** | 网关型用法必须 H1 或前置 L7 |
-| 请求体定界 | 仅 `Content-Length`；单独 chunked → **411**，TE+CL/CL 冲突/obs-fold → 400 | 旧构建（≤2026-10-24）对这些请求是**静默断连无响应**，升级后客户端会收到显式 4xx，需确认探针/网关能处理 411 |
+| 请求体定界 | `Content-Length` 或精确 `chunked`；非 chunked/重复 TE → **411**，TE+CL/CL 冲突/obs-fold → 400 | 旧构建（≤2026-10-24）对这些请求是**静默断连无响应**，升级后客户端会收到显式 4xx，需确认探针/网关能处理 411 |
 | TLS 证书来源 | 使用 `[tls].cert_file/key_file` 配置证书（经 `quic_credentials.create` 加载并参与握手） | 迁移后用 `openssl s_client` 核对实际出示证书的 CN 与配置一致（[20](20-security-hardening.md) §3） |
 | 错误响应 | 一律 `Connection: close` | 客户端需支持错误后重连 |
 | 超限 | 头 >16KB 或体 >1MB → 413 | 大表单/大 JSON 需调 `max_body_bytes`（可热更） |

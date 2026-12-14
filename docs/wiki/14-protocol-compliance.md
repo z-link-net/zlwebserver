@@ -19,10 +19,10 @@
 | 协议版本 | 部分实现 | 请求行版本不校验；响应模板恒为 `HTTP/1.1` |
 | `Host` | 部分实现 | 作为普通头存在，不做必填校验、不参与虚拟主机 |
 | 请求体定界 | 已实现 | `setRequestFraming` 四条走私防护规则见下表 |
-| `Transfer-Encoding: chunked` | **未实现** | 一律拒绝（`UnsupportedTransferEncoding` → H1 回 **411 Length Required**），只接受 Content-Length 定界 |
+| `Transfer-Encoding: chunked` | **已实现（H1）** | 仅接受精确 `chunked`；解码后交给 handler，原始分帧保留给代理透传；trailer 接受但丢弃；非 chunked/重复 TE → **411** |
 | `Expect: 100-continue` | **未实现** | 全仓 grep 无 `Expect` 处理，客户端会等待至超时或直接发送 |
 | `Upgrade` / `101` | 部分实现 | 不解析 Upgrade；WebSocket 依赖反向代理裸字节桥透传（[07](07-routing-handlers.md) §5） |
-| Trailers | **未实现** | 无解析路径 |
+| Trailers | 部分实现 | chunked 尾部 trailer 可解析并跳过，不暴露给 handler；Content-Length 请求无 trailer |
 | Keep-Alive | 已实现 | `Connection: close` 大小写不敏感、close-wins（`applyConnectionHeader`）；`keepalive.max_requests` 限请求数 |
 | Pipelining | 部分实现 | 同一 rx 缓冲内顺序解析后续请求；无并行处理 |
 | 响应头 | 部分实现 | 静态响应已带 `Date` / `Server: zlwebserver` / `Vary: Accept-Encoding` / `ETag` / `Last-Modified` / `Accept-Ranges`，并支持 `[[headers]]` 前缀注入；内置路由（`/`、`/api/status`）仍为手写模板 |
@@ -36,7 +36,7 @@
 | 折行头 | 头部行以空格/Tab 开头（obs-fold） | `InvalidRequest` → **400** |
 | CL 冲突 | 多个 `Content-Length` 值不一致 | `ConflictingContentLength` → **400** |
 | TE+CL 歧义 | 同时出现 `Transfer-Encoding` 与 `Content-Length` | `AmbiguousRequestFraming` → **400** |
-| TE 不支持 | 任意 `Transfer-Encoding`（含 chunked） | `UnsupportedTransferEncoding` → **411** |
+| TE 不支持 | 非 chunked 或重复 `Transfer-Encoding`（含 TE 列表） | `UnsupportedTransferEncoding` → **411** |
 | 超限 | 头 > 16 KiB / 体 > `max_body_bytes` | `RequestTooLarge` → **413** |
 
 状态码映射源：[pipeline.zig](../../src/pipeline/pipeline.zig) `rejectParseError`（除上述错误外均落 `else` → 400）；H2/TLS 路径不回 H1 文本，直接关连接。
@@ -151,7 +151,7 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 
 | 协议 | 不支持项 |
 |------|----------|
-| HTTP/1.1 | chunked 上传、`Expect: 100-continue`、trailers、`CONNECT` 隧道；精确路由按方法分派（静态已部分实现 405/OPTIONS）；`Date`/`Server`（静态已带，内置路由未带） |
+| HTTP/1.1 | `Expect: 100-continue`、trailers 透传、`CONNECT` 隧道；精确路由按方法分派（静态已部分实现 405/OPTIONS）；`Date`/`Server`（静态已带，内置路由未带） |
 | HTTP/2 | h2c Upgrade、server push、priority 树、trailers、SETTINGS 协商放大 |
 | HTTP/3 | 本仓不实现 QPACK/QUIC 帧；0-RTT/迁移取决于 zlquic |
 | TLS 1.3 | 会话恢复/PSK、0-RTT、mTLS、SNI 分流/多证书；`min_version` 已移除（恒为 TLS 1.3） |

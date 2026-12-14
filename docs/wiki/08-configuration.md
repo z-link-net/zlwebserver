@@ -143,14 +143,24 @@ from = "/assets"
 to = "/static"
 ```
 
-### 6.4 `[[sites]]`（多站点静态根目录，P2）
+### 6.4 `[[sites]]`（多站点，P2）
 
-按请求 Host（H1 `Host`，H2/H3 `:authority`）选择静态根目录，未命中回退顶层 `static_root`。键：`host`（须先出现；匹配忽略大小写并剥离端口，IPv6 保留方括号）、`root`。仅影响静态资源解析；代理前缀/证书按站点区分留待后续。**重启生效**。
+按请求 Host（H1 `Host`，H2/H3 `:authority`）选择静态根目录和站点级代理前缀，未命中回退顶层 `static_root`。键：`host`（须先出现；匹配忽略大小写并剥离端口，IPv6 保留方括号）、`root`、`proxy_prefix`（可选，须以 `/` 开头，尾部 `/` 会被归一化）、`cert_file`/`key_file`/`ocsp_file`（可选，三者成组）。站点代理前缀仅在 `[proxy].enabled=true` 时生效，且与全局 `[proxy].path_prefix` 取并集；H1 走异步桥，H2/H3 仍按既有代理限制回 502。`root` 与 `proxy_prefix` 至少配置一个。配置站点证书后，TCP/TLS 与 HTTP/3 均按 ClientHello SNI 选择对应凭据（未命中/无 SNI 回退 `[tls]` 默认证书）。`[tls]` 默认证书可 SIGHUP 热加载；站点证书集合在启动期装载，增删、换路径或轮换文件内容均需重启。**重启生效**。
 
 ```toml
 [[sites]]
 host = "a.example"
 root = "/srv/site-a"
+
+[[sites]]
+host = "api.example"
+proxy_prefix = "/v1"
+
+[[sites]]
+host = "b.example"
+root = "/srv/site-b"
+cert_file = "certs/site-b.crt"
+key_file = "certs/site-b.key"
 ```
 
 ## 7. `[guard]`（令牌桶限流，默认关）
@@ -244,7 +254,8 @@ allow_unknown_peer = false
 | `[quic]` 传输参数 | ❌ 需重启 | Worker 初始化时注入 QUIC 引擎 |
 | `[tuning]` 的 metrics/trim/drain 节拍、`drain_timeout_secs`、`idle_sleep_*` 退避阈值 | ✅ | 维护线程每轮读取原子字段；drain 节拍/超时读取 `ServerContext`；退避阈值经 `worker_wait` 原子热更新 |
 | `[access_log]` | ✅ | `access_log.configureFor` 关闭并重开文件（支持轮转） |
-| `[keepalive]` / `[tls]` 证书 / 端口 / workers / 容量 / `path_prefix` / `[[upstreams]]` / `[[redirects]]` / `[[headers]]` / `[[rewrites]]` / `[[sites]]` / `[proxy].lb` | ❌ 需重启 | reload 重放列表未包含；TLS 证书暂无安全的热替换路径 |
+| `[tls]` 的 `cert_file` / `key_file` / `ocsp_file` | ✅（TCP/TLS 与 HTTP/3） | `applyHotReload` 调用 `TlsEngine.reloadCredentials`（TCP 新握手立即生效，存量连接按引用计数继续用旧凭据），并发布证书代际；各 Worker 在下一轮事件循环重建 QUIC provider（不重建引擎、不丢连接状态） |
+| `[keepalive]` / `[tls]` 的启停、端口、套件 / workers / 容量 / `path_prefix` / `[[upstreams]]` / `[[redirects]]` / `[[headers]]` / `[[rewrites]]` / `[[sites]]` / `[proxy].lb` | ❌ 需重启 | reload 重放列表未包含；监听/表结构/路由为启动期快照 |
 | `static_root` / `[[upstreams]]` / `path_prefix` / `max_upstreams` | ❌ 需重启 | 表结构与路由在 Worker 装配期快照（V1 决策） |
 
 ## 12. 配置有效性审计（消费点实测）

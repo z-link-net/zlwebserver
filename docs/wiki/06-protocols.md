@@ -27,10 +27,10 @@ HEAD 请求在 2026-12 做过优化：H2 响应路径按 `head_only` 处理（[s
 | 过时折行头部（行首空格/Tab） | `error.InvalidRequest` |
 | 重复且不一致的 Content-Length | `error.ConflictingContentLength` |
 | Transfer-Encoding + Content-Length 并存 | `error.AmbiguousRequestFraming` |
-| 任何 Transfer-Encoding | `error.UnsupportedTransferEncoding`（不解析 chunked，直接拒绝） |
+| 非 chunked / 重复 Transfer-Encoding | `error.UnsupportedTransferEncoding`（仅接受精确 `chunked`） |
 | 裸 LF/CR 混入 path | 防 access_log 落盘伪造（`parser_gen` 的 `validRequestTarget` 注释，access_log  以 `path={s}` 原样写入且行以 \n 结尾） |
 
-错误 → H1 响应码映射（[pipeline.zig](../../src/pipeline/pipeline.zig) `rejectParseError`）：`UnsupportedTransferEncoding` → **411**；`RequestTooLarge`（头部 >16 KiB / 体超 `max_body_bytes`）→ **413**；其余三种 → **400**；均 `Connection: close`。H2/TLS 路径不塞 H1 文本，直接关连接。
+错误 → H1 响应码映射（[pipeline.zig](../../src/pipeline/pipeline.zig) `rejectParseError`）：`UnsupportedTransferEncoding` → **411**；chunked 体解码后交给 handler，原始分帧保留给代理透传；`RequestTooLarge`（头部 >16 KiB / 体超 `max_body_bytes`）→ **413**；其余三种 → **400**；均 `Connection: close`。H2/TLS 路径不塞 H1 文本，直接关连接。
 
 ## 2. HTTP/2（session.zig，1,309 行；hpack.zig 621 行；huffman.zig 470 行）
 

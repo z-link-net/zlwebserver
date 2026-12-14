@@ -19,6 +19,7 @@ const guard_mod = @import("filter/guard.zig");
 const firewall_mod = @import("filter/firewall.zig");
 const access_log_mod = @import("filter/access_log.zig");
 const metrics_mod = @import("filter/metrics.zig");
+const tls_engine_mod = @import("protocol/tls/tls_engine.zig");
 const swallowed = @import("core/swallowed.zig");
 const env = @import("main_env.zig");
 const boot = @import("main_boot.zig");
@@ -193,6 +194,34 @@ fn applyHotReload(server_ctx: *server_context.ServerContext) void {
             access_log_mod.configureFor(server_ctx, nc.access_log.enabled, nc.access_log.path);
             metrics_mod.configureHttp(nc.metrics.http_enabled, nc.metrics.http_path, nc.metrics.allowlist, nc.metrics.allow_unknown_peer);
             access_log_mod.configureRotationFor(server_ctx, nc.access_log.max_size_bytes, nc.access_log.keep_files, nc.access_log.max_age_secs);
+            if (tls_engine_mod.engineFor(server_ctx)) |engine| {
+                if (nc.tls.enabled) {
+                    const ocsp_path: ?[]const u8 = if (nc.tls.ocsp_file.len > 0) nc.tls.ocsp_file else null;
+                    engine.reloadCredentials(nc.tls.cert_file, nc.tls.key_file, ocsp_path) catch |err| {
+                        std.log.err("[CONFIG] TLS 证书热加载失败: {s}，继续使用旧凭据", .{@errorName(err)});
+                    };
+                    var site_specs: [server_context.max_sites]tls_engine_mod.SiteCertSpec = undefined;
+                    var site_count: usize = 0;
+                    for (nc.sites.items) |site| {
+                        if (site.cert_file.len == 0 or site.key_file.len == 0) continue;
+                        if (site_count >= site_specs.len) break;
+                        site_specs[site_count] = .{
+                            .host = site.host,
+                            .cert_file = site.cert_file,
+                            .key_file = site.key_file,
+                            .ocsp_file = site.ocsp_file,
+                        };
+                        site_count += 1;
+                    }
+                    engine.setSiteCredentials(site_specs[0..site_count]) catch |err| {
+                        std.log.err("[CONFIG] TLS 站点证书热加载失败: {s}，继续使用旧集合", .{@errorName(err)});
+                    };
+                    // HTTP/3：各 Worker 轮询该代际后重建 QUIC provider（不重建引擎）。
+                    server_ctx.publishTlsCertReload(nc.tls.cert_file, nc.tls.key_file, nc.tls.ocsp_file);
+                } else {
+                    std.log.warn("[CONFIG] TLS 启停需重启，当前继续使用既有 TLS 监听", .{});
+                }
+            }
             std.log.info("[CONFIG] hot reload applied: guard={s} firewall={s} max_header_bytes={d} max_body_bytes={d} http3={s}", .{ if (nc.guard.enabled) "on" else "off", if (nc.firewall.enabled) "on" else "off", nc.max_header_bytes, nc.max_body_bytes, if (nc.enable_http3) "on" else "off" });
         } else |err| {
             std.log.err("[CONFIG] 热加载失败: {s}", .{@errorName(err)});

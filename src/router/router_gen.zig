@@ -122,7 +122,9 @@ fn notFoundHandler(ctx: *ctx_mod.RequestContext) void {
         writeRedirectH1(ctx, m, ctx.path);
         return;
     }
-    if (proxy_mod.routeMatchFor(ctx.server_ctx, ctx.path)) {
+    if (proxy_mod.isEnabledFor(ctx.server_ctx) and
+        (sites_mod.proxyMatchFor(ctx.server_ctx, ctx.host, ctx.path) or proxy_mod.routeMatchFor(ctx.server_ctx, ctx.path)))
+    {
         proxy_mod.beginProxy(ctx);
         return;
     }
@@ -386,7 +388,9 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
                 resp.headers = g_redirect_hdr[0..1];
                 return;
             }
-            if (proxy_mod.routeMatchFor(server_ctx, p)) {
+            if (proxy_mod.isEnabledFor(server_ctx) and
+                (sites_mod.proxyMatchFor(server_ctx, req.host() orelse "", p) or proxy_mod.routeMatchFor(server_ctx, p)))
+            {
                 resp.status = 502;
                 resp.body = "Bad Gateway";
                 return;

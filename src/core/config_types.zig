@@ -44,10 +44,16 @@ pub const RewriteConfig = struct {
     to: []const u8 = "",
 };
 
-/// 多站点规则（[[sites]]）：Host → 静态根目录。
+/// 多站点规则（[[sites]]）：Host → 静态根目录 / 站点级代理前缀。
 pub const SiteConfig = struct {
     host: []const u8 = "",
     root: []const u8 = "",
+    /// 站点级代理前缀；空串表示沿用全局 `[proxy].path_prefix`。
+    proxy_prefix: []const u8 = "",
+    /// 站点级 TLS 证书/私钥/OCSP（TCP/TLS SNI 选择）；三者留空表示沿用 `[tls]` 默认凭据。
+    cert_file: []const u8 = "",
+    key_file: []const u8 = "",
+    ocsp_file: []const u8 = "",
 };
 
 /// 解析上游 node 字符串，支持 schema:

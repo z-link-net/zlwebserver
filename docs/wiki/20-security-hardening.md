@@ -53,7 +53,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 > 历史记录（2026-10-30）曾观察到恒出示内置 `CN=127.0.0.1`；当前实现已改为使用配置证书链。
 
 加固动作：
-1. **换证只需替换 `[tls].cert_file` / `key_file` 并重启**：文件需存在且可读、EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链）；`ocsp_file` 可随叶证书下发 OCSP staple；zlcore 内置证书仅用于未注入凭据的测试/回退路径。
+1. **换证可替换 `[tls].cert_file` / `key_file` 后发送 SIGHUP 热加载（TCP/TLS）**：新握手立即使用新凭据，存量连接按引用计数继续完成；HTTP/3 各 Worker 在下一轮事件循环重建 QUIC provider，引擎与连接状态不变。文件需存在且可读、EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链）；`ocsp_file` 可随叶证书下发 OCSP staple；zlcore 内置证书仅用于未注入凭据的测试/回退路径。
 2. 用 **`openssl s_client` 看实际出示的证书与协商套件**，不要看启动日志：`TLS 引擎初始化成功…` 是 `std.log.info`（默认 `.warn` 下不可见），且打印的是配置名而非实际出示证书。
 3. 若要求国密/后量子，分别设 `sm4_gcm` / `mlkem768_x25519` 并用目标客户端实测握手。
 4. 明文 8080 若不对外，用主机防火墙只放行 8443/9443。
@@ -75,7 +75,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 |----|------|----------|
 | 请求行 + 头 | 16 KiB（`max_header_bytes`，[parser_gen.zig](../../src/protocol/http1/parser_gen.zig) L5） | 413 |
 | 请求体 | 1 MiB（`max_body_bytes`，可热更） | 413 |
-| 定界方式 | 仅 `Content-Length` | 单独 `Transfer-Encoding`（含 chunked）→ **411 Length Required**；TE+CL 并存 → 400 |
+| 定界方式 | `Content-Length` 或精确 `chunked` | 非 chunked/重复 TE → **411**；TE+CL 并存 → 400；chunk 大小/终止符/总长严格校验 |
 | 走私四规则 | 多 CL 不一致、TE+CL 并存、obs-fold、非法字符 → 拒绝 | 400 + `Connection: close` |
 | HPACK 解压失败 | **fail-closed**（连接级 `COMPRESSION_ERROR`，绝不降级当 `GET /`） | GOAWAY |
 | 明文 H2 前体 | 非 PREFACE 即断 | 连接关闭 |

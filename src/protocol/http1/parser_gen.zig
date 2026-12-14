@@ -21,6 +21,105 @@ fn parseContentLength(value: []const u8) !usize {
     return std.fmt.parseInt(usize, trimmed, 10) catch error.InvalidContentLength;
 }
 
+fn isChunkedToken(value: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "chunked");
+}
+
+fn parseChunkSize(line: []const u8) !usize {
+    const hex_end = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
+    const hex = std.mem.trim(u8, line[0..hex_end], " \t");
+    if (hex.len == 0 or hex.len > 16) return error.InvalidChunkSize;
+    var value: usize = 0;
+    for (hex) |c| {
+        const digit: usize = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return error.InvalidChunkSize,
+        };
+        value = std.math.mul(usize, value, 16) catch return error.InvalidChunkSize;
+        value = std.math.add(usize, value, digit) catch return error.InvalidChunkSize;
+    }
+    return value;
+}
+
+fn chunkedPendingLen(data_len: usize, raw_limit: usize) usize {
+    const doubled = std.math.mul(usize, data_len, 2) catch return raw_limit;
+    return @min(doubled, raw_limit);
+}
+
+/// 校验并解码 chunked 请求体（RFC 9112 §7.1）；trailer 段被接受但丢弃。
+/// 返回 false 表示数据尚未收齐；raw_len 写入 ctx.req_len 供管线累积。
+fn decodeChunked(ctx: *ctx_mod.RequestContext, data: []const u8, header_len: usize) !bool {
+    const raw_limit = std.math.add(usize, header_len, std.math.add(usize, max_body_bytes, max_header_bytes) catch return error.RequestTooLarge) catch return error.RequestTooLarge;
+    var pos = header_len;
+    var total: usize = 0;
+    while (true) {
+        if (pos > raw_limit or pos > data.len) {
+            if (pos > raw_limit) return error.RequestTooLarge;
+            ctx.req_len = chunkedPendingLen(data.len, raw_limit);
+            return false;
+        }
+        const line_rel = std.mem.indexOf(u8, data[pos..], "\r\n") orelse {
+            if (data.len >= raw_limit) return error.RequestTooLarge;
+            ctx.req_len = chunkedPendingLen(data.len, raw_limit);
+            return false;
+        };
+        const line_end = pos + line_rel;
+        const size = try parseChunkSize(data[pos..line_end]);
+        pos = line_end + 2;
+
+        if (size == 0) {
+            var trailer_bytes: usize = 0;
+            while (true) {
+                const trailer_rel = std.mem.indexOf(u8, data[pos..], "\r\n") orelse {
+                    if (data.len >= raw_limit) return error.RequestTooLarge;
+                    ctx.req_len = chunkedPendingLen(data.len, raw_limit);
+                    return false;
+                };
+                const trailer_end = pos + trailer_rel;
+                const trailer_line_len = trailer_end - pos;
+                trailer_bytes += trailer_line_len + 2;
+                if (trailer_bytes > max_header_bytes) return error.RequestTooLarge;
+                pos = trailer_end + 2;
+                if (trailer_line_len == 0) break;
+            }
+            if (pos > raw_limit) return error.RequestTooLarge;
+            const body = try ctx.arena.allocator().alloc(u8, total);
+            try copyChunkedBody(data, header_len, pos, body);
+            ctx.body = body;
+            ctx.req_len = pos;
+            return true;
+        }
+
+        if (size > max_body_bytes - total) return error.RequestTooLarge;
+        total += size;
+        if (pos + size + 2 > data.len) {
+            if (data.len >= raw_limit) return error.RequestTooLarge;
+            ctx.req_len = chunkedPendingLen(data.len, raw_limit);
+            return false;
+        }
+        if (data[pos + size] != '\r' or data[pos + size + 1] != '\n') return error.InvalidChunkTerminator;
+        pos += size + 2;
+        if (pos > raw_limit) return error.RequestTooLarge;
+    }
+}
+
+fn copyChunkedBody(data: []const u8, header_len: usize, raw_end: usize, out: []u8) !void {
+    var pos = header_len;
+    var written: usize = 0;
+    while (pos < raw_end) {
+        const line_end = std.mem.indexOf(u8, data[pos..raw_end], "\r\n") orelse return error.InvalidChunkSize;
+        const size = try parseChunkSize(data[pos .. pos + line_end]);
+        pos += line_end + 2;
+        if (size == 0) break;
+        @memcpy(out[written..][0..size], data[pos..][0..size]);
+        written += size;
+        pos += size + 2;
+    }
+    if (written != out.len) return error.InvalidChunkSize;
+}
+
 /// 拒绝请求方法/目标中的控制字符（RFC 9112 §2.2/§3.2.2：请求行仅可见 ASCII）。
 /// 核心防御：裸 0x0A(LF)/0x0D 等经 path 混入 → access_log 以 `path={s}` 原样落盘（行以 \n 结尾）
 /// 会伪造出假日志行（log forging）。fast/slow 两条解析路径均汇聚于 setRequestFraming，故在此单点校验。
@@ -40,6 +139,7 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
 
     var content_length: ?usize = null;
     var has_transfer_encoding = false;
+    var chunked = false;
     var lines = std.mem.splitSequence(u8, data[0..header_end], "\r\n");
     _ = lines.next(); // request line
     while (lines.next()) |line| {
@@ -50,7 +150,9 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const value = line[colon + 1 ..];
         if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            if (has_transfer_encoding or !isChunkedToken(value)) return error.UnsupportedTransferEncoding;
             has_transfer_encoding = true;
+            chunked = true;
         } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             const parsed = try parseContentLength(value);
             if (content_length) |previous| {
@@ -70,8 +172,8 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
             ctx.host = std.mem.trim(u8, value, " \t");
         }
     }
-    if (has_transfer_encoding and content_length != null) return error.AmbiguousRequestFraming;
-    if (has_transfer_encoding) return error.UnsupportedTransferEncoding;
+    if (chunked and content_length != null) return error.AmbiguousRequestFraming;
+    if (chunked) return decodeChunked(ctx, data, header_len);
 
     const body_len = content_length orelse 0;
     if (body_len > max_body_bytes) return error.RequestTooLarge;
@@ -425,24 +527,67 @@ test "parser_gen: Content-Length accepts zero and identical duplicates but rejec
     }
 }
 
-test "parser_gen: Transfer-Encoding is rejected and never treated as a following request" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-
-    var rx: [256]u8 = undefined;
+test "parser_gen: chunked framing decodes body, preserves raw boundary, and accepts trailers" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [512]u8 = undefined;
     var tx: [64]u8 = undefined;
     var ctx = ctx_mod.RequestContext{ .id = 24, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+    defer ctx.arena.deinit();
 
-    const chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n";
+    const chunked = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n";
     @memcpy(rx[0..chunked.len], chunked);
     ctx.rx_len = chunked.len;
-    try std.testing.expectError(error.UnsupportedTransferEncoding, parse(&ctx));
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("hello world", ctx.body);
+    try std.testing.expectEqual(chunked.len, ctx.req_len);
+    try std.testing.expectEqualStrings(chunked, ctx.requestBytes());
 
     ctx.resetForNextRequest();
+    const partial = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n";
+    @memcpy(rx[0..partial.len], partial);
+    ctx.rx_len = partial.len;
+    try std.testing.expect(!try parse(&ctx));
+    try std.testing.expect(ctx.req_len > partial.len);
+
+    ctx.resetForNextRequest();
+    const bad_size = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\ndata\r\n0\r\n\r\n";
+    @memcpy(rx[0..bad_size.len], bad_size);
+    ctx.rx_len = bad_size.len;
+    try std.testing.expectError(error.InvalidChunkSize, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const bad_terminator = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndataX\r\n0\r\n\r\n";
+    @memcpy(rx[0..bad_terminator.len], bad_terminator);
+    ctx.rx_len = bad_terminator.len;
+    try std.testing.expectError(error.InvalidChunkTerminator, parse(&ctx));
+}
+
+test "parser_gen: chunked framing rejects ambiguity, other encodings, and oversize bodies" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 25, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+    defer ctx.arena.deinit();
+
     const ambiguous = "POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\ndata";
     @memcpy(rx[0..ambiguous.len], ambiguous);
     ctx.rx_len = ambiguous.len;
     try std.testing.expectError(error.AmbiguousRequestFraming, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const gzip = "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n";
+    @memcpy(rx[0..gzip.len], gzip);
+    ctx.rx_len = gzip.len;
+    try std.testing.expectError(error.UnsupportedTransferEncoding, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const saved = max_body_bytes;
+    max_body_bytes = 4;
+    defer max_body_bytes = saved;
+    const too_large = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    @memcpy(rx[0..too_large.len], too_large);
+    ctx.rx_len = too_large.len;
+    try std.testing.expectError(error.RequestTooLarge, parse(&ctx));
 }
 
 test "parser_gen: HTTP1 framing bounds headers and bodies and rejects folded framing fields" {

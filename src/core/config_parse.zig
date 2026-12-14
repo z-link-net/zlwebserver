@@ -488,6 +488,10 @@ fn parseSiteKey(self: *Config, key: []const u8, val: []const u8) !void {
         try self.sites.append(self.allocator, .{
             .host = try self.allocator.dupe(u8, val),
             .root = "",
+            .proxy_prefix = "",
+            .cert_file = "",
+            .key_file = "",
+            .ocsp_file = "",
         });
         self.site_cur_epoch = self.site_epoch;
         return;
@@ -504,6 +508,32 @@ fn parseSiteKey(self: *Config, key: []const u8, val: []const u8) !void {
         }
         if (last.root.len != 0) self.allocator.free(last.root);
         last.root = try self.allocator.dupe(u8, val);
+        return;
+    }
+    if (std.mem.eql(u8, key, "proxy_prefix")) {
+        if (val.len == 0 or val[0] != '/') {
+            std.log.warn("config: sites.proxy_prefix must start with '/', ignored", .{});
+            return;
+        }
+        // 去掉尾部 '/'（根前缀 "/" 除外），避免段边界匹配把 "/app/" 误判。
+        const normalized = if (val.len > 1 and val[val.len - 1] == '/') val[0 .. val.len - 1] else val;
+        if (last.proxy_prefix.len != 0) self.allocator.free(last.proxy_prefix);
+        last.proxy_prefix = try self.allocator.dupe(u8, normalized);
+        return;
+    }
+    if (std.mem.eql(u8, key, "cert_file") or std.mem.eql(u8, key, "key_file") or std.mem.eql(u8, key, "ocsp_file")) {
+        if (val.len == 0) {
+            std.log.warn("config: sites.{s} empty, ignored", .{key});
+            return;
+        }
+        const field = if (std.mem.eql(u8, key, "cert_file"))
+            &last.cert_file
+        else if (std.mem.eql(u8, key, "key_file"))
+            &last.key_file
+        else
+            &last.ocsp_file;
+        if (field.*.len != 0) self.allocator.free(field.*);
+        field.* = try self.allocator.dupe(u8, val);
         return;
     }
     warnUnknownKey("sites", key);

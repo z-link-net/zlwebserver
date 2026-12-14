@@ -172,7 +172,11 @@ pub const RewriteState = struct {
 /// 多站点（[[sites]]）：按 Host 选择静态根目录。
 pub const max_sites: usize = 64;
 
-pub const SiteEntry = struct { host: []const u8, root: []const u8 };
+pub const SiteEntry = struct {
+    host: []const u8,
+    root: []const u8,
+    proxy_prefix: []const u8,
+};
 
 pub const SiteState = struct {
     entries: [max_sites]SiteEntry = undefined,
@@ -181,6 +185,8 @@ pub const SiteState = struct {
     host_used: usize = 0,
     root_pool: [4096]u8 = undefined, // allow-hardcoded: 站点 root 静态池
     root_used: usize = 0,
+    prefix_pool: [4096]u8 = undefined, // allow-hardcoded: 站点代理前缀静态池
+    prefix_used: usize = 0,
 };
 
 pub const AccessLogState = struct {
@@ -193,6 +199,26 @@ pub const AccessLogState = struct {
     max_size_bytes: usize = 0,
     keep_files: u32 = 5,
     max_age_secs: u32 = 0,
+};
+
+/// 证书热加载快照：主线程发布，Worker 轮询代际后在本地重建 QUIC provider。
+/// 锁只保护路径拷贝（写者为主线程 SIGHUP，读者为各 Worker 轮询）。
+pub const TlsCertReload = struct {
+    lock: zlcore.utils.mutex.Mutex = .{},
+    seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    cert_buf: [std.fs.max_path_bytes]u8 = undefined,
+    cert_len: usize = 0,
+    key_buf: [std.fs.max_path_bytes]u8 = undefined,
+    key_len: usize = 0,
+    ocsp_buf: [std.fs.max_path_bytes]u8 = undefined,
+    ocsp_len: usize = 0,
+};
+
+pub const TlsCertSnapshot = struct {
+    seq: u64,
+    cert_len: usize,
+    key_len: usize,
+    ocsp_len: usize,
 };
 
 pub const ServerContext = struct {
@@ -211,6 +237,8 @@ pub const ServerContext = struct {
     firewall_state: ?*anyopaque = null,
     /// 指向 TlsEngine；用 anyopaque 避免 core 反向依赖 protocol/tls。
     tls_engine: ?*anyopaque = null,
+    /// TCP/TLS 与 HTTP/3 共用的证书热加载快照。
+    tls_cert_reload: TlsCertReload = .{},
     /// HTTP/2 运行时 MAX_CONCURRENT_STREAMS（<= 构建期流槽容量）。
     h2_max_streams: u16 = 16,
     /// HTTP/2 单请求头字段上限（<= 编译期数组容量）。
@@ -238,6 +266,43 @@ pub const ServerContext = struct {
 
     pub fn setStaticCacheMaxAgeSecs(self: *ServerContext, secs: u32) void {
         self.static_max_age_secs = secs;
+    }
+
+    /// 发布新证书路径快照（SIGHUP 主线程调用）；seq 递增唤醒 Worker 重建。
+    pub fn publishTlsCertReload(self: *ServerContext, cert: []const u8, key: []const u8, ocsp: []const u8) void {
+        const reload = &self.tls_cert_reload;
+        reload.lock.lock();
+        defer reload.lock.unlock();
+        reload.cert_len = @min(cert.len, reload.cert_buf.len);
+        @memcpy(reload.cert_buf[0..reload.cert_len], cert[0..reload.cert_len]);
+        reload.key_len = @min(key.len, reload.key_buf.len);
+        @memcpy(reload.key_buf[0..reload.key_len], key[0..reload.key_len]);
+        reload.ocsp_len = @min(ocsp.len, reload.ocsp_buf.len);
+        @memcpy(reload.ocsp_buf[0..reload.ocsp_len], ocsp[0..reload.ocsp_len]);
+        reload.seq.store(reload.seq.load(.monotonic) + 1, .release);
+    }
+
+    pub fn tlsCertReloadSeq(self: *const ServerContext) u64 {
+        return self.tls_cert_reload.seq.load(.acquire);
+    }
+
+    /// 原子拷贝当前证书路径快照，返回发布代际；调用方在锁外创建 provider。
+    pub fn snapshotTlsCertReload(self: *ServerContext, cert_out: []u8, key_out: []u8, ocsp_out: []u8) TlsCertSnapshot {
+        const reload = &self.tls_cert_reload;
+        reload.lock.lock();
+        defer reload.lock.unlock();
+        const cert_len = @min(reload.cert_len, cert_out.len);
+        @memcpy(cert_out[0..cert_len], reload.cert_buf[0..cert_len]);
+        const key_len = @min(reload.key_len, key_out.len);
+        @memcpy(key_out[0..key_len], reload.key_buf[0..key_len]);
+        const ocsp_len = @min(reload.ocsp_len, ocsp_out.len);
+        @memcpy(ocsp_out[0..ocsp_len], reload.ocsp_buf[0..ocsp_len]);
+        return .{
+            .seq = reload.seq.load(.monotonic),
+            .cert_len = cert_len,
+            .key_len = key_len,
+            .ocsp_len = ocsp_len,
+        };
     }
 
     pub fn staticRoot(self: *const ServerContext) []const u8 {

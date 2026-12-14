@@ -92,7 +92,7 @@ Connection: keep-alive | close
 | 403 | `HTTP/1.1 403 Forbidden` / `Content-Length: 9` / `Connection: close` / body `forbidden` | `[firewall]` 命中且对端 IP 已知 |
 | 429 | `HTTP/1.1 429 Too Many Requests` / `Content-Length: 12` / `Connection: close` / body `rate limited` | `[guard]` 令牌桶耗尽 |
 | 413 | `HTTP/1.1 413 Payload Too Large` / `Content-Length: 0` / `Connection: close` | 头部 > 16KB 或请求体 > `max_body_bytes`（1MB） |
-| 411 | `HTTP/1.1 411 Length Required` / `Content-Length: 0` / `Connection: close` | 出现 `Transfer-Encoding` 但无 `Content-Length`（chunked 走此路径） |
+| 411 | `HTTP/1.1 411 Length Required` / `Content-Length: 0` / `Connection: close` | 出现非 chunked 或重复 `Transfer-Encoding`（精确 chunked 已支持） |
 | 400 | `HTTP/1.1 400 Bad Request` / `Content-Length: 0` / `Connection: close` | 其他解析错误：obs-fold 折行头、多 `Content-Length` 值不一致、TE+CL 并存、方法/路径含控制字符 |
 | 502 | `HTTP/1.1 502 Bad Gateway` / `Content-Type: text/plain` / `Content-Length: 11` / `Connection: close` / body `Bad Gateway` | 代理全节点失败、连接超时、请求缓存超限、H2/H3 命中代理前缀 |
 
@@ -104,7 +104,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 |----|-----------|------|
 | 200 | ✅ | 路由 / 静态命中 |
 | 400 | ✅ | 其他解析失败（obs-fold / CL 冲突 / TE+CL / 非法字符）；H2 协议错误不降级为 400，而是 RST/GOAWAY |
-| 411 | ✅ | 单独 `Transfer-Encoding`（含 chunked），无 `Content-Length` |
+| 411 | ✅ | 非 chunked / 重复 `Transfer-Encoding`；精确 chunked 正常解析 |
 | 403 | ✅ | 防火墙（需 posix 后端或 H3 透传身份） |
 | 404 | ✅ | 未命中 |
 | 413 | ✅ | 超限 |
@@ -118,7 +118,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 |------|-----|----------|
 | 请求行 + 头部总长 | 16KB（`max_header_bytes`） | 413 |
 | 请求体 | 1MB（顶层 `max_body_bytes`，SIGHUP 可热更） | 413 |
-| 请求体定界 | 仅 `Content-Length` | 单独 `Transfer-Encoding`（含 chunked）→ **411**；TE+CL 并存 → 400 |
+| 请求体定界 | `Content-Length` 与精确 `chunked` | 非 chunked/重复 TE → **411**；TE+CL 并存 → 400 |
 | 头折行 | 禁止（obs-fold） | 400 |
 | 多 `Content-Length` 不一致 | 禁止 | 400 |
 | 方法 | **任意方法均按 path 路由** | `HEAD /` 会返回 body；`CONNECT` 无隧道；无 405 |

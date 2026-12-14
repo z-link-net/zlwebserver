@@ -22,11 +22,12 @@
 精确路由命中 → notFoundHandler:
     0. redirects.match(path)  —— [[redirects]] 最长前缀命中（段边界）
        → 3xx + Location（H1 与 H2/H3 一致；优先于代理/静态）
-    1. proxy.routeMatch(path)  —— [proxy] 启用且前缀命中（含段边界检查）
+    1. 代理前缀命中 —— [proxy] 启用，且站点级 [[sites]].proxy_prefix
+       或全局 [proxy].path_prefix 命中（均含段边界检查）
        → beginProxy(ctx)：置 ConnectionState.ProxyConnecting，Worker 异步建桥
     2. staticRoot() 非空且 path 以 '/' 开头
-       → 以 [[sites]] 按 Host 选择根目录（未命中回退 static_root），
-         再应用 [[rewrites]]（前缀替换）后 StaticHandler.handle
+       → 以 [[sites]] 按 Host 选择根目录（未命中或站点仅配 proxy_prefix
+         回退 static_root），再应用 [[rewrites]]（前缀替换）后 StaticHandler.handle
        （文件命中 200 / 未命中 404）
     3. 旧式 404（含 Alt-Svc 头）
 ```
@@ -37,7 +38,7 @@
 2. `/api/users` 命中前缀 → `ProxyConnecting`；
 3. 段边界防劫持：`/apifile` 不命中 `/api` 前缀 → 回落静态/404。
 
-`dispatchUnified`（H2/H3 路径）实现同一顺序，但代理命中简化为同步 `502 Bad Gateway`（异步桥接目前仅 H1 管线），静态回退走 `getFileData`。
+站点级代理前缀在同一代理步骤内判定：Host 命中 `[[sites]]` 且 path 落在该站点 `proxy_prefix` 的段边界上即视为代理命中；未配置站点前缀时只按全局 `[proxy].path_prefix` 判定。`dispatchUnified`（H2/H3 路径）实现同一顺序，但代理命中简化为同步 `502 Bad Gateway`（异步桥接目前仅 H1 管线），静态回退走 `getFileData`。
 
 ## 3. 静态文件服务（StaticHandler）
 

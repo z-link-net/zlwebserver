@@ -506,7 +506,7 @@ test "static_conn: unified path selects static root by Host" {
     static_mod.initFileCacheFor(sc, a);
     defer static_mod.deinitFileCacheFor(sc);
     sites_mod.resetForTestFor(sc);
-    try std.testing.expect(sites_mod.addFor(sc, "site.example", site_root));
+    try std.testing.expect(sites_mod.addFor(sc, "site.example", site_root, ""));
 
     const auth = [_]http_types.HeaderEntry{.{ .name = ":authority", .value = "site.example:443" }};
     var req = http_types.HttpRequest{ .method = .GET, .uri = "/s.txt", .version = .http2, .headers = .{ .entries = &auth } };
