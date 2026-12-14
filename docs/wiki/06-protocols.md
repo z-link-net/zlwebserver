@@ -50,11 +50,11 @@ HEAD 请求在 2026-12 做过优化：H2 响应路径按 `head_only` 处理（[s
 - QUIC 引擎由 zlcore 拉入（`-Dengine=native` 为默认纯 Zig 引擎；`hybrid` 可选链接 ngtcp2），Worker 持有 zlcore 的抽象引擎句柄 `QuicEngineV2` 与 `UdpTransport`。UDP 接收为**事件驱动**：peer ring / SHM sub-ring / epoll 事件触发 `drainUdpEvent`（[core/worker_ops_udp.zig](../../src/core/worker_ops_udp.zig)），按 `udp_budget` 排空，不再每轮盲目 `recvmmsg`。数据报跨 Worker 经 `udp_peer_ring` MPSC 对等派发：短头按 DCID 首字节（offset 1）、v1 Handshake 长头按 DCID 首字节（offset 6）定位 owner Worker，推送后按目标合并 `wakeWorker` 唤醒；`udp_pending` 门控 SHM sub-ring 扫描（详见 [03](03-architecture.md) §4 决策 7 与 [21](21-decoupled-adapter-internals.md)）。
 - `Http3Adapter.dispatch`：RFC 9114 请求 → 统一 `HttpRequest` → `dispatchUnified` → 编码回 H3 响应；线协议层与业务层正交解耦。
 - **P0 修复（2026-10-26）实测**：
-  - 请求头直通：QPACK 解出的全部头部拷贝进 `HeaderView`（旧实现丢弃）；伪头 `:method/:path/:scheme/:authority` 按约定重建，上限 64 条（threadlocal `g_req_entries`，超出截断防御）。
+  - 请求头直通：QPACK 解出的全部头部拷贝进 `HeaderView`（旧实现丢弃）；伪头 `:method/:path/:scheme/:authority` 按约定重建，默认上限 64 条（`[tuning].h3_max_request_headers` 可下调；threadlocal `g_req_entries` 容量 64，超出截断防御）。
   - 响应头取 handler 实际 `resp.headers`（旧实现无条件覆盖硬编码模板）；未提供时回退默认模板头（content-type + alt-svc，与 zlquic `isDefaultHeaders` 判定形状一致以保留预编码快路径）。
   - 缓冲必须 threadlocal/文件作用域：zlquic 引擎在 dispatch 返回后才消费 resp.headers，局部栈数组会悬垂。
 - firewall `allowPeer(peer_ip4, peer_known)` 与 guard 全局/per-IP 检查已接线（`dispatch` 内，403/429 响应）；zlquic 侧透传对端地址（回归测试覆盖）。
-- Alt-Svc 通告：`setAltSvcPort(quic_port)` 启动期注入，默认值 `h3=":8443"` 与 zlquic `ResponseTemplate.ALT_SVC_STR` 一致（命中预编码快路径）；仓库 toml 实际 `quic_port = 9443`。
+- Alt-Svc 通告：`setAltSvcPort(quic_port)` 启动期注入；`AltSvcState` 编译期默认端口为 `9443`（与 `Config.quic_port` 默认一致）。zlquic `ResponseTemplate.ALT_SVC_STR` 默认仍为 8443，非 8443 端口会走重编码路径。
 - 独立测试步骤：`zig build test-http3`（filter = `Http3Adapter`）。
 
 ## 4. TLS 1.3（tls_engine.zig，557 行）

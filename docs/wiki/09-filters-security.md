@@ -7,7 +7,7 @@
 rate_limit 令牌桶的**接线层**（P1 修复：TokenBucketFilter 此前造而未装）。`guard.forContext(server_ctx)` 默认返回进程级实例，`ServerInstance` 可注入独立实例：
 
 - **全局桶**：`configure(enabled, rate, burst)`；`enabled=false` 或 `rate<=0` → 桶置 null（恒允许、零开销）。
-- **per-IP 桶**：4096 槽开放定址 + 线性探测（探测上限 16），条目全原子（`ip4` + packed `state`：低 32 位 tokens×1000、高 32 位 last_fill_ms），无锁；`per_ip_rate<=0` 关闭。
+- **per-IP 桶**：默认 4096 槽开放定址 + 线性探测（`[guard].per_ip_slots`/`per_ip_probe` 可配），条目全原子（`ip4` + packed `state`：低 32 位 tokens×1000、高 32 位 last_fill_ms），无锁；`per_ip_rate<=0` 关闭。
 - **观测计数**：`allowed / rejected / per_ip_allowed / per_ip_rejected`（monotonic 原子）。
 - **三路径接线**（头注释实测）：
   - H1：pipeline ProcessHandler 前置 `allowRequest(ctx)` → 拒绝回 `429 Too Many Requests`（文本 + Connection: close；H2/TLS 上下文则直接关连接，见 `guard.reject`）；
@@ -52,7 +52,7 @@ firewall(403) → guard(429) → 路由/处理器
 
 | 项 | 边界 |
 |----|------|
-| guard per-IP | 槽表 4096，冲突探测 16 次后放弃（新 IP 可能被误合并/放行，非安全承诺） |
+| guard per-IP | 默认槽表 4096、冲突探测 16 次后放弃（可配；新 IP 可能被误合并/放行，非安全承诺） |
 | firewall | 黑名单仅 IPv4；未知来源默认放行、可配置拒绝，zlstack 后端可能全部被拒绝 |
 | chunked 请求体 | 直接拒绝（`UnsupportedTransferEncoding` → H1 回 **411**），不支持 Transfer-Encoding 语义 |
 | TLS 客户端认证（mTLS） | 未见实现（TlsEngine 仅有服务端 handshake 路径） |

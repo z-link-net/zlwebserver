@@ -13,6 +13,14 @@
 | `-Dhttp2` | bool | `true` | 启用 HTTP/2 |
 | `-Dhttp3` | bool | `true` | 启用 HTTP/3 与 QUIC 栈（经 `zlcore.quic` 门面访问引擎/传输/配置/http3，不再直依赖 zlquic） |
 | `-Dengine` | enum | `native` | QUIC 引擎实现：`native`（自研纯 Zig，默认，不链接 ngtcp2）/ `hybrid`（ngtcp2）；取值透传给 zlcore |
+| `-Dstatic-path-max` | usize | `512` | 静态路径拼接缓冲大小（编译期定长栈数组，过大会增加栈占用） |
+| `-Dworker-flush-batch` | usize | `1024` | Worker 单轮 flush 批量上限（编译期循环上限） |
+| `-Dworker-buffer-pool` | usize | `8192` | 单 Worker 缓冲/发送池容量（连接表、RX/TX 池上限） |
+| `-Dworker-task-queue` | usize | `65536` | 跨 Worker 任务队列容量 |
+| `-Dworker-udp-queue` | usize | `8192` | QUIC UDP 事件队列容量 |
+| `-Ddecouple-conn-queue` | usize | `1024` | decouple 单连接收发队列容量 |
+| `-Ddecouple-listener-queue` | usize | `65536` | decouple 监听器队列容量 |
+| `-Ddecouple-event-queue` | usize | `65536` | decouple 跨 worker/shard 事件队列容量 |
 | `-Dtrace` | bool | Debug 时 `true` | 事件追踪基础设施（[core/trace.zig](../../src/core/trace.zig)） |
 | `-Doptimize` | enum | — | 标准 Zig 优化模式 |
 

@@ -83,12 +83,66 @@ test "main: applyEnvOverrides maps environment to config fields" {
     _ = EnvApi.setenv("ZLWEBSERVER_WORKERS", "3", 1);
     _ = EnvApi.setenv("ZLWEBSERVER_ACCESS_LOG", "1", 1);
     _ = EnvApi.setenv("ZLWEBSERVER_ACCESS_LOG_PATH", "/var/log/zlwebserver_access.log", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_MAX_HEADER_BYTES", "32768", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_STATIC_MAX_AGE_SECS", "600", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_ALT_SVC_MAX_AGE_SECS", "120", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_ALT_SVC_PERSIST", "false", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_DNS_TIMEOUT_MS", "2500", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS", "20", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_QUIC_CLEANUP_INTERVAL_MS", "3", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_QUIC_IDLE_TIMEOUT_MS", "20000", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_QUIC_INITIAL_RTT_MS", "5", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_QUIC_MAX_ACK_DELAY_MS", "2", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_QUIC_ACK_FREQUENCY", "8", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_QUIC_INITIAL_PTU", "1400", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_QUIC_MAX_PTU", "1500", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_PROXY_MAX_UPSTREAMS", "12", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_PROXY_UNHEALTHY_AFTER", "7", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_PROXY_DNS_POLL_INTERVAL_US", "1500", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_PROXY_DNS_RETRY_INTERVAL_US", "800", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_GUARD_PER_IP_SLOTS", "512", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_GUARD_PER_IP_PROBE", "8", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_FIREWALL_MAX_ENTRIES", "256", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_H2_MAX_HEADERS", "64", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_H2_MAX_HEADER_BLOCK_BYTES", "32768", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_H3_MAX_REQUEST_HEADERS", "32", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_H3_MAX_RESPONSE_HEADERS", "16", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_METRICS_INTERVAL_MS", "500", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_MALLOC_TRIM_TICKS", "9", 1);
+    _ = EnvApi.setenv("ZLWEBSERVER_DRAIN_POLL_INTERVAL_MS", "50", 1);
     defer {
         _ = EnvApi.unsetenv("ZLWEBSERVER_PORT");
         _ = EnvApi.unsetenv("ZLWEBSERVER_ENABLE_TLS");
         _ = EnvApi.unsetenv("ZLWEBSERVER_WORKERS");
         _ = EnvApi.unsetenv("ZLWEBSERVER_ACCESS_LOG");
         _ = EnvApi.unsetenv("ZLWEBSERVER_ACCESS_LOG_PATH");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_MAX_HEADER_BYTES");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_STATIC_MAX_AGE_SECS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_ALT_SVC_MAX_AGE_SECS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_ALT_SVC_PERSIST");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_DNS_TIMEOUT_MS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_QUIC_CLEANUP_INTERVAL_MS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_QUIC_IDLE_TIMEOUT_MS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_QUIC_INITIAL_RTT_MS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_QUIC_MAX_ACK_DELAY_MS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_QUIC_ACK_FREQUENCY");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_QUIC_INITIAL_PTU");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_QUIC_MAX_PTU");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_PROXY_MAX_UPSTREAMS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_PROXY_UNHEALTHY_AFTER");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_PROXY_DNS_POLL_INTERVAL_US");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_PROXY_DNS_RETRY_INTERVAL_US");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_GUARD_PER_IP_SLOTS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_GUARD_PER_IP_PROBE");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_FIREWALL_MAX_ENTRIES");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_H2_MAX_HEADERS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_H2_MAX_HEADER_BLOCK_BYTES");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_H3_MAX_REQUEST_HEADERS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_H3_MAX_RESPONSE_HEADERS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_METRICS_INTERVAL_MS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_MALLOC_TRIM_TICKS");
+        _ = EnvApi.unsetenv("ZLWEBSERVER_DRAIN_POLL_INTERVAL_MS");
     }
 
     var cfg = config_mod.Config.init(std.testing.allocator);
@@ -99,6 +153,33 @@ test "main: applyEnvOverrides maps environment to config fields" {
     try std.testing.expectEqual(@as(u16, 3), cfg.workers);
     try std.testing.expect(cfg.access_log.enabled);
     try std.testing.expectEqualStrings("/var/log/zlwebserver_access.log", cfg.access_log.path);
+    try std.testing.expectEqual(@as(usize, 32768), cfg.max_header_bytes);
+    try std.testing.expectEqual(@as(u32, 600), cfg.static_max_age_secs);
+    try std.testing.expectEqual(@as(u32, 120), cfg.alt_svc_max_age_secs);
+    try std.testing.expect(!cfg.alt_svc_persist);
+    try std.testing.expectEqual(@as(u32, 2500), cfg.proxy.dns_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 20), cfg.tuning.tcp_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u32, 3), cfg.tuning.quic_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u64, 20000), cfg.quic.idle_timeout_ms);
+    try std.testing.expectEqual(@as(u64, 5), cfg.quic.initial_rtt_ms);
+    try std.testing.expectEqual(@as(u64, 2), cfg.quic.max_ack_delay_ms);
+    try std.testing.expectEqual(@as(u32, 8), cfg.quic.ack_frequency);
+    try std.testing.expectEqual(@as(u16, 1400), cfg.quic.initial_ptu);
+    try std.testing.expectEqual(@as(u16, 1500), cfg.quic.max_ptu);
+    try std.testing.expectEqual(@as(usize, 12), cfg.proxy.max_upstreams);
+    try std.testing.expectEqual(@as(u32, 7), cfg.proxy.unhealthy_after);
+    try std.testing.expectEqual(@as(u32, 1500), cfg.proxy.dns_poll_interval_us);
+    try std.testing.expectEqual(@as(u32, 800), cfg.proxy.dns_retry_interval_us);
+    try std.testing.expectEqual(@as(usize, 512), cfg.guard.per_ip_slots);
+    try std.testing.expectEqual(@as(usize, 8), cfg.guard.per_ip_probe);
+    try std.testing.expectEqual(@as(usize, 256), cfg.firewall.max_entries);
+    try std.testing.expectEqual(@as(usize, 64), cfg.tuning.h2_max_headers);
+    try std.testing.expectEqual(@as(usize, 32768), cfg.tuning.h2_max_header_block_bytes);
+    try std.testing.expectEqual(@as(usize, 32), cfg.tuning.h3_max_request_headers);
+    try std.testing.expectEqual(@as(usize, 16), cfg.tuning.h3_max_response_headers);
+    try std.testing.expectEqual(@as(u32, 500), cfg.tuning.metrics_interval_ms);
+    try std.testing.expectEqual(@as(u32, 9), cfg.tuning.malloc_trim_every_ticks);
+    try std.testing.expectEqual(@as(u32, 50), cfg.tuning.drain_poll_interval_ms);
 }
 
 test "main: driver prefers config key over deprecated env" {
@@ -142,7 +223,7 @@ test "main: runtime env parsers fall back safely" {
     _ = EnvApi.unsetenv("ZLWEBSERVER_MAX_RUNTIME_SECS");
     _ = EnvApi.unsetenv("ZLWEBSERVER_DRAIN_TIMEOUT_SECS");
     try std.testing.expectEqual(@as(i128, 0), env.parseMaxRuntimeNs());
-    try std.testing.expectEqual(@as(u64, 5), env.parseDrainTimeoutSecs());
+    try std.testing.expectEqual(@as(u64, 5), env.parseDrainTimeoutSecs(5));
 
     _ = EnvApi.setenv("ZLWEBSERVER_MAX_RUNTIME_SECS", "abc", 1);
     _ = EnvApi.setenv("ZLWEBSERVER_DRAIN_TIMEOUT_SECS", "abc", 1);
@@ -151,10 +232,10 @@ test "main: runtime env parsers fall back safely" {
         _ = EnvApi.unsetenv("ZLWEBSERVER_DRAIN_TIMEOUT_SECS");
     }
     try std.testing.expectEqual(@as(i128, 0), env.parseMaxRuntimeNs());
-    try std.testing.expectEqual(@as(u64, 5), env.parseDrainTimeoutSecs());
+    try std.testing.expectEqual(@as(u64, 5), env.parseDrainTimeoutSecs(5));
 
     _ = EnvApi.setenv("ZLWEBSERVER_MAX_RUNTIME_SECS", "12", 1);
     _ = EnvApi.setenv("ZLWEBSERVER_DRAIN_TIMEOUT_SECS", "7", 1);
     try std.testing.expectEqual(@as(i128, 12) * std.time.ns_per_s, env.parseMaxRuntimeNs());
-    try std.testing.expectEqual(@as(u64, 7), env.parseDrainTimeoutSecs());
+    try std.testing.expectEqual(@as(u64, 7), env.parseDrainTimeoutSecs(5));
 }

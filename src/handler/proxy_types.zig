@@ -11,11 +11,30 @@ const std = @import("std");
 /// 上游节点表容量
 pub const max_upstreams: usize = 64;
 
+/// 启动期默认运行参数：`[proxy]` 配置与 ProxyParams 共用同一事实源。
+pub const default_connect_timeout_ms: u32 = 3000; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_bridge_idle_timeout_ms: u32 = 300_000; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_max_buffered_request: usize = 128 * 1024; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_dns_timeout_ms: u32 = 5000; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_health_check_interval_ms: u32 = 5000; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_unhealthy_after: u32 = 3;
+pub const default_dns_poll_interval_us: u32 = 1000; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_dns_retry_interval_us: u32 = 500;
+pub const default_connect_timeout_ns: i128 = @as(i128, default_connect_timeout_ms) * std.time.ns_per_ms;
+pub const default_bridge_idle_ns: i128 = @as(i128, default_bridge_idle_timeout_ms) * std.time.ns_per_ms;
+
 pub const UpstreamProtocol = enum(u8) {
     tcp = 0,
     udp = 1,
     unix_stream = 2,
     unix_dgram = 3,
+};
+
+/// 负载均衡策略（[proxy].lb）：默认轮询，行为与接线前一致。
+pub const LbStrategy = enum(u8) {
+    round_robin = 0,
+    least_conn = 1,
+    ip_hash = 2,
 };
 
 /// 上游节点配置
@@ -27,6 +46,10 @@ pub const UpstreamNode = struct {
     host: []const u8 = "",
     /// 上游服务器端口 (UDS 为 0)
     port: u16 = 0,
+    /// 轮询权重（>=1；[proxy].lb=round_robin 时生效）
+    weight: u16 = 1,
+    /// 当前活跃桥接连接数（least_conn 选点依据；建桥 +1、关闭 -1）
+    active_conns: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// 缓存的解析后 IPv4 地址（若为域名，启动期/探活解析后存入，避免热路径阻塞）
     resolved_ip: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// 缓存的解析后 IPv6 地址（16 字节，支持双栈或纯 IPv6 节点）
@@ -41,10 +64,10 @@ pub const UpstreamNode = struct {
     pub fn isIpv6(self: *const UpstreamNode) bool {
         return self.has_ipv6.load(.acquire);
     }
-    /// 标记节点为不健康（连续失败超过阈值时触发）
-    pub fn markUnhealthy(self: *UpstreamNode) void {
+    /// 标记节点为不健康（连续失败达到 unhealthy_after 次后下线）
+    pub fn markUnhealthy(self: *UpstreamNode, unhealthy_after: u32) void {
         const fails = self.fail_count.fetchAdd(1, .monotonic) + 1;
-        if (fails >= 3) {
+        if (fails >= @max(1, unhealthy_after)) {
             self.is_alive.store(false, .monotonic);
             std.log.warn("Proxy: upstream {s}:{d} marked unhealthy (fail_count={d})", .{ self.host, self.port, fails });
         }
@@ -71,7 +94,9 @@ pub const IpAddr = union(IpFamily) {
 /// P3 运行参数（docs/08 §4）：默认值即 P2 编译期内联常量，main 启动时按 [proxy]
 /// 配置 setParams 覆盖；worker 建桥逻辑经 params() 读取，热路径无锁（启动后只读）。
 pub const ProxyParams = struct {
-    connect_timeout_ns: i128 = 3 * std.time.ns_per_s,
-    max_buffered_request: usize = 128 * 1024,
-    bridge_idle_ns: i128 = 300 * std.time.ns_per_s,
+    connect_timeout_ns: i128 = default_connect_timeout_ns,
+    max_buffered_request: usize = default_max_buffered_request,
+    bridge_idle_ns: i128 = default_bridge_idle_ns,
+    /// 连续失败达到该次数后标记节点不健康（[proxy].unhealthy_after）
+    unhealthy_after: u32 = default_unhealthy_after,
 };

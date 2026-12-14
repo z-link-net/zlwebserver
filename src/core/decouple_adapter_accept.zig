@@ -75,7 +75,7 @@ fn acceptPendingListenersBatch(accept_budget: *usize, batch_buf: *[zabi.ipc.ACCE
         };
         if (batch_count == 0) continue;
 
-        decouple_state.burst_reap_rounds.store(64, .release);
+        decouple_state.burst_reap_rounds.store(decouple_state.burst_reap_rounds_target, .release);
         std.log.debug("[ACCEPT_DIAG] batch_count={} conns={any}", .{ batch_count, batch_buf[0..batch_count] });
         _ = decouple_state.event_path_diag.accept_successes.fetchAdd(@intCast(batch_count), .monotonic);
         consumeBudget(accept_budget, batch_count);
@@ -95,7 +95,7 @@ fn acceptPendingListenersBatch(accept_budget: *usize, batch_buf: *[zabi.ipc.ACCE
 
 /// known_listeners 探测节流：accept 突发期、每 256 轮兜底、或 SHM 有就绪连接时才探测。
 pub fn shouldProbeKnownListeners(burst_remaining: usize, probe_tick: u64, has_shm_accepts: bool) bool {
-    return burst_remaining > 0 or (probe_tick & 255) == 0 or has_shm_accepts;
+    return burst_remaining > 0 or (probe_tick & (decouple_state.listener_probe_interval_rounds - 1)) == 0 or has_shm_accepts;
 }
 
 /// 阶段 2: 轮询所有 known_listeners（突发期、超时唤醒或常规轮询）。
@@ -127,7 +127,7 @@ fn probeKnownListeners(accept_budget: *usize, batch_buf: *[zabi.ipc.ACCEPT_BATCH
                 };
                 if (batch_count == 0) break;
 
-                decouple_state.burst_reap_rounds.store(64, .release);
+                decouple_state.burst_reap_rounds.store(decouple_state.burst_reap_rounds_target, .release);
                 std.log.debug("[ACCEPT_DIAG known] batch_count={} conns={any}", .{ batch_count, batch_buf[0..batch_count] });
                 _ = decouple_state.event_path_diag.accept_successes.fetchAdd(@intCast(batch_count), .monotonic);
                 if (batch_count >= accept_budget.*) {

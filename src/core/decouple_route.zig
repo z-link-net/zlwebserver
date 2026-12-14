@@ -67,8 +67,8 @@ pub fn getRoute(conn_id: u64) ?*ConnRoute {
 
         const new_r = decouple_state.g_allocator.create(ConnRoute) catch return null;
         new_r.* = .{
-            .incoming_queue = MutexRingBuffer(IncomingData, 1024).init(),
-            .outgoing_queue = MutexRingBuffer(OutgoingBuffer, 1024).init(),
+            .incoming_queue = MutexRingBuffer(IncomingData, decouple_queues.CONN_QUEUE_CAPACITY).init(),
+            .outgoing_queue = MutexRingBuffer(OutgoingBuffer, decouple_queues.CONN_QUEUE_CAPACITY).init(),
         };
 
         while (true) {
@@ -91,8 +91,8 @@ pub fn getRoute(conn_id: u64) ?*ConnRoute {
 
     const new_r = decouple_state.g_allocator.create(ConnRoute) catch return null;
     new_r.* = .{
-        .incoming_queue = MutexRingBuffer(IncomingData, 1024).init(),
-        .outgoing_queue = MutexRingBuffer(OutgoingBuffer, 1024).init(),
+        .incoming_queue = MutexRingBuffer(IncomingData, decouple_queues.CONN_QUEUE_CAPACITY).init(),
+        .outgoing_queue = MutexRingBuffer(OutgoingBuffer, decouple_queues.CONN_QUEUE_CAPACITY).init(),
     };
 
     while (true) {
@@ -126,14 +126,14 @@ pub fn getOwner(conn_id: u64) ?u16 {
         if (decouple_state.app_conn_owners_flat.len == 0) return null;
         const local_id = (conn_id & 0x0000_FFFF_FFFF_FFFF) & (decouple_state.MAX_CONNS_PER_SHARD - 1);
         const owner = decouple_state.app_conn_owners_flat[local_id].load(.monotonic);
-        if (owner == decouple_state.NO_OWNER or owner == 9999) return null;
+        if (owner == decouple_state.NO_OWNER) return null;
         return owner;
     }
     const shard_idx = conn_id >> 48;
     const local_id = (conn_id & ((1 << 47) - 1)) - 1;
     if (shard_idx >= decouple_state.zlstack_shards_count or local_id >= decouple_state.MAX_CONNS_PER_SHARD) return null;
     const owner = decouple_state.conn_owners[shard_idx][local_id].load(.monotonic);
-    if (owner == decouple_state.NO_OWNER or owner == 9999) return null;
+    if (owner == decouple_state.NO_OWNER) return null;
     return owner;
 }
 

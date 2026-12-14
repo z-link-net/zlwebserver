@@ -7,13 +7,20 @@
 // ============================================================================
 const std = @import("std");
 const config_mod = @import("config.zig");
+const log_level = @import("log_level.zig");
 const Config = config_mod.Config;
 
 /// TOML 段落状态（同一时刻最多一个为 true）。
 pub const SectionState = struct {
     upstream: bool = false,
+    redirects: bool = false,
+    headers: bool = false,
+    rewrites: bool = false,
+    sites: bool = false,
+    logging: bool = false,
     keepalive: bool = false,
     tuning: bool = false,
+    quic: bool = false,
     tls: bool = false,
     proxy: bool = false,
     guard: bool = false,
@@ -34,8 +41,14 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
         const section = std.mem.trim(u8, trimmed, "[] ");
         sections.* = .{
             .upstream = std.mem.eql(u8, section, "upstreams"),
+            .redirects = std.mem.eql(u8, section, "redirects"),
+            .headers = std.mem.eql(u8, section, "headers"),
+            .rewrites = std.mem.eql(u8, section, "rewrites"),
+            .sites = std.mem.eql(u8, section, "sites"),
+            .logging = std.mem.eql(u8, section, "logging"),
             .keepalive = std.mem.eql(u8, section, "keepalive"),
             .tuning = std.mem.eql(u8, section, "tuning"),
+            .quic = std.mem.eql(u8, section, "quic"),
             .tls = std.mem.eql(u8, section, "tls") or std.mem.eql(u8, section, "server.tls"),
             .proxy = std.mem.eql(u8, section, "proxy"),
             .guard = std.mem.eql(u8, section, "guard"),
@@ -43,10 +56,14 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
             .access_log = std.mem.eql(u8, section, "access_log"),
             .metrics = std.mem.eql(u8, section, "metrics"),
         };
-        sections.unknown = !(sections.upstream or sections.keepalive or sections.tuning or sections.tls or sections.proxy or sections.guard or sections.firewall or sections.access_log or sections.metrics);
+        sections.unknown = !(sections.upstream or sections.redirects or sections.headers or sections.rewrites or sections.sites or sections.logging or sections.keepalive or sections.tuning or sections.quic or sections.tls or sections.proxy or sections.guard or sections.firewall or sections.access_log or sections.metrics);
         if (sections.unknown) {
             std.log.warn("config: unknown section [{s}] ignored", .{section});
         }
+        if (sections.redirects) self.redirect_epoch +%= 1;
+        if (sections.headers) self.header_epoch +%= 1;
+        if (sections.rewrites) self.rewrite_epoch +%= 1;
+        if (sections.sites) self.site_epoch +%= 1;
         return;
     }
 
@@ -62,6 +79,7 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
         std.mem.trim(u8, raw_val, " \"");
 
     if (sections.tuning) return parseTuningSection(self, key, val);
+    if (sections.quic) return parseQuicSection(self, key, val);
     if (sections.keepalive) return parseKeepaliveSection(self, key, val);
     if (sections.tls) return parseTlsSection(self, key, val);
     if (sections.proxy) return parseProxySection(self, key, val);
@@ -70,6 +88,11 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
     if (sections.access_log) return parseAccessLogSection(self, key, val);
     if (sections.metrics) return parseMetricsSection(self, key, val);
     if (sections.upstream) return parseUpstreamKey(self, key, val);
+    if (sections.redirects) return parseRedirectKey(self, key, val);
+    if (sections.headers) return parseHeaderKey(self, key, val);
+    if (sections.rewrites) return parseRewriteKey(self, key, val);
+    if (sections.sites) return parseSiteKey(self, key, val);
+    if (sections.logging) return parseLoggingSection(self, key, val);
     return parseTopLevelKey(self, key, val);
 }
 
@@ -148,6 +171,19 @@ fn setProxyPathPrefix(self: *Config, val: []const u8) anyerror!void {
     self.proxy.path_prefix = try self.dupeOwned(val);
 }
 
+fn setProxyLb(self: *Config, val: []const u8) anyerror!void {
+    if (std.mem.eql(u8, val, "round_robin") or std.mem.eql(u8, val, "round-robin") or std.mem.eql(u8, val, "rr")) {
+        self.proxy.lb = .round_robin;
+    } else if (std.mem.eql(u8, val, "least_conn") or std.mem.eql(u8, val, "least-conn")) {
+        self.proxy.lb = .least_conn;
+    } else if (std.mem.eql(u8, val, "ip_hash") or std.mem.eql(u8, val, "ip-hash")) {
+        self.proxy.lb = .ip_hash;
+    } else {
+        std.log.warn("config: unknown proxy.lb={s}, keep round_robin", .{val});
+        self.proxy.lb = .round_robin;
+    }
+}
+
 fn setFirewallBlacklist(self: *Config, val: []const u8) anyerror!void {
     self.firewall.blacklist = try self.dupeOwned(val);
 }
@@ -176,8 +212,34 @@ fn parseTuningSection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"shm_magazine_capacity"}, .field = "shm_magazine_capacity", .kind = .usize },
         .{ .names = &.{"shm_magazine_batch_refill"}, .field = "shm_magazine_batch_refill", .kind = .usize },
         .{ .names = &.{"h2_max_streams"}, .field = "h2_max_streams", .kind = .u16 },
+        .{ .names = &.{"h2_max_headers"}, .field = "h2_max_headers", .kind = .usize },
+        .{ .names = &.{"h2_max_header_block_bytes"}, .field = "h2_max_header_block_bytes", .kind = .usize },
+        .{ .names = &.{"h3_max_request_headers"}, .field = "h3_max_request_headers", .kind = .usize },
+        .{ .names = &.{"h3_max_response_headers"}, .field = "h3_max_response_headers", .kind = .usize },
+        .{ .names = &.{"tcp_cleanup_interval_ms"}, .field = "tcp_cleanup_interval_ms", .kind = .u32 },
+        .{ .names = &.{"quic_cleanup_interval_ms"}, .field = "quic_cleanup_interval_ms", .kind = .u32 },
+        .{ .names = &.{"metrics_interval_ms"}, .field = "metrics_interval_ms", .kind = .u32 },
+        .{ .names = &.{"malloc_trim_every_ticks"}, .field = "malloc_trim_every_ticks", .kind = .u32 },
+        .{ .names = &.{"drain_poll_interval_ms"}, .field = "drain_poll_interval_ms", .kind = .u32 },
+        .{ .names = &.{"drain_timeout_secs"}, .field = "drain_timeout_secs", .kind = .u64 },
+        .{ .names = &.{"idle_sleep_5us_threshold"}, .field = "idle_sleep_5us_threshold", .kind = .usize },
+        .{ .names = &.{"idle_sleep_20us_threshold"}, .field = "idle_sleep_20us_threshold", .kind = .usize },
+        .{ .names = &.{"idle_sleep_100us_threshold"}, .field = "idle_sleep_100us_threshold", .kind = .usize },
     };
     if (!try applyKey(self, "tuning", &self.tuning, specs, key, val)) warnUnknownKey("tuning", key);
+}
+
+/// [quic] 段：QUIC 传输参数（此前硬编码在 worker 初始化处）。
+fn parseQuicSection(self: *Config, key: []const u8, val: []const u8) !void {
+    const specs = [_]KeySpec{
+        .{ .names = &.{"idle_timeout_ms"}, .field = "idle_timeout_ms", .kind = .u64 },
+        .{ .names = &.{"initial_rtt_ms"}, .field = "initial_rtt_ms", .kind = .u64 },
+        .{ .names = &.{"max_ack_delay_ms"}, .field = "max_ack_delay_ms", .kind = .u64 },
+        .{ .names = &.{"ack_frequency"}, .field = "ack_frequency", .kind = .u32 },
+        .{ .names = &.{"initial_ptu"}, .field = "initial_ptu", .kind = .u16 },
+        .{ .names = &.{"max_ptu"}, .field = "max_ptu", .kind = .u16 },
+    };
+    if (!try applyKey(self, "quic", &self.quic, specs, key, val)) warnUnknownKey("quic", key);
 }
 
 /// [keepalive] 段。
@@ -211,6 +273,12 @@ fn parseProxySection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"bridge_idle_timeout_ms"}, .field = "bridge_idle_timeout_ms", .kind = .u32 },
         .{ .names = &.{"max_buffered_request"}, .field = "max_buffered_request", .kind = .usize },
         .{ .names = &.{"health_check_interval_ms"}, .field = "health_check_interval_ms", .kind = .u32 },
+        .{ .names = &.{"dns_timeout_ms"}, .field = "dns_timeout_ms", .kind = .u32 },
+        .{ .names = &.{"max_upstreams"}, .field = "max_upstreams", .kind = .usize },
+        .{ .names = &.{"unhealthy_after"}, .field = "unhealthy_after", .kind = .u32 },
+        .{ .names = &.{"dns_poll_interval_us"}, .field = "dns_poll_interval_us", .kind = .u32 },
+        .{ .names = &.{"dns_retry_interval_us"}, .field = "dns_retry_interval_us", .kind = .u32 },
+        .{ .names = &.{"lb"}, .custom = setProxyLb },
     };
     if (!try applyKey(self, "proxy", &self.proxy, specs, key, val)) warnUnknownKey("proxy", key);
 }
@@ -223,6 +291,8 @@ fn parseGuardSection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"burst"}, .field = "burst", .kind = .f64 },
         .{ .names = &.{"per_ip_rate"}, .field = "per_ip_rate", .kind = .f64 },
         .{ .names = &.{"per_ip_burst"}, .field = "per_ip_burst", .kind = .f64 },
+        .{ .names = &.{"per_ip_slots"}, .field = "per_ip_slots", .kind = .usize },
+        .{ .names = &.{"per_ip_probe"}, .field = "per_ip_probe", .kind = .usize },
     };
     if (!try applyKey(self, "guard", &self.guard, specs, key, val)) warnUnknownKey("guard", key);
 }
@@ -233,6 +303,7 @@ fn parseFirewallSection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"enabled"}, .field = "enabled", .kind = .boolean },
         .{ .names = &.{"blacklist"}, .custom = setFirewallBlacklist },
         .{ .names = &.{"unknown_peer"}, .custom = setFirewallUnknownPeer },
+        .{ .names = &.{"max_entries"}, .field = "max_entries", .kind = .usize },
     };
     if (!try applyKey(self, "firewall", &self.firewall, specs, key, val)) warnUnknownKey("firewall", key);
 }
@@ -242,6 +313,9 @@ fn parseAccessLogSection(self: *Config, key: []const u8, val: []const u8) !void 
     const specs = [_]KeySpec{
         .{ .names = &.{"enabled"}, .field = "enabled", .kind = .boolean },
         .{ .names = &.{"path"}, .field = "path", .kind = .string },
+        .{ .names = &.{"max_size_bytes"}, .field = "max_size_bytes", .kind = .usize },
+        .{ .names = &.{"keep_files"}, .field = "keep_files", .kind = .u32 },
+        .{ .names = &.{"max_age_secs"}, .field = "max_age_secs", .kind = .u32 },
     };
     if (!try applyKey(self, "access_log", &self.access_log, specs, key, val)) warnUnknownKey("access_log", key);
 }
@@ -250,12 +324,28 @@ fn parseAccessLogSection(self: *Config, key: []const u8, val: []const u8) !void 
 fn parseMetricsSection(self: *Config, key: []const u8, val: []const u8) !void {
     const specs = [_]KeySpec{
         .{ .names = &.{"proc_dir"}, .field = "proc_dir", .kind = .string },
+        .{ .names = &.{"http_enabled"}, .field = "http_enabled", .kind = .boolean },
+        .{ .names = &.{"http_path"}, .field = "http_path", .kind = .string },
+        .{ .names = &.{"allowlist"}, .field = "allowlist", .kind = .string },
+        .{ .names = &.{"allow_unknown_peer"}, .field = "allow_unknown_peer", .kind = .boolean },
     };
     if (!try applyKey(self, "metrics", &self.metrics, specs, key, val)) warnUnknownKey("metrics", key);
 }
 
-/// [[upstreams]] 段：仅识别 node = "proto://host:port"。
+/// [[upstreams]] 段：识别 node = "proto://host:port" 与可选 weight（跟随其前的 node）。
 fn parseUpstreamKey(self: *Config, key: []const u8, val: []const u8) !void {
+    if (std.mem.eql(u8, key, "weight")) {
+        if (self.upstreams.items.len == 0) {
+            warnUnknownKey("upstreams", key);
+            return;
+        }
+        const w = std.fmt.parseUnsigned(u16, val, 10) catch {
+            std.log.warn("config: upstreams.weight={s} invalid, keep previous", .{val});
+            return;
+        };
+        self.upstreams.items[self.upstreams.items.len - 1].weight = @max(w, 1);
+        return;
+    }
     if (!std.mem.eql(u8, key, "node")) {
         warnUnknownKey("upstreams", key);
         return;
@@ -266,6 +356,157 @@ fn parseUpstreamKey(self: *Config, key: []const u8, val: []const u8) !void {
         .host = try self.allocator.dupe(u8, parsed.host),
         .port = parsed.port,
     });
+}
+
+/// [[redirects]] 段：from（前缀，须先出现）→ to → status（可选，默认 302）。
+fn parseRedirectKey(self: *Config, key: []const u8, val: []const u8) !void {
+    if (std.mem.eql(u8, key, "from")) {
+        if (val.len == 0 or val[0] != '/') {
+            std.log.warn("config: redirects.from={s} must start with '/', ignored", .{val});
+            return;
+        }
+        try self.redirects.append(self.allocator, .{
+            .from = try self.allocator.dupe(u8, val),
+            .to = "",
+            .status = 302,
+        });
+        self.redirect_cur_epoch = self.redirect_epoch;
+        return;
+    }
+    // to/status 只能作用于本 [[redirects]] 表中已接受的 from，避免跨表误用。
+    if (self.redirects.items.len == 0 or self.redirect_cur_epoch != self.redirect_epoch) {
+        warnUnknownKey("redirects", key);
+        return;
+    }
+    const last = &self.redirects.items[self.redirects.items.len - 1];
+    if (std.mem.eql(u8, key, "to")) {
+        if (last.to.len != 0) self.allocator.free(last.to);
+        last.to = try self.allocator.dupe(u8, val);
+        return;
+    }
+    if (std.mem.eql(u8, key, "status")) {
+        const code = std.fmt.parseUnsigned(u16, val, 10) catch {
+            std.log.warn("config: redirects.status={s} invalid, keep 302", .{val});
+            return;
+        };
+        if (code == 301 or code == 302 or code == 303 or code == 307 or code == 308) {
+            last.status = code;
+        } else {
+            std.log.warn("config: redirects.status={d} not a redirect code, keep 302", .{code});
+        }
+        return;
+    }
+    warnUnknownKey("redirects", key);
+}
+
+/// [[headers]] 段：match（空前缀=全站，须先出现）→ name → value。
+fn parseHeaderKey(self: *Config, key: []const u8, val: []const u8) !void {
+    if (std.mem.eql(u8, key, "match")) {
+        if (val.len != 0 and val[0] != '/') {
+            std.log.warn("config: headers.match={s} must be empty or start with '/', ignored", .{val});
+            return;
+        }
+        try self.headers.append(self.allocator, .{
+            .match = try self.allocator.dupe(u8, val),
+            .name = "",
+            .value = "",
+        });
+        self.header_cur_epoch = self.header_epoch;
+        return;
+    }
+    if (self.headers.items.len == 0 or self.header_cur_epoch != self.header_epoch) {
+        warnUnknownKey("headers", key);
+        return;
+    }
+    const last = &self.headers.items[self.headers.items.len - 1];
+    if (std.mem.eql(u8, key, "name")) {
+        if (last.name.len != 0) self.allocator.free(last.name);
+        last.name = try self.allocator.dupe(u8, val);
+        return;
+    }
+    if (std.mem.eql(u8, key, "value")) {
+        if (last.value.len != 0) self.allocator.free(last.value);
+        last.value = try self.allocator.dupe(u8, val);
+        return;
+    }
+    warnUnknownKey("headers", key);
+}
+
+/// [[rewrites]] 段：from（须先出现）→ to。
+fn parseRewriteKey(self: *Config, key: []const u8, val: []const u8) !void {
+    if (std.mem.eql(u8, key, "from")) {
+        if (val.len == 0 or val[0] != '/') {
+            std.log.warn("config: rewrites.from={s} must start with '/', ignored", .{val});
+            return;
+        }
+        try self.rewrites.append(self.allocator, .{
+            .from = try self.allocator.dupe(u8, val),
+            .to = "",
+        });
+        self.rewrite_cur_epoch = self.rewrite_epoch;
+        return;
+    }
+    if (self.rewrites.items.len == 0 or self.rewrite_cur_epoch != self.rewrite_epoch) {
+        warnUnknownKey("rewrites", key);
+        return;
+    }
+    const last = &self.rewrites.items[self.rewrites.items.len - 1];
+    if (std.mem.eql(u8, key, "to")) {
+        if (val.len == 0 or val[0] != '/') {
+            std.log.warn("config: rewrites.to={s} must start with '/', ignored", .{val});
+            return;
+        }
+        if (last.to.len != 0) self.allocator.free(last.to);
+        last.to = try self.allocator.dupe(u8, val);
+        return;
+    }
+    warnUnknownKey("rewrites", key);
+}
+
+fn setLoggingLevel(self: *Config, val: []const u8) anyerror!void {
+    if (log_level.fromName(val)) |l| {
+        self.logging.level = l;
+    } else {
+        std.log.warn("config: logging.level={s} invalid (error|warn|info), keep warn", .{val});
+    }
+}
+
+fn parseLoggingSection(self: *Config, key: []const u8, val: []const u8) !void {
+    const specs = [_]KeySpec{
+        .{ .names = &.{"level"}, .custom = setLoggingLevel },
+    };
+    if (!try applyKey(self, "logging", &self.logging, specs, key, val)) warnUnknownKey("logging", key);
+}
+
+/// [[sites]] 段：host（须先出现）→ root。
+fn parseSiteKey(self: *Config, key: []const u8, val: []const u8) !void {
+    if (std.mem.eql(u8, key, "host")) {
+        if (val.len == 0) {
+            std.log.warn("config: sites.host empty, ignored", .{});
+            return;
+        }
+        try self.sites.append(self.allocator, .{
+            .host = try self.allocator.dupe(u8, val),
+            .root = "",
+        });
+        self.site_cur_epoch = self.site_epoch;
+        return;
+    }
+    if (self.sites.items.len == 0 or self.site_cur_epoch != self.site_epoch) {
+        warnUnknownKey("sites", key);
+        return;
+    }
+    const last = &self.sites.items[self.sites.items.len - 1];
+    if (std.mem.eql(u8, key, "root")) {
+        if (val.len == 0) {
+            std.log.warn("config: sites.root empty, ignored", .{});
+            return;
+        }
+        if (last.root.len != 0) self.allocator.free(last.root);
+        last.root = try self.allocator.dupe(u8, val);
+        return;
+    }
+    warnUnknownKey("sites", key);
 }
 
 /// 顶层键（无段落或未识别段落时）。
@@ -284,6 +525,10 @@ fn parseTopLevelKey(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"worker_capacity"}, .field = "worker_capacity", .kind = .u32 },
         .{ .names = &.{"max_conns_per_worker"}, .field = "max_conns_per_worker", .kind = .u32 },
         .{ .names = &.{"max_body_bytes"}, .field = "max_body_bytes", .kind = .usize },
+        .{ .names = &.{"max_header_bytes"}, .field = "max_header_bytes", .kind = .usize },
+        .{ .names = &.{"static_max_age_secs"}, .field = "static_max_age_secs", .kind = .u32 },
+        .{ .names = &.{"alt_svc_max_age_secs"}, .field = "alt_svc_max_age_secs", .kind = .u32 },
+        .{ .names = &.{"alt_svc_persist"}, .field = "alt_svc_persist", .kind = .boolean },
     };
     if (!try applyKey(self, "top-level", self, specs, key, val)) warnUnknownKey("top-level", key);
 }

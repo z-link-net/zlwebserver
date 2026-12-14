@@ -103,7 +103,7 @@ fn stateReadRxBuffer(
     if (is_tls_conn) ctx.is_tls = true;
     if (tryFastParseFromBuffered(ctx, is_tls_conn)) return .loop;
 
-    if (ctx.rx_len >= ctx.rx_buffer.len) {
+    if (ctx.rxWriteSlice().len == 0) {
         ctx.close_reason = .pipeline_close;
         ctx.state = .Close;
         return .loop;
@@ -125,7 +125,7 @@ fn stateReadRxBuffer(
     // TLS 报文解密与握手处理
     if (handleTlsPayload(Net, ctx)) |flow| return flow;
 
-    if (ctx.rx_len == 0 and !ctx.hasZeroCopyRx()) {
+    if (ctx.rxPendingLen() == 0 and !ctx.hasZeroCopyRx()) {
         return .stop;
     }
 
@@ -145,8 +145,9 @@ fn emitRequestBegin(ctx: *ctx_mod.RequestContext) void {
 /// 缓冲区已含完整 HTTP 头时直接进入解析，避免多余的 recv。
 fn tryFastParseFromBuffered(ctx: *ctx_mod.RequestContext, is_tls_conn: bool) bool {
     if (is_tls_conn) return false;
-    if (ctx.req_len != 0 and ctx.rx_len < ctx.req_len) return false;
-    if (simd_parser.findHeaderDelim(ctx.rx_buffer[0..ctx.rx_len])) |delim_pos| {
+    const pending = ctx.requestBytes();
+    if (ctx.req_len != 0 and pending.len < ctx.req_len) return false;
+    if (simd_parser.findHeaderDelim(pending)) |delim_pos| {
         ctx.header_end_pos = delim_pos;
         ctx.state = .ParseComptime;
         return true;
@@ -167,7 +168,7 @@ fn receiveZeroCopy(comptime Net: type, ctx: *ctx_mod.RequestContext, is_tls_conn
     const has_zc = @hasDecl(Net, "recvZc") and !has_zc_tcp;
     if (comptime !(has_zc_tcp or has_zc)) return .{};
 
-    if (!is_tls_conn and ctx.rx_len == 0 and !ctx.hasZeroCopyRx()) {
+    if (!is_tls_conn and ctx.rx_len == 0 and !ctx.hasZeroCopyRx() and !ctx.hasOwnedRx()) {
         const zc = (if (comptime has_zc_tcp) Net.recvZcTcp(ctx.id) else Net.recvZc(ctx.id)) catch |err| blk: {
             // P0-PERF 2026-09-01: 直接 error 值比较，避免 @errorName
             // 字符串转换 + mem.eqlBytes（perf 实测 eqlBytes 占 4.55% CPU）。
@@ -230,21 +231,21 @@ fn receiveEstablishedTls(comptime Net: type, ctx: *ctx_mod.RequestContext) ?Stat
     if (tls_engine_mod.engineFor(ctx.server_ctx)) |engine| {
         if (engine.isEstablished(ctx.id)) {
             ctx.is_tls = true;
-            if (ctx.rx_len < ctx.rx_buffer.len) {
-                const cached_pt = engine.decrypt(ctx.id, &.{}, ctx.rx_buffer[ctx.rx_len..], Net) catch |err| {
+            if (ctx.rxWriteSlice().len > 0) {
+                const cached_pt = engine.decrypt(ctx.id, &.{}, ctx.rxWriteSlice(), Net) catch |err| {
                     std.log.err("TLS 解密失败 conn={}: {any}", .{ ctx.id, err });
                     ctx.close_reason = .pipeline_close;
                     ctx.state = .Close;
                     return .loop;
                 };
                 if (cached_pt > 0) {
-                    ctx.rx_len += cached_pt;
+                    ctx.commitRxWrite(cached_pt);
                     ctx.state = .ParseComptime;
                     return .loop;
                 }
             }
-            const prev_rx_len = ctx.rx_len;
-            while (ctx.rx_len == prev_rx_len and ctx.rx_len < ctx.rx_buffer.len) {
+            const prev_rx_len = ctx.rxPendingLen();
+            while (ctx.rxPendingLen() == prev_rx_len and ctx.rxWriteSlice().len > 0) {
                 var raw_cipher: [16384]u8 = undefined;
                 const n = Net.recv(ctx.id, &raw_cipher) catch |err| switch (err) {
                     error.WouldBlock => return .stop,
@@ -262,16 +263,16 @@ fn receiveEstablishedTls(comptime Net: type, ctx: *ctx_mod.RequestContext) ?Stat
                 }
                 hot.rxBytes(n);
 
-                const pt_len = engine.decrypt(ctx.id, raw_cipher[0..n], ctx.rx_buffer[ctx.rx_len..], Net) catch |err| {
+                const pt_len = engine.decrypt(ctx.id, raw_cipher[0..n], ctx.rxWriteSlice(), Net) catch |err| {
                     std.log.err("TLS 解密失败 conn={}: {any}", .{ ctx.id, err });
                     ctx.close_reason = .pipeline_close;
                     ctx.state = .Close;
                     break;
                 };
-                ctx.rx_len += pt_len;
+                ctx.commitRxWrite(pt_len);
             }
             if (ctx.state == .Close) return .loop;
-            if (ctx.rx_len == prev_rx_len) return .stop;
+            if (ctx.rxPendingLen() == prev_rx_len) return .stop;
             ctx.state = .ParseComptime;
             return .loop;
         }
@@ -281,9 +282,10 @@ fn receiveEstablishedTls(comptime Net: type, ctx: *ctx_mod.RequestContext) ?Stat
 
 /// 普通 recv 路径（非零拷贝）。
 fn receivePlain(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.RequestContext) ?StateFlow {
-    if (ctx.rx_len < ctx.rx_buffer.len) {
+    const write_slice = ctx.rxWriteSlice();
+    if (write_slice.len > 0) {
         const t0 = stageNowNs();
-        const n = Net.recv(ctx.id, ctx.rx_buffer[ctx.rx_len..]) catch |err| switch (err) {
+        const n = Net.recv(ctx.id, write_slice) catch |err| switch (err) {
             error.WouldBlock => {
                 std.log.debug("[TLS_DBG] Net.recv WouldBlock in plain recv conn={}", .{ctx.id});
                 return .stop; // 数据未就绪，等待下次 recv_ready 事件
@@ -311,7 +313,7 @@ fn receivePlain(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.Requ
             ctx.state = .Close;
             return .loop;
         }
-        ctx.rx_len += n;
+        ctx.commitRxWrite(n);
         // 累计接收字节数到全局统计（修复RX统计为0KB的问题）
         hot.rxBytes(n);
     } else {
@@ -512,10 +514,18 @@ fn onRequestParsed(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.R
     return .loop;
 }
 
-/// 半包数据：提升零拷贝缓冲后回到读取态，等待下一次 recv_ready 重入。
+/// 半包数据：提升到跨 recv 累积缓冲后回到读取态，等待下一次 recv_ready 重入。
 fn onRequestIncomplete(ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
-    if (ctx.hasZeroCopyRx()) {
-        try ctx.promoteZeroCopyToOwned();
+    try ctx.promotePendingRx(parser.max_header_bytes);
+    // 头部/累积缓冲已满且仍无完整边界：按超限拒绝，避免静默关闭。
+    if (ctx.rxWriteSlice().len == 0) {
+        if (http_error.write(ctx, .{ .status = 413, .close = true }) > 0) {
+            ctx.state = .WriteTxBuffer;
+            return .loop;
+        }
+        ctx.close_reason = .pipeline_error;
+        ctx.state = .Close;
+        return .loop;
     }
     ctx.state = .ReadRxBuffer;
     return .stop; // 必须 return，等待对端发送后续数据并由事件循环重新触发，绝对禁止在 while(true) 中死循环忙轮询！

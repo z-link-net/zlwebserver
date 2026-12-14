@@ -21,7 +21,7 @@ This file is a short English entry point. The Chinese [Wiki](wiki/Home.md) is th
 | Proxy | Reverse proxy + round-robin LB, async bridge, health checks (`proxy.enabled=false` by default) |
 | Static files | FileCache with startup mmap warm-up; `sendfile(2)` on POSIX plaintext H1 |
 
-Scale (2026-12-11): `src/` contains 114 Zig files / 23,920 lines and 285 top-level
+Scale (2026-12-14): `src/` contains 114 Zig files / 24,766 lines and 306 top-level
 tests. `build.zig.zon` depends only on `zlcore`.
 
 ## 2. Build
@@ -54,8 +54,8 @@ Full build/deploy details: [02-build-deploy](wiki/02-build-deploy.md).
 ./zig-out/bin/zlwebserver
 ```
 
-Configuration lookup order: `ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` →
-`zlwebserver.toml` in the working directory.
+Configuration lookup order: `-c/--config` → `-d/--config-dir` (`<dir>/zlwebserver.toml`) →
+`ZLWEBSERVER_CONFIG` → `ZLWEBSERVER_CONFIG_FILE` → `zlwebserver.toml` in the working directory.
 
 Minimal configuration:
 

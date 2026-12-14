@@ -15,7 +15,7 @@
 | 报文头部边界 | 已实现 | `\r\n\r\n` SIMD 搜索，半包返回「等待更多数据」（[parser_gen.zig](../../src/protocol/http1/parser_gen.zig) `parse`） |
 | 常见方法快速路径 | 已实现 | GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS 走 SIMD 分支（`matchKnownMethod`） |
 | 其他方法 | 部分实现 | `slowParse` 对首行做通用切分，任意 token 均被接受（测试 `parser_gen: parser falls back to slowParse for unknown methods`）；**无方法白名单校验** |
-| 方法语义 | **未实现** | 路由只看 `path`，不看 method：`HEAD /` 会正常返回 body（违反 RFC 9110 §9.3.2）；`CONNECT` 无隧道语义；`OPTIONS *` 无 `Allow` 响应；无 405 |
+| 方法语义 | 部分实现 | 静态资源非 GET/HEAD 回 **405** + `Allow`，`OPTIONS`（含 `OPTIONS *`）回 `Allow`（[static.zig](../../src/handler/static.zig) `handle`、[router_gen.zig](../../src/router/router_gen.zig) `notFoundHandler`）；精确路由仍只看 path：`HEAD /` 返回 body、`CONNECT` 无隧道，属后续项 |
 | 协议版本 | 部分实现 | 请求行版本不校验；响应模板恒为 `HTTP/1.1` |
 | `Host` | 部分实现 | 作为普通头存在，不做必填校验、不参与虚拟主机 |
 | 请求体定界 | 已实现 | `setRequestFraming` 四条走私防护规则见下表 |
@@ -25,7 +25,9 @@
 | Trailers | **未实现** | 无解析路径 |
 | Keep-Alive | 已实现 | `Connection: close` 大小写不敏感、close-wins（`applyConnectionHeader`）；`keepalive.max_requests` 限请求数 |
 | Pipelining | 部分实现 | 同一 rx 缓冲内顺序解析后续请求；无并行处理 |
-| 响应头 | 部分实现 | Handler 手写报文，模板仅 `Content-Length` / `Alt-Svc` / `Connection`；无 `Date`、`Server`、`Vary` |
+| 响应头 | 部分实现 | 静态响应已带 `Date` / `Server: zlwebserver` / `Vary: Accept-Encoding` / `ETag` / `Last-Modified` / `Accept-Ranges`，并支持 `[[headers]]` 前缀注入；内置路由（`/`、`/api/status`）仍为手写模板 |
+| 内容编码（压缩） | 已实现（静态预压缩） | 解析 `Accept-Encoding`（含 `q=`/`*`），按优先级 gzip→br→zstd 选择已存在的预压缩 sidecar（`<file>.gz`/`.br`/`.zst`），回 `Content-Encoding` 与 `Vary`；三协议一致。**运行期不压缩**（保持零拷贝），需运维旁路生成；见 [static_encoding.zig](../../src/handler/static_encoding.zig)、[static_fs.zig](../../src/handler/static_fs.zig) |
+| 条件请求 / Range | 已实现（静态） | 静态资源支持 `If-None-Match` / `If-Modified-Since` → **304**，单段 `Range: bytes=` → **206/416**，三协议语义一致（H2 经 `emitResponseHeadersEx` 的 HPACK 字面量编码发送响应头，H3 透传）。仅限静态资源；代理/内置路由不适用。见 [static_meta.zig](../../src/handler/static_meta.zig)、[static.zig](../../src/handler/static.zig)、[session_response.zig](../../src/protocol/http2/session_response.zig) |
 
 走私防护四规则（[parser_gen.zig](../../src/protocol/http1/parser_gen.zig) 测试固化）：
 
@@ -132,7 +134,8 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 | 客户端认证（mTLS） | **未实现** | 无 CertificateRequest 路径 |
 | 服务端证书 | **由配置提供** | `[tls].cert_file/key_file` 经 `quic_credentials.create` 加载并在握手使用；未配置时 `validate()` 阻断（[20](20-security-hardening.md) §3） |
 | `min_version` | **已移除** | [config.zig](../../src/core/config.zig) 不再解析；旧配置按未知键告警，实际恒为 TLS 1.3 |
-| OCSP stapling / SNI 分流 | **未实现** | 无相关代码路径 |
+| OCSP stapling | **已实现（需配置）** | `[tls].ocsp_file` 指定 DER 后由 zlcore `tls_cert.zig` 的 `statusRequestExtension` 随证书下发；未配置则不 staple |
+| SNI 分流 / 多证书 | **未实现** | 仅单证书，无 SNI 选择路径 |
 
 套件与配置名（code point 见 zlcore `tls_record.zig` 套件枚举）：
 
@@ -148,10 +151,10 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 
 | 协议 | 不支持项 |
 |------|----------|
-| HTTP/1.1 | chunked 上传、`Expect: 100-continue`、trailers、按方法分派（HEAD/CONNECT/OPTIONS 语义）、响应 `Date`/`Server` |
+| HTTP/1.1 | chunked 上传、`Expect: 100-continue`、trailers、`CONNECT` 隧道；精确路由按方法分派（静态已部分实现 405/OPTIONS）；`Date`/`Server`（静态已带，内置路由未带） |
 | HTTP/2 | h2c Upgrade、server push、priority 树、trailers、SETTINGS 协商放大 |
 | HTTP/3 | 本仓不实现 QPACK/QUIC 帧；0-RTT/迁移取决于 zlquic |
-| TLS 1.3 | 会话恢复/PSK、0-RTT、mTLS、OCSP stapling、`min_version` 生效、自定义服务端证书（`cert_file` 不生效） |
+| TLS 1.3 | 会话恢复/PSK、0-RTT、mTLS、SNI 分流/多证书；`min_version` 已移除（恒为 TLS 1.3） |
 | 通用 | 运行时插件注册、动态路由（radix 未接线） |
 
 ## 7. 合规验证方法

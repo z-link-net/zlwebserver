@@ -33,7 +33,7 @@
 ```http
 HTTP/1.1 200 OK
 Content-Length: 11
-Alt-Svc: h3=":8443"; ma=86400; persist=1
+Alt-Svc: h3=":9443"; ma=86400; persist=1
 
 Hello Final
 ```
@@ -43,7 +43,7 @@ Hello Final
 ```http
 HTTP/1.1 200 OK
 Content-Length: 9
-Alt-Svc: h3=":8443"; ma=86400; persist=1
+Alt-Svc: h3=":9443"; ma=86400; persist=1
 
 UP-AND-OK
 ```
@@ -59,7 +59,7 @@ Connection: keep-alive | close
 <原样回显 body>
 ```
 
-body 为空时回 `echo`（4 字节）。`Connection` 由请求决定。
+body 为空时回 `echo`（4 字节）。`Connection` 由请求决定。H1 下 body 超过 tx 缓冲（约 4KB）时，头部留在 `tx_buffer`、body 经 `tx_file_data` 分片发送，不再返回 413 或静默丢弃；请求体上限仍受 `max_body_bytes`（默认 1MB）约束。
 
 ### 3.4 静态文件（路由未命中且文件存在）
 
@@ -117,7 +117,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 | 约束 | 值 | 越界行为 |
 |------|-----|----------|
 | 请求行 + 头部总长 | 16KB（`max_header_bytes`） | 413 |
-| 请求体 | 1MB（`max_body_bytes`，`[guard]` 可热更） | 413 |
+| 请求体 | 1MB（顶层 `max_body_bytes`，SIGHUP 可热更） | 413 |
 | 请求体定界 | 仅 `Content-Length` | 单独 `Transfer-Encoding`（含 chunked）→ **411**；TE+CL 并存 → 400 |
 | 头折行 | 禁止（obs-fold） | 400 |
 | 多 `Content-Length` 不一致 | 禁止 | 400 |

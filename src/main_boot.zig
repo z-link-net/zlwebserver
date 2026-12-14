@@ -14,12 +14,13 @@ const build_options = @import("build_options");
 const decouple_mod = @import("core/decouple.zig");
 const static_mod = @import("handler/static.zig");
 const proxy_mod = @import("handler/proxy.zig");
+const redirects_mod = @import("handler/redirects.zig");
+const response_headers_mod = @import("handler/response_headers.zig");
+const rewrites_mod = @import("handler/rewrites.zig");
+const sites_mod = @import("handler/sites.zig");
 const health_mod = @import("core/health_check.zig");
 const guard_mod = @import("filter/guard.zig");
 const firewall_mod = @import("filter/firewall.zig");
-const parser_gen_mod = @import("protocol/http1/parser_gen.zig");
-const ctx_mod = @import("pipeline/context.zig");
-const router_gen_mod = @import("router/router_gen.zig");
 const env = @import("main_env.zig");
 const server_context = @import("core/server_context.zig");
 
@@ -102,6 +103,7 @@ pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config
     const guard = guard_mod.forContext(server_ctx);
     const firewall = firewall_mod.forContext(server_ctx);
     guard.configure(cfg.guard.enabled, cfg.guard.rate, cfg.guard.burst);
+    guard.configurePerIpLimits(cfg.guard.per_ip_slots, cfg.guard.per_ip_probe);
     guard.configurePerIp(cfg.guard.per_ip_rate, cfg.guard.per_ip_burst);
     if (cfg.guard.enabled) {
         std.log.info("guard: rate limiting enabled rate={d:.0} burst={d:.0}", .{ cfg.guard.rate, cfg.guard.burst });
@@ -111,6 +113,7 @@ pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config
         std.log.warn("guard: per-IP limiting does not protect requests with unknown peer identity", .{});
     }
     // WAF L3/L4：未知对端默认放行，可通过 [firewall].unknown_peer 显式拒绝。
+    firewall.setMaxEntries(cfg.firewall.max_entries);
     firewall.configure(cfg.firewall.enabled, cfg.firewall.blacklist, cfg.firewall.unknown_peer);
     if (cfg.firewall.enabled and cfg.firewall.unknown_peer == .allow) {
         std.log.warn("firewall: unknown peer identities bypass the IPv4 blacklist, including unsupported IPv6 or backend paths", .{});
@@ -119,20 +122,68 @@ pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config
     }
 }
 
-/// 请求体上限与 Alt-Svc 通告端口接线。
-pub fn wireBodyAndAltSvc(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
-    // P2-config: 请求体上限 / Alt-Svc 通告端口从硬编码改为配置驱动。
-    // 当 HTTP/3 关闭时通告端口传 0，避免响应头携带无效 Alt-Svc 导致客户端尝试不可达的 QUIC。
-    parser_gen_mod.max_body_bytes = cfg.max_body_bytes;
-    const quic_alt_port = if (cfg.enable_http3) cfg.quic_port else 0;
-    router_gen_mod.setAltSvcPortFor(server_ctx, quic_alt_port);
-    if (build_options.http3) {
-        @import("protocol/http3/adapter.zig").setAltSvcPortFor(server_ctx, quic_alt_port);
+/// 静态重定向接线（[[redirects]]）：规则快照进 ServerContext 静态池（重启生效）。
+pub fn wireRedirects(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
+    var loaded: usize = 0;
+    for (cfg.redirects.items) |r| {
+        if (redirects_mod.addFor(server_ctx, r.from, r.to, r.status)) {
+            loaded += 1;
+        } else {
+            std.log.warn("redirects: 规则快照失败(表满/池满/非法): {s} -> {s}", .{ r.from, r.to });
+        }
     }
-    // H2 运行时流上限：0 = 使用构建期容量，否则钳制到 [1, 构建期容量]。
-    const h2_cap: u16 = @intCast(ctx_mod.h2_max_streams);
-    const h2_req = cfg.tuning.h2_max_streams;
-    server_ctx.h2_max_streams = if (h2_req == 0) h2_cap else @max(1, @min(h2_req, h2_cap));
+    if (loaded > 0) std.log.info("redirects: 已装载 {d} 条规则", .{loaded});
+}
+
+/// 静态响应头注入接线（[[headers]]）：规则快照进 ServerContext 静态池（重启生效）。
+pub fn wireResponseHeaders(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
+    var loaded: usize = 0;
+    for (cfg.headers.items) |r| {
+        if (r.name.len == 0) {
+            std.log.warn("headers: 规则缺少 name，忽略 (match={s})", .{r.match});
+            continue;
+        }
+        if (response_headers_mod.addFor(server_ctx, r.match, r.name, r.value)) {
+            loaded += 1;
+        } else {
+            std.log.warn("headers: 规则快照失败(表满/池满/非法): {s}: {s}", .{ r.name, r.value });
+        }
+    }
+    if (loaded > 0) std.log.info("headers: 已装载 {d} 条规则", .{loaded});
+}
+
+/// 路径重写接线（[[rewrites]]）：规则快照进 ServerContext 静态池（重启生效）。
+pub fn wireRewrites(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
+    var loaded: usize = 0;
+    for (cfg.rewrites.items) |r| {
+        if (r.to.len == 0) {
+            std.log.warn("rewrites: 规则缺少 to，忽略 (from={s})", .{r.from});
+            continue;
+        }
+        if (rewrites_mod.addFor(server_ctx, r.from, r.to)) {
+            loaded += 1;
+        } else {
+            std.log.warn("rewrites: 规则快照失败(表满/池满/非法): {s} -> {s}", .{ r.from, r.to });
+        }
+    }
+    if (loaded > 0) std.log.info("rewrites: 已装载 {d} 条规则", .{loaded});
+}
+
+/// 多站点接线（[[sites]]）：Host→根目录快照进 ServerContext 静态池（重启生效）。
+pub fn wireSites(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
+    var loaded: usize = 0;
+    for (cfg.sites.items) |s| {
+        if (s.root.len == 0) {
+            std.log.warn("sites: 规则缺少 root，忽略 (host={s})", .{s.host});
+            continue;
+        }
+        if (sites_mod.addFor(server_ctx, s.host, s.root)) {
+            loaded += 1;
+        } else {
+            std.log.warn("sites: 规则快照失败(表满/池满/非法): {s} -> {s}", .{ s.host, s.root });
+        }
+    }
+    if (loaded > 0) std.log.info("sites: 已装载 {d} 个站点", .{loaded});
 }
 
 /// 反向代理接线：路由开关/前缀与运行参数快照进 proxy 全局表。
@@ -141,18 +192,17 @@ pub fn wireProxy(server_ctx: *server_context.ServerContext, cfg: *const config.C
     // upstreams 与 path_prefix 均拷贝进静态池，不持有 config allocator 切片 →
     // config reload 悬垂消除；V1 决策 upstreams 不参与热加载（变更需重启）。
     proxy_mod.configureProxyFor(server_ctx, cfg.proxy.enabled, cfg.proxy.path_prefix);
-    proxy_mod.setParamsFor(server_ctx, .{
-        .connect_timeout_ns = @as(i128, @intCast(cfg.proxy.connect_timeout_ms)) * std.time.ns_per_ms,
-        .max_buffered_request = cfg.proxy.max_buffered_request,
-        .bridge_idle_ns = @as(i128, @intCast(cfg.proxy.bridge_idle_timeout_ms)) * std.time.ns_per_ms,
-    });
+    proxy_mod.setMaxUpstreamsFor(server_ctx, cfg.proxy.max_upstreams);
+    proxy_mod.setLbStrategyFor(server_ctx, cfg.proxy.lb);
     if (cfg.proxy.enabled) {
         for (cfg.upstreams.items) |u| {
             if (!proxy_mod.addUpstreamWithProtoFor(server_ctx, u.proto, u.host, u.port)) {
                 std.log.warn("proxy: 上游节点快照失败(表满/host空): proto={} {s}:{d}", .{ u.proto, u.host, u.port });
+            } else if (proxy_mod.upstreamAtFor(server_ctx, proxy_mod.upstreamCountFor(server_ctx) - 1)) |node| {
+                node.weight = @max(u.weight, 1);
             }
         }
-        std.log.info("proxy: 已启用 prefix={s} nodes={d}", .{ proxy_mod.pathPrefixFor(server_ctx), proxy_mod.upstreamCountFor(server_ctx) });
+        std.log.info("proxy: 已启用 prefix={s} lb={s} nodes={d}", .{ proxy_mod.pathPrefixFor(server_ctx), @tagName(cfg.proxy.lb), proxy_mod.upstreamCountFor(server_ctx) });
     }
 }
 

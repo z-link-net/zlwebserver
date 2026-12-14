@@ -39,8 +39,8 @@
 
 ## 项目速览（实测数据）
 
-- 源码规模：`src/` 下 **114 个 .zig 文件、23,920 行**（`find src -name '*.zig' | xargs wc -l`）
-- 顶层测试：**285 个**（283 个命名测试 + 2 个匿名 `test {` 块）
+- 源码规模：`src/` 下 **114 个 .zig 文件、24,766 行**（`find src -name '*.zig' | xargs wc -l`）
+- 顶层测试：**306 个**（304 个命名测试 + 2 个匿名 `test {` 块）
 - 本 Wiki：**27 页**（`docs/wiki/*.md`）
 - 依赖边：`build.zig.zon` 仅依赖 `zlcore`；2026-12 起不再直接依赖/链接 zlstack、zlquic，源码中无 `@import("zlstack")`、无 `extern fn`（QUIC 类型由 zlcore 单向拉入）
 - 生产路由：`/`、`/api/status`、`/echo` 三条精确路由 + 代理前缀 + 静态回退

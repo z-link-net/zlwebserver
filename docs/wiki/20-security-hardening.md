@@ -62,9 +62,9 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 
 | 机制 | 容量/默认 | 关键行为（安全相关） |
 |------|-----------|----------------------|
-| `[firewall]` 黑名单 | **1024 条**、默认关、SIGHUP 热更 | `peer_known=false` 默认放行；`unknown_peer="reject"` 且启用时拒绝，zlstack/未知 IPv6 来源可能全部收到 403 |
+| `[firewall]` 黑名单 | 默认 **1024 条**（`[firewall].max_entries` 可下调）、默认关、SIGHUP 热更 | `peer_known=false` 默认放行；`unknown_peer="reject"` 且启用时拒绝，zlstack/未知 IPv6 来源可能全部收到 403 |
 | `[guard]` 全局令牌桶 | 默认关（`rate<=0`） | 三个协议都消费同一全局桶（H1 [pipeline.zig](../../src/pipeline/pipeline.zig) `applyRequestGates`；H2 session `respondStream`；H3 adapter `dispatch`） |
-| `[guard]` per-IP 令牌桶 | **4096 槽/16 线性探测**、默认关 | IP 未知（`ip4==0`）或探测耗尽即**放行**（不误杀） |
+| `[guard]` per-IP 令牌桶 | 默认 **4096 槽/16 线性探测**（`per_ip_slots`/`per_ip_probe` 可配）、默认关 | IP 未知（`ip4==0`）或探测耗尽即**放行**（不误杀） |
 | 代理外联槽池 | `proxy_slot_capacity=64` | 满即 **fail-closed** 502，不会无限外联 |
 
 → 想按已知 IPv4 精确匹配黑名单，需由后端提供对端 IPv4（当前 posix 路径）；未知来源的拒绝策略按身份可用性整体生效。
@@ -131,7 +131,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 - [ ] **确认证书未过期**：`quic_credentials.create` 启动时校验 notBefore/notAfter，过期会拒绝加载。
 - [ ] `[tls].cipher_suite` 显式设置，并用 `openssl s_client` 确认实际协商套件（拼错会静默回落 `aes_128_gcm`）。
 - [ ] `[guard]` 开启全局 `rate` + `per_ip_rate`（需 posix 后端才有真实 IP）。
-- [ ] `[firewall]` 填黑名单并 `kill -HUP` 热更（1024 条上限）。
+- [ ] `[firewall]` 填黑名单并 `kill -HUP` 热更（`max_entries` 上限，默认 1024 条）。
 - [ ] `static_root` 指向只读目录，内容来源可信。
 - [ ] `max_body_bytes` 按业务下调（默认 1 MiB）。
 

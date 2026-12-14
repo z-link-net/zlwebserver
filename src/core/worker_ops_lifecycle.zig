@@ -19,6 +19,7 @@ const pl = @import("../pipeline/pipeline.zig");
 const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
 const shared = @import("shared_state.zig");
 const server_context = @import("server_context.zig");
+const proxy_types = @import("../handler/proxy_types.zig");
 const time_util = @import("../utils/time.zig");
 const build_options = @import("build_options");
 const swallowed = @import("swallowed.zig");
@@ -107,6 +108,14 @@ pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
         _ = shared.global_state.connections_destroyed.fetchAdd(1, .monotonic);
         const ctx = kv.value;
         const self_peer = ctx.peer_id; // 级联回收需在 ctx 销毁前捕获对端（P1）
+        // least_conn 计数回收：上游桥端关闭时对命中节点 active_conns -1。
+        if (ctx.role == .upstream) {
+            if (ctx.proxy_node) |np| {
+                const node: *proxy_types.UpstreamNode = @ptrCast(@alignCast(np));
+                const cur = node.active_conns.load(.monotonic);
+                if (cur > 0) _ = node.active_conns.fetchSub(1, .monotonic);
+            }
+        }
         // 按关闭原因分类统计
         switch (ctx.close_reason orelse .pipeline_error) {
             .completion_closed => _ = shared.global_state.close_completion_closed.fetchAdd(1, .monotonic),

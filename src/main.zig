@@ -10,16 +10,21 @@ const std = @import("std");
 const build_options = @import("build_options");
 const config_man = @import("core/config_manager.zig");
 const decouple_mod = @import("core/decouple.zig");
+const log_level = @import("core/log_level.zig");
 const env = @import("main_env.zig");
 const lifecycle = @import("main_lifecycle.zig");
 
-/// 全局日志选项：过滤 info/debug（每请求同步 stderr write 开销极大，拖慢 QPS）。
-/// 原值 .debug 导致每个 HTTP 请求的 info/debug 日志严重拖慢 QPS（P0-fix）。
-/// 原改为 .err 会连同 .warn 一起编译期消除——而排空超时、backpressure（P1-fix）
-/// 丢弃连接、task_queue 满、上游标记不健康、绑核告警等关键运维信号都用 warn，
-/// 导致线上完全静默。改为 .warn：仍消除 info/debug，保留 warn/err。
+/// 运行期过滤：comptime 上限 info；实际级别由 [logging].level 经 log_level 控制。
+fn filterLog(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime format: []const u8, args: anytype) void {
+    if (@intFromEnum(level) > @intFromEnum(log_level.get())) return;
+    std.log.defaultLog(level, scope, format, args);
+}
+
+/// 全局日志选项：编译期保留到 info，运行期默认 warn（见 log_level.zig）。
+/// debug/trace 未编入（避免历史 per-request 日志拖慢 QPS 的问题）。
 pub const std_options: std.Options = .{
-    .log_level = .warn,
+    .log_level = .info,
+    .logFn = filterLog,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -77,6 +82,7 @@ test {
     _ = @import("protocol/http2/session_test.zig");
     _ = @import("filter/guard.zig");
     _ = @import("handler/static.zig");
+    _ = @import("handler/static_conn_test.zig");
     _ = @import("handler/proxy.zig");
     _ = @import("handler/proxy_test.zig");
     _ = @import("router/radix_router.zig");
@@ -85,6 +91,7 @@ test {
     _ = @import("filter/firewall.zig");
     _ = @import("filter/metrics.zig");
     _ = @import("core/config_manager.zig");
+    _ = @import("core/runtime_tuning.zig");
     _ = @import("core/config_test.zig");
     _ = @import("core/server_instance.zig");
     _ = @import("observability/path_stage_export.zig");

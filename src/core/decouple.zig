@@ -25,7 +25,6 @@ pub const DecoupledSocketAdapter = decouple_adapter.DecoupledSocketAdapter;
 pub const MAX_WORKERS = decouple_state.MAX_WORKERS;
 pub const MAX_SHARDS = decouple_state.MAX_SHARDS;
 pub const MAX_CONNS_PER_SHARD = decouple_state.MAX_CONNS_PER_SHARD;
-pub const CONTROL_BUSY_POLL_INTERVAL = decouple_state.CONTROL_BUSY_POLL_INTERVAL;
 pub const control_busy_poll_interval = &decouple_state.control_busy_poll_interval;
 pub const applyTuning = decouple_state.applyTuning;
 pub inline fn hasPendingAccepts() bool {

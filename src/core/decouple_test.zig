@@ -214,9 +214,7 @@ test "decouple_route: shard owner table set/get/clear and sentinels" {
     try std.testing.expectEqual(@as(u16, 7), decouple_route.getOwner(conn_id).?);
     try std.testing.expectEqual(@as(u16, 0), route.owner_worker); // 物理句柄只写 owner 表
 
-    // 9999 与 NO_OWNER 均视为未分配
-    decouple_route.setOwner(conn_id, 9999);
-    try std.testing.expect(decouple_route.getOwner(conn_id) == null);
+    // NO_OWNER 视为未分配
     decouple_route.setOwner(conn_id, decouple_state.NO_OWNER);
     try std.testing.expect(decouple_route.getOwner(conn_id) == null);
 

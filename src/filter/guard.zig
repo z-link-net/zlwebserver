@@ -16,9 +16,10 @@ const http_error = @import("../core/http_error.zig");
 const rate_limit = @import("rate_limit.zig");
 const time_util = @import("../utils/time.zig");
 
-/// per-IP 令牌桶槽数（2 的幂，开放定址 + 线性探测）
-const per_ip_slots: usize = 4096;
-const per_ip_probe_limit: usize = 16;
+/// per-IP 令牌桶编译期最大槽数（2 的幂，开放定址 + 线性探测）
+const max_per_ip_slots: usize = 4096; // allow-hardcoded: 数组容量单一事实源
+/// 默认探测上限（运行时可配：[guard].per_ip_probe）
+const default_per_ip_probe_limit: usize = 16;
 const TOKENS_MASK: u64 = 0xFFFF_FFFF;
 const LAST_FILL_SHIFT: u6 = 32;
 
@@ -40,7 +41,10 @@ pub const Guard = struct {
     // ============================================================================
     per_ip_rate: f64 = 0,
     per_ip_capacity: u32 = 0, // 令牌 *1000
-    per_ip_table: [per_ip_slots]PerIpEntry = [_]PerIpEntry{.{}} ** per_ip_slots,
+    per_ip_table: [max_per_ip_slots]PerIpEntry = [_]PerIpEntry{.{}} ** max_per_ip_slots,
+    /// 运行时有效槽数（2 的幂，<= 编译期容量）与探测上限。
+    per_ip_slots_active: usize = max_per_ip_slots,
+    per_ip_probe_limit: usize = default_per_ip_probe_limit,
     per_ip_allowed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     per_ip_rejected: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
@@ -76,10 +80,27 @@ pub const Guard = struct {
         self.per_ip_capacity = @truncate(@as(u64, @intFromFloat(cap * 1000.0)));
     }
 
-    inline fn perIpIdx(ip4: u32) usize {
+    /// 配置 per-IP 令牌桶容量与探测粒度（[guard].per_ip_slots/per_ip_probe）。
+    /// 槽数归一化为不超过编译期容量的 2 的幂；变更槽数时清空旧表避免错位读取。
+    pub fn configurePerIpLimits(self: *Guard, slots: usize, probe: usize) void {
+        var normalized: usize = @min(@max(slots, 64), max_per_ip_slots);
+        var pow2: usize = 64;
+        while (pow2 * 2 <= normalized) pow2 *= 2;
+        normalized = pow2;
+        if (normalized != self.per_ip_slots_active) {
+            for (&self.per_ip_table) |*entry| {
+                entry.ip4.store(0, .monotonic);
+                entry.state.store(0, .monotonic);
+            }
+            self.per_ip_slots_active = normalized;
+        }
+        self.per_ip_probe_limit = @min(@max(probe, 1), 128);
+    }
+
+    inline fn perIpIdx(self: *const Guard, ip4: u32) usize {
         var h = ip4 *% 0x9E37_79B1;
         h ^= h >> 16;
-        return @intCast(h & (per_ip_slots - 1));
+        return @intCast(h & (self.per_ip_slots_active - 1));
     }
 
     fn drainPerIpSlot(self: *Guard, slot: *PerIpEntry, now_ms: u32) bool {
@@ -114,11 +135,11 @@ pub const Guard = struct {
     pub fn allowPerIp(self: *Guard, ip4: u32) bool {
         if (self.per_ip_rate <= 0.0) return true;
         if (ip4 == 0) return true;
-        const now_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(time_util.nanoTimestamp(), 1_000_000))));
-        const base = perIpIdx(ip4);
+        const now_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(time_util.nanoTimestamp(), std.time.ns_per_ms))));
+        const base = self.perIpIdx(ip4);
         var probe: usize = 0;
-        while (probe < per_ip_probe_limit) : (probe += 1) {
-            const slot = &self.per_ip_table[(base + probe) % per_ip_slots];
+        while (probe < self.per_ip_probe_limit) : (probe += 1) {
+            const slot = &self.per_ip_table[(base + probe) % self.per_ip_slots_active];
             const cur = slot.ip4.load(.acquire);
             if (cur == 0) {
                 if (slot.ip4.cmpxchgStrong(0, ip4, .acq_rel, .monotonic) == null) {
@@ -189,4 +210,25 @@ test "guard: Guard rate limits after burst exhaustion" {
     // 关闭后恢复恒允许（热加载 reload 路径语义）
     g.configure(false, 0, 0);
     try std.testing.expect(g.allowGlobal());
+}
+
+test "guard: per-IP capacity and probe limits are clamped" {
+    var g = Guard{};
+    g.configurePerIpLimits(1000, 0);
+    // 非 2 的幂向下归一化到 512；探测下限 1。
+    try std.testing.expectEqual(@as(usize, 512), g.per_ip_slots_active);
+    try std.testing.expectEqual(@as(usize, 1), g.per_ip_probe_limit);
+
+    g.configurePerIpLimits(1, 999);
+    try std.testing.expectEqual(@as(usize, 64), g.per_ip_slots_active);
+    try std.testing.expectEqual(@as(usize, 128), g.per_ip_probe_limit);
+
+    g.configurePerIpLimits(4096, 16);
+    try std.testing.expectEqual(@as(usize, 4096), g.per_ip_slots_active);
+    try std.testing.expectEqual(@as(usize, 16), g.per_ip_probe_limit);
+
+    // 槽数变更后仍可正常分配/命中
+    g.configurePerIp(1000.0, 1000.0);
+    try std.testing.expect(g.allowPerIp(0x0A000001));
+    try std.testing.expect(g.allowPerIp(0x0A000002));
 }

@@ -37,7 +37,7 @@ pub const TokenBucketFilter = struct {
     /// rate: 每秒令牌生成速率，capacity: 桶容量
     pub fn init(rate: f64, capacity: f64) TokenBucketFilter {
         const cap_tokens: u32 = @truncate(@as(u64, @intFromFloat(capacity * 1000.0)));
-        const now_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(@import("../utils/time.zig").nanoTimestamp(), 1_000_000))));
+        const now_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(@import("../utils/time.zig").nanoTimestamp(), std.time.ns_per_ms))));
         // 打包状态：[last_fill_ms:32][tokens:32]
         const packed_state: u64 = (@as(u64, now_ms) << LAST_FILL_SHIFT) | @as(u64, cap_tokens);
         return .{
@@ -50,7 +50,7 @@ pub const TokenBucketFilter = struct {
     /// 无上下文取令牌（P1 接线：guard 层与 H2/H3 路径共用）。
     /// 使用 CAS 循环原子更新 (tokens, last_fill)，修复竞态条件
     pub fn tryAcquire(self: *TokenBucketFilter) bool {
-        const now_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(@import("../utils/time.zig").nanoTimestamp(), 1_000_000))));
+        const now_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(@import("../utils/time.zig").nanoTimestamp(), std.time.ns_per_ms))));
 
         while (true) {
             const old_state = self.state.load(.monotonic);

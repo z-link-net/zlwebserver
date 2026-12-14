@@ -1,9 +1,22 @@
 # 15 — 限制、已知问题与路线图
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-14 源码核查）
 
 > 本页是本 Wiki 的「负面清单」：把**不可用、默认关闭、未接线、已漂移**的部分集中列出，避免读者按宣传语做技术选型。
 > 判据：生产数据面是否存在调用方（grep 实测）、README 功能接入状态表、[docs/08_proxy_wiring_design.md](../08_proxy_wiring_design.md) 的既有裁决。
+
+## 0. 本轮进展（P0/P1/P2/P4）
+
+- **P0 静态协议**：条件请求 `304`、单段 `Range` `206/416`、`Date`/`Server`/`Vary`/`ETag`/`Last-Modified`/`Accept-Ranges`、静态 `405` 与 `OPTIONS`/`OPTIONS *` 的 `Allow`；H1/H2/H3 语义一致（H2 经 `emitResponseHeadersEx` HPACK 字面量编码发送响应头）。
+- **P1**：负载均衡 `[proxy].lb`（round_robin 加权 / least_conn / ip_hash）+ `[[upstreams]].weight`；静态预压缩 sidecar 协商（`Accept-Encoding`/`Content-Encoding`/`Vary`）；指令化 `[[redirects]]`/`[[headers]]`/`[[rewrites]]`。
+- **P2**：访问日志轮转（`max_size_bytes`/`keep_files`/`max_age_secs`）；`/metrics` Prometheus 文本（主 H1 监听 + allowlist，默认关闭）；`[logging].level` 运行期过滤（SIGHUP 热加载，编译期上限 info）；`[[sites]]` 按 Host 选静态根目录。
+- **P4**：编译期容量 `-Dstatic-path-max` / `-Dworker-flush-batch` / `-Dworker-buffer-pool` / `-Dworker-task-queue` / `-Dworker-udp-queue` / `-Ddecouple-conn-queue` / `-Ddecouple-listener-queue` / `-Ddecouple-event-queue`；`[tuning].idle_sleep_*` 运行期退避阈值（热加载）。
+- **仍待做（均为 L/架构级）**：TLS 回源、H2/gRPC 上游、动态路由（`radix_router` 接线）、证书热加载（需每连接引擎绑定/状态迁移，非简单指针替换）、多站点 per-site 代理前缀/证书、P3 协议深度（chunked 上传、trailers、mTLS、会话恢复、h2c）、运行期 on-the-fly 压缩。
+
+### 本轮未做：两项 P2 的搁置原因
+
+- **证书热加载**：[tls_engine.zig](../../src/protocol/tls/tls_engine.zig) 以 `conn_id` 为键在分片表内持有每连接 TLS 状态，`getOrCreateConn`/`decrypt`/`encryptAndSend` 均按 conn 索引。热加载若直接替换引擎指针，存量连接会落到新引擎并丢失握手/密钥/序列状态；需先实现“每连接绑定引擎/状态迁移”，并非简单引用计数可解，故本轮不仓促改。
+- **动态路由（`radix_router`）**：生产路由当前是 comptime 精确 Wyhash 表，[radix_router.zig](../../src/router/radix_router.zig) 仅有测试引用。接线会改变匹配、路径参数捕获及 H1/H2/H3 分发路径，属路由架构重构，需要独立设计与回归，故本轮保持现状。
 
 ## 1. 能力边界四象限
 
@@ -18,8 +31,8 @@
 
 | 配置/开关 | 位置 | 证据 | 实际行为 |
 |-----------|------|------|----------|
-| `ZLWEBSERVER_CLEANUP_INTERVAL_SECS`（历史） | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | 字段已移除；仅当 env 存在时启动告警一次 | 超时清理节拍固定 10ms（[worker_quic.zig](../../src/core/worker_quic.zig) `cleanupTcpIfDue`） |
-| `[logging] level` | [zlwebserver.toml](../../zlwebserver.toml) | 未识别段落：启动告警 `unknown section [logging] ignored`，其下键值全部忽略 | TOML 写 `debug` 不生效；日志级别由编译期 `.warn` 决定 |
+| `ZLWEBSERVER_CLEANUP_INTERVAL_SECS`（历史） | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | 字段已废弃；仅当 env 存在时启动告警一次 | 清理节拍改由 `[tuning].tcp_cleanup_interval_ms` / `quic_cleanup_interval_ms` 驱动（[worker_quic.zig](../../src/core/worker_quic.zig) `cleanupTcpIfDue`） |
+| `[logging] level` | [main.zig](../../src/main.zig)、[log_level.zig](../../src/core/log_level.zig) | 运行期过滤（默认 `warn`）；编译期上限 `info`，`debug`/`trace` 未编入 | TOML `debug` 会被钳制为 `info` 并告警；其余 `[logging]` 键忽略 |
 | `enable_http3`（TOML/env） | [config.zig](../../src/core/config.zig)、[worker_ops_init.zig](../../src/core/worker_ops_init.zig) | `initHttp3Resources` 受 `build_options.http3` 与 `cfg.enable_http3` 双重门控 | 配置开关生效；未用 `-Dhttp3=true` 构建时无 HTTP/3 路径 |
 | `max_conns_per_worker`（TOML） | [config.zig](../../src/core/config.zig) | Worker 消费 TOML，环境变量优先 | 实际门限还受 worker 容量和 8192 缓冲池上限限制 |
 | `[tls].cert_file` / `key_file` | [config.zig](../../src/core/config.zig) | [tls_engine.zig](../../src/protocol/tls/tls_engine.zig) `setup` → `quic_credentials.create`；握手使用 `credentials.cert_entries` | 配置生效（TCP/QUIC 均使用配置证书；EC 链 ≤7600B、ML-DSA 叶+CA 链 ≤12000B，文件需存在且可读） |
@@ -27,7 +40,7 @@
 | `[access_log] enabled`（新增） | [config.zig](../../src/core/config.zig)、[access_log.zig](../../src/filter/access_log.zig) | 启动读取并注入运行时开关 | 默认 `false`；开启后写 `/tmp/zlwebserver_access.log`，修改需重启 |
 | `[tuning].zero_copy_tx` | [config_types.zig](../../src/core/config_types.zig)、[main_boot.zig](../../src/main_boot.zig) | 默认 **false**；`Net.setZeroCopyTx` 仅在 AF_XDP/DPDK 类后端可用 | 非 AF_XDP/DPDK 后端必须保持关闭；开启后无该方法的后端静默忽略 |
 | `[tuning].h2_max_streams` | [config_types.zig](../../src/core/config_types.zig)、[main_boot.zig](../../src/main_boot.zig) | 默认 0 = 沿用编译期容量；取值钳制到 `[1, build_options.h2_max_streams]` | 编译选项 `-Dh2-max-streams` 上限 128，运行时只能调小、不能超过编译期容量 |
-| 未知配置键（顶层/段内） | [config_parse.zig](../../src/core/config_parse.zig) `warnUnknownKey` | 告警并累加 `config.unknown_key_warnings`，**继续加载** | 已知键仍生效；`[logging]` 段整体忽略，`driver` 顶层键不生效 |
+| 未知配置键（顶层/段内） | [config_parse.zig](../../src/core/config_parse.zig) `warnUnknownKey` | 告警并累加 `config.unknown_key_warnings`，**继续加载** | 已知键仍生效；未知段落/键整体忽略（`[logging]` 已支持 `level`） |
 
 新增配置字段时按 [13](13-api-extension.md) §5 的「定义 → 解析 → env 覆盖 → 消费点 → 测试」五步走，缺第 4 步即产生死配置。完整的字段有效性审计表（哪些字段真生效）见 [08-配置参考](08-configuration.md) §12。
 
@@ -48,7 +61,10 @@
 
 ### 4.1 协议层
 
-- **HTTP/1.1 无方法语义**：路由只看 path，`HEAD` 会返回 body（RFC 9110 §9.3.2 不符）、`CONNECT` 无隧道、`OPTIONS *` 无 `Allow`、无 405。
+- **HTTP/1.1 方法语义部分实现**：静态资源非 GET/HEAD 回 405、`OPTIONS`（含 `OPTIONS *`）回 `Allow`；但精确路由仍只看 path（`HEAD /` 返回 body、`CONNECT` 无隧道），属后续项。
+- 静态条件请求 / Range 已三协议接线（`304` 与 `206/416`，含 `Content-Range`），但仅覆盖静态资源；代理/内置路由无 Range 语义。
+- **压缩仅静态预压缩 sidecar**：按 `Accept-Encoding` 选择已存在的 `<file>.gz/.br/.zst` 并回 `Content-Encoding`；运行期不做 on-the-fly 压缩、不支持代理响应压缩，需运维旁路生成变体。
+- **多站点 `[[sites]]` 仅按 Host 选静态根目录**：代理前缀、证书/SNI 按站点区分尚未接线（需重启生效）。
 - **chunked 上传与 `Expect: 100-continue` 均不支持**，只接受 Content-Length 定界（[14](14-protocol-compliance.md) §2）。
 - **HTTP/2 明文不支持 h2c Upgrade**，只能用 prior knowledge 或 TLS ALPN。
 - **HTTP/2 流并发默认 16，可运行时下调**：`[tuning].h2_max_streams`（0=沿用编译期容量 `-Dh2-max-streams`，默认 16，上限 128）；一旦调小，高并发多流场景会收到 `REFUSED_STREAM`。
@@ -69,7 +85,7 @@
 - **zlstack 构建不能脱离 zlstackd 单独跑**：H3 的 QUIC 传输经 zlcore `QuicTransportProvider`（UDS）建立，无控制面时 Worker 初始化失败退出（见 [17](17-troubleshooting.md) §3、[02](02-build-deploy.md) §5 注）。
 - 指标**格式**以 `[LIFECYCLE_METRICS]` 与 `=== DIAGNOSTIC METRICS ===` 为准（可见性受日志级别限制，见上条）；README 的 `[METRICS] 活跃连接: …` 是早期示意（[10](10-observability-operations.md) §1 注）。
 - Watchdog 必须同时看 `rx/tx` 字节推进，否则桥接流量会被误判停滞（已修复，勿回退）。
-- 热加载只覆盖 `guard` / `firewall` / `max_body_bytes`，其余字段需重启（[08](08-configuration.md) §11）。
+- 热加载只覆盖 `guard` / `firewall` / `max_body_bytes` / `max_header_bytes`，其余字段需重启（[08](08-configuration.md) §11）。
 
 ### 4.4 验证覆盖
 

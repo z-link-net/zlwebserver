@@ -29,6 +29,7 @@
 // - 处理 UDP 数据包接收并驱动 QUIC 协议栈
 // ============================================================================
 const std = @import("std");
+const port_defaults = @import("port_defaults.zig");
 const server_context = @import("server_context.zig");
 const el = @import("event_loop.zig");
 const conn_pool = @import("conn_pool.zig");
@@ -42,6 +43,14 @@ const metrics = @import("../filter/metrics.zig");
 const shared = @import("shared_state.zig");
 const time_util = @import("../utils/time.zig");
 const mpsc_queue = @import("../utils/mpsc_queue.zig");
+/// 单轮批量刷新请求/上下文槽位数（-Dworker-flush-batch）。
+const FLUSH_BATCH_CAPACITY: usize = build_options.worker_flush_batch;
+/// 单轮事件收割批大小。
+const EVENT_BATCH_CAPACITY: usize = 512; // allow-hardcoded: 固定批量
+/// 单调时钟刷新节拍：每 128 轮刷新一次。
+const CLOCK_REFRESH_STRIDE: usize = 128;
+/// 长空闲轮次阈值：超过后每轮刷新单调时钟。
+const CLOCK_REFRESH_IDLE_THRESHOLD: usize = 2048; // allow-hardcoded: 调度节拍
 /// 单次批量收包的视图槽位数，需 >= QUIC UdpTransport 内部上界；多出的槽位由 recvBatch 夹住。
 const UDP_RECV_BATCH = 64;
 /// V2 出站批处理：pollTransmit 每轮最多产出的数据报槽位数（≤ native tx_offered[256]，
@@ -50,11 +59,13 @@ const UDP_RECV_BATCH = 64;
 const QUIC_TX_BATCH = 64;
 /// 单个出站槽位缓冲字节数：须 ≥ native 报文上界(1500) 且 ≥ ngtcp2 writePacket 下限(1200)，
 /// 否则 native pollTransmit 会因 pkt.len > slot.data.len 断流（数据滞留待发队列）。
-const QUIC_TX_MTU = 1536;
+const QUIC_TX_MTU = port_defaults.max_quic_tx_payload;
 const build_options = @import("build_options");
 const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
 const proxy_mod = @import("../handler/proxy.zig");
 const config = @import("config.zig");
+/// 未应用 [tuning] 时的清理节拍兜底值，与配置结构体默认值保持单源。
+const tuning_defaults = config.TuningConfig{};
 const trace = @import("trace.zig");
 
 // ============================================================================
@@ -98,8 +109,6 @@ pub const shouldCascadePeer = worker_bridge_mod.shouldCascadePeer;
 pub const bridgeForward = worker_bridge_mod.bridgeForward;
 
 pub const proxy_slot_capacity = worker_proxy_types_mod.proxy_slot_capacity;
-pub const proxy_connect_timeout_ns = worker_proxy_types_mod.proxy_connect_timeout_ns;
-pub const proxy_max_buffered_request = worker_proxy_types_mod.proxy_max_buffered_request;
 pub const ProxySlot = worker_proxy_types_mod.ProxySlot;
 pub const ProxyPendingEntry = worker_proxy_types_mod.ProxyPendingEntry;
 
@@ -184,14 +193,18 @@ pub fn Worker(comptime Net: type) type {
         /// 上次 QUIC TX 观测诊断转储时间戳（B5：每秒一次，进程级 offer/commit/pacing/cwnd 计数）
         last_quic_tx_diag_ns: i128 = 0,
         /// 连接空闲超时（默认 10 秒，可通过环境变量 ZLWEBSERVER_IDLE_TIMEOUT_SECS 配置）
-        idle_timeout_ns: i128 = 10 * std.time.ns_per_s,
+        idle_timeout_ns: i128 = @as(i128, config.default_keepalive_idle_timeout_secs) * std.time.ns_per_s,
         /// 代理/桥接态诊断（ZWSPROXY_DIAG=1）：每秒转储桥接态连接的内部状态。
         proxy_diag_enabled: bool = false,
         last_proxy_diag_ns: i128 = 0,
         /// 单连接最大请求数（唯一每连接上限；0=不限制）
         keepalive_max_requests: u32 = 0,
-        /// Keep-Alive 超时时间
-        keepalive_timeout_ns: i128 = 5 * std.time.ns_per_s,
+        /// Keep-Alive 超时时间（启动期由同一 keepalive 配置键注入）
+        keepalive_timeout_ns: i128 = @as(i128, config.default_keepalive_idle_timeout_secs) * std.time.ns_per_s,
+        /// TCP 超时清理节拍（[tuning].tcp_cleanup_interval_ms 注入）
+        cleanup_interval_ns: i128 = @as(i128, tuning_defaults.tcp_cleanup_interval_ms) * std.time.ns_per_ms,
+        /// QUIC 到期清理节拍（[tuning].quic_cleanup_interval_ms 注入）
+        quic_cleanup_interval_ns: i128 = @as(i128, tuning_defaults.quic_cleanup_interval_ms) * std.time.ns_per_ms,
         /// 本 Worker 使用的服务上下文；默认进程级，可注入独立实例。
         server_ctx: *server_context.ServerContext = &server_context.global,
         /// 空闲轮数计数
@@ -235,13 +248,13 @@ pub fn Worker(comptime Net: type) type {
         /// 事件循环实例（对 Net.waitOn/reapOn 的封装）
         event_loop: el.EventLoop(Net),
         /// 接收缓冲区池（4KB 每块，16384 块，7 个 Worker 合计支持 114k+ 高并发）
-        rx_pool: buffer_pool.BufferPool(4096, WORKER_BUFFER_POOL_SIZE),
+        rx_pool: buffer_pool.BufferPool(worker_base.WORKER_IO_BUFFER_SIZE, WORKER_BUFFER_POOL_SIZE),
         /// 发送缓冲区池（4KB 每块，16384 块，7 个 Worker 合计支持 114k+ 高并发）
-        tx_pool: buffer_pool.BufferPool(4096, WORKER_BUFFER_POOL_SIZE),
+        tx_pool: buffer_pool.BufferPool(worker_base.WORKER_IO_BUFFER_SIZE, WORKER_BUFFER_POOL_SIZE),
         /// 批量 flush 发送请求（避免 Debug 模式 0xAA 毒药 memset）
-        flush_reqs: [1024]socket_traits.SendRequest = undefined,
+        flush_reqs: [FLUSH_BATCH_CAPACITY]socket_traits.SendRequest = undefined,
         /// 批量 flush 对应的上下文指针
-        flush_ctxs: [1024]*ctx_mod.RequestContext = undefined,
+        flush_ctxs: [FLUSH_BATCH_CAPACITY]*ctx_mod.RequestContext = undefined,
         /// 代理槽池与 pending 队列
         proxy_slots: [proxy_slot_capacity]ProxySlot = undefined,
         proxy_pending: [proxy_slot_capacity]ProxyPendingEntry = undefined,
@@ -309,20 +322,20 @@ pub fn Worker(comptime Net: type) type {
             // 循环只在 waitOn 中执行，而 waitOn 仅在 !has_event（空闲）分支被调用；
             // 事件密集时 worker 从不调用 waitOn，导致 accept_ready 无人处理、
             // 新连接无法建立（1000 并发只建立 504 连接）。修复：busy 时每
-            // CONTROL_BUSY_POLL_INTERVAL 轮调用一次非阻塞 wait(0) 驱动控制面。
+            // control_busy_poll_interval 轮调用一次非阻塞 wait(0) 驱动控制面。
             var busy_control_iter: usize = 0;
             var now: i128 = @intCast(time_util.nanoTimestamp());
             // 将批次存储放在热循环之外。Debug 构建下，
             // 在每次迭代内声明这个 512 事件数组会导致
             // reapBatch 前的大块栈 memset，即使 reapBatch 只
             // 写入返回的前缀。
-            var ev_batch: [512]socket_traits.SocketEvent = undefined;
+            var ev_batch: [EVENT_BATCH_CAPACITY]socket_traits.SocketEvent = undefined;
             // ============================================================================
             // 核心事件循环
             // ============================================================================
             while (self.hot.running.load(.monotonic)) {
                 loop_iter +%= 1;
-                if ((loop_iter & 127) == 0 or idle_count >= 2048) now = @intCast(time_util.nanoTimestamp());
+                if ((loop_iter & (CLOCK_REFRESH_STRIDE - 1)) == 0 or idle_count >= CLOCK_REFRESH_IDLE_THRESHOLD) now = @intCast(time_util.nanoTimestamp());
                 self.current_loop_now = now;
                 // 事件收割与跨 Worker 任务检查门控：有活跃 TCP 连接、HTTP/3 UDP 传输
                 // 或每 64 轮周期检查时推进（屏蔽每轮原子检查 hasPendingAccepts）。

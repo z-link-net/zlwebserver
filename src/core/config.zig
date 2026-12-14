@@ -19,10 +19,14 @@ pub const parseUpstreamNode = types.parseUpstreamNode;
 pub const KeepAliveConfig = types.KeepAliveConfig;
 pub const TlsConfig = types.TlsConfig;
 pub const TuningConfig = types.TuningConfig;
+pub const QuicParamsConfig = types.QuicParamsConfig;
+pub const max_quic_tx_payload = types.max_quic_tx_payload;
+pub const default_keepalive_idle_timeout_secs = types.default_keepalive_idle_timeout_secs;
 pub const ProxyConfig = types.ProxyConfig;
 pub const GuardConfig = types.GuardConfig;
 pub const FirewallConfig = types.FirewallConfig;
 pub const AccessLogConfig = types.AccessLogConfig;
+pub const LoggingConfig = types.LoggingConfig;
 pub const MetricsConfig = types.MetricsConfig;
 pub const QuicEngineType = types.QuicEngineType;
 pub const QuicCongestionControl = types.QuicCongestionControl;
@@ -94,6 +98,26 @@ pub const Config = struct {
     static_root: []const u8 = "www",
     /// 上游反向代理节点列表
     upstreams: std.ArrayListUnmanaged(UpstreamConfig),
+    /// 静态重定向规则（[[redirects]]）
+    redirects: std.ArrayListUnmanaged(types.RedirectConfig) = .empty,
+    /// [[redirects]] 表边界计数：from 为表头；to/status 仅作用于本表已接受的 from。
+    redirect_epoch: u32 = 0,
+    redirect_cur_epoch: u32 = 0,
+    /// 静态响应头注入规则（[[headers]]）
+    headers: std.ArrayListUnmanaged(types.HeaderRuleConfig) = .empty,
+    /// [[headers]] 表边界计数：match 为表头；name/value 仅作用于本表。
+    header_epoch: u32 = 0,
+    header_cur_epoch: u32 = 0,
+    /// 路径重写规则（[[rewrites]]）
+    rewrites: std.ArrayListUnmanaged(types.RewriteConfig) = .empty,
+    /// [[rewrites]] 表边界计数：from 为表头；to 仅作用于本表。
+    rewrite_epoch: u32 = 0,
+    rewrite_cur_epoch: u32 = 0,
+    /// 多站点规则（[[sites]]）
+    sites: std.ArrayListUnmanaged(types.SiteConfig) = .empty,
+    /// [[sites]] 表边界计数：host 为表头；root 仅作用于本表。
+    site_epoch: u32 = 0,
+    site_cur_epoch: u32 = 0,
     allocator: std.mem.Allocator,
     /// 是否启用 HTTP/3（QUIC），默认 false（需显式开启，开启时强校验 TLS 1.3）
     enable_http3: bool = false,
@@ -104,7 +128,7 @@ pub const Config = struct {
     quic_congestion_control: QuicCongestionControl = .cubic,
     /// QUIC / HTTP/3 监听端口，默认 9443
     quic_port: u16 = types.default_quic_port,
-    /// 最大并发 QUIC 流数，默认 100
+    /// 最大并发 QUIC 流数，默认 16384
     max_concurrent_streams: u32 = 16384,
     /// 每个 Worker 的连接容量，默认 131072 (128K)
     worker_capacity: u32 = 131072,
@@ -124,10 +148,21 @@ pub const Config = struct {
     firewall: FirewallConfig = .{},
     /// 访问日志配置（[access_log] 段，默认关闭）
     access_log: AccessLogConfig = .{},
+    /// 日志配置（[logging] 段）
+    logging: LoggingConfig = .{},
     /// 指标/超时快照配置（[metrics] 段）
     metrics: MetricsConfig = .{},
     /// HTTP 请求体字节上限（H1/H2 共用；此前硬编码在 parser 内）
-    max_body_bytes: usize = 1024 * 1024,
+    max_body_bytes: usize = types.default_max_body_bytes,
+    /// HTTP/1 请求行 + 头部字节上限（此前硬编码在 parser 内）
+    max_header_bytes: usize = types.default_max_header_bytes,
+    /// 静态文件 Cache-Control max-age（秒）；仅 H1 静态响应生效，修改需重启
+    static_max_age_secs: u32 = types.default_static_max_age_secs,
+    /// Alt-Svc 的 ma（秒）与 persist 标志；HTTP/3 未启用时不下发该头
+    alt_svc_max_age_secs: u32 = types.default_alt_svc_max_age_secs,
+    alt_svc_persist: bool = types.default_alt_svc_persist,
+    /// QUIC 传输参数（[quic] 段）
+    quic: QuicParamsConfig = .{},
     /// 由解析器分配、由 deinit 统一释放的字符串（所有权追踪，避免指针比较误判）。
     owned_strings: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -153,6 +188,27 @@ pub const Config = struct {
             self.allocator.free(item.host);
         }
         self.upstreams.deinit(self.allocator);
+        for (self.redirects.items) |item| {
+            self.allocator.free(item.from);
+            self.allocator.free(item.to);
+        }
+        self.redirects.deinit(self.allocator);
+        for (self.headers.items) |item| {
+            self.allocator.free(item.match);
+            self.allocator.free(item.name);
+            self.allocator.free(item.value);
+        }
+        self.headers.deinit(self.allocator);
+        for (self.rewrites.items) |item| {
+            self.allocator.free(item.from);
+            self.allocator.free(item.to);
+        }
+        self.rewrites.deinit(self.allocator);
+        for (self.sites.items) |item| {
+            self.allocator.free(item.host);
+            self.allocator.free(item.root);
+        }
+        self.sites.deinit(self.allocator);
         for (self.owned_strings.items) |s| self.allocator.free(s);
         self.owned_strings.deinit(self.allocator);
     }
@@ -324,6 +380,102 @@ pub const Config = struct {
                 std.log.warn("metrics: invalid proc_dir '{s}' (must be an absolute path)", .{dir});
                 return error.InvalidMetricsDir;
             }
+        }
+
+        // HTTP/1 头部上限：过小会误伤正常请求，过大则失去防御意义。
+        if (self.max_header_bytes < 256 or self.max_header_bytes > 1024 * 1024) {
+            std.log.warn("config: max_header_bytes={d} out of range [256, 1048576]", .{self.max_header_bytes});
+            return error.InvalidMaxHeaderBytes;
+        }
+
+        // QUIC 传输参数与 zlquic QuicConfig.validate 的边界保持一致。
+        if (self.quic.idle_timeout_ms >= (1 << 62) / std.time.ns_per_ms) {
+            return error.InvalidQuicIdleTimeout;
+        }
+        if (self.quic.initial_rtt_ms == 0) return error.InvalidQuicInitialRtt;
+        if (self.quic.max_ack_delay_ms >= (1 << 21)) return error.InvalidQuicAckDelay;
+        if (self.quic.ack_frequency == 0 or self.quic.ack_frequency > 255) {
+            return error.InvalidQuicAckFrequency;
+        }
+        if (self.quic.initial_ptu < 1200 or
+            self.quic.max_ptu < self.quic.initial_ptu or
+            self.quic.max_ptu > 65527)
+        {
+            return error.InvalidQuicPtu;
+        }
+        // 出站槽位固定为 max_quic_tx_payload，initial_ptu 超过它会导致 pollTransmit 断流。
+        if (self.quic.initial_ptu > types.max_quic_tx_payload) {
+            std.log.warn("config: quic.initial_ptu={d} exceeds worker TX slot limit {d}", .{ self.quic.initial_ptu, types.max_quic_tx_payload });
+            return error.InvalidQuicPtu;
+        }
+
+        if (self.proxy.dns_timeout_ms == 0 or self.proxy.dns_timeout_ms > 60_000) {
+            std.log.warn("config: proxy.dns_timeout_ms={d} out of range [1, 60000]", .{self.proxy.dns_timeout_ms});
+            return error.InvalidDnsTimeout;
+        }
+        if (self.proxy.max_upstreams == 0 or self.proxy.max_upstreams > 64) {
+            std.log.warn("config: proxy.max_upstreams={d} out of range [1, 64]", .{self.proxy.max_upstreams});
+            return error.InvalidMaxUpstreams;
+        }
+        if (self.proxy.unhealthy_after == 0 or self.proxy.unhealthy_after > 100) {
+            return error.InvalidUnhealthyAfter;
+        }
+        if (self.proxy.dns_poll_interval_us < 50 or self.proxy.dns_poll_interval_us > 1_000_000) { // allow-hardcoded: 校验边界
+            return error.InvalidDnsPollInterval;
+        }
+        if (self.proxy.dns_retry_interval_us < 50 or self.proxy.dns_retry_interval_us > 1_000_000) { // allow-hardcoded: 校验边界
+            return error.InvalidDnsRetryInterval;
+        }
+
+        if (self.guard.per_ip_slots < 64 or self.guard.per_ip_slots > 4096 or // allow-hardcoded: 校验边界
+            !std.math.isPowerOfTwo(self.guard.per_ip_slots))
+        {
+            std.log.warn("config: guard.per_ip_slots={d} must be a power of two in [64, 4096]", .{self.guard.per_ip_slots}); // allow-hardcoded: 提示文本
+            return error.InvalidGuardPerIpSlots;
+        }
+        if (self.guard.per_ip_probe == 0 or self.guard.per_ip_probe > 128) {
+            return error.InvalidGuardPerIpProbe;
+        }
+        if (self.firewall.max_entries == 0 or self.firewall.max_entries > 1024) { // allow-hardcoded: 校验边界
+            return error.InvalidFirewallMaxEntries;
+        }
+
+        if (self.tuning.metrics_interval_ms < 100 or self.tuning.metrics_interval_ms > 60_000) { // allow-hardcoded: 校验边界
+            return error.InvalidMetricsInterval;
+        }
+        if (self.tuning.malloc_trim_every_ticks == 0 or self.tuning.malloc_trim_every_ticks > 1000) { // allow-hardcoded: 校验边界
+            return error.InvalidMallocTrimTicks;
+        }
+        if (self.tuning.drain_poll_interval_ms < 10 or self.tuning.drain_poll_interval_ms > 1000) { // allow-hardcoded: 校验边界
+            return error.InvalidDrainPollInterval;
+        }
+        if (self.tuning.drain_timeout_secs > 3600) { // allow-hardcoded: 校验边界
+            return error.InvalidDrainTimeout;
+        }
+        if (self.tuning.h2_max_headers < 16 or self.tuning.h2_max_headers > 128) {
+            return error.InvalidH2MaxHeaders;
+        }
+        if (self.tuning.h2_max_header_block_bytes < 4096 or // allow-hardcoded: 校验边界
+            self.tuning.h2_max_header_block_bytes > 1024 * 1024) // allow-hardcoded: 校验边界
+        {
+            return error.InvalidH2HeaderBlockBytes;
+        }
+        if (self.tuning.h3_max_request_headers < 8 or self.tuning.h3_max_request_headers > 64) {
+            return error.InvalidH3RequestHeaders;
+        }
+        if (self.tuning.h3_max_response_headers < 4 or self.tuning.h3_max_response_headers > 32) {
+            return error.InvalidH3ResponseHeaders;
+        }
+
+        if (self.tuning.tcp_cleanup_interval_ms == 0 or
+            self.tuning.tcp_cleanup_interval_ms > 60 * std.time.ms_per_s)
+        {
+            return error.InvalidTcpCleanupInterval;
+        }
+        if (self.tuning.quic_cleanup_interval_ms == 0 or
+            self.tuning.quic_cleanup_interval_ms > 60 * std.time.ms_per_s)
+        {
+            return error.InvalidQuicCleanupInterval;
         }
     }
 };

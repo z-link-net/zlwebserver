@@ -14,16 +14,20 @@
 
 新增路由只需向 `route_table` 添加条目（注释明示）；`matchRoute`（comptime switch 版）保留向后兼容，两者由测试 `router_gen: matchRouteByPath matches comptime matchRoute` 断言一致。
 
-**Alt-Svc 模板**：三条响应模板编译期默认通告 `h3=":8443"`；main 启动期调用 `setAltSvcPort(cfg.quic_port)` 重渲染（P2-config，此前硬编码），渲染失败保持旧值。
+**Alt-Svc 模板**：三条响应模板编译期默认通告 `h3=":9443"`；main 启动期调用 `setAltSvcPort(cfg.quic_port)` 重渲染（P2-config，此前硬编码），渲染失败保持旧值。
 
 ## 2. 分发顺序契约（P4 红线，测试固化）
 
 ```
 精确路由命中 → notFoundHandler:
+    0. redirects.match(path)  —— [[redirects]] 最长前缀命中（段边界）
+       → 3xx + Location（H1 与 H2/H3 一致；优先于代理/静态）
     1. proxy.routeMatch(path)  —— [proxy] 启用且前缀命中（含段边界检查）
        → beginProxy(ctx)：置 ConnectionState.ProxyConnecting，Worker 异步建桥
     2. staticRoot() 非空且 path 以 '/' 开头
-       → StaticHandler.handle（文件命中 200 / 未命中 404）
+       → 以 [[sites]] 按 Host 选择根目录（未命中回退 static_root），
+         再应用 [[rewrites]]（前缀替换）后 StaticHandler.handle
+       （文件命中 200 / 未命中 404）
     3. 旧式 404（含 Alt-Svc 头）
 ```
 
@@ -61,7 +65,7 @@
 
 关键事实（实测）：
 
-- **上游表**：`max_upstreams = 64`，host 静态池 4096B；启动期从 `[[upstreams]]` 快照拷贝（config reload 悬垂消除）；V1 决策 upstreams 变更需重启。
+- **上游表**：编译期容量 64（`[proxy].max_upstreams` 可下调），host 静态池 4096B；启动期从 `[[upstreams]]` 快照拷贝（config reload 悬垂消除）；V1 决策 upstreams 变更需重启。
 - **负载均衡**：Round-Robin —— `g_rr_cursor.fetchAdd(1) % count` 定起点，`selectNode(tried, start)` 跳过 `is_alive=false` 节点，全部试完返回 null → 502。
 - **异步建桥**：`beginProxy` 只置状态，不阻塞数据面；Worker 每轮 `serviceProxyConnects` 推进，connect 超时 `connect_timeout_ms`（默认 3000ms）换下一节点。
 - **请求缓冲上限**：`max_buffered_request` 默认 131072B，超限 fail-closed（413/502）。

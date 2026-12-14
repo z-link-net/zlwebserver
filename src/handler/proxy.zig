@@ -27,6 +27,7 @@ const server_context = @import("../core/server_context.zig");
 pub const max_upstreams = types.max_upstreams;
 pub const UpstreamProtocol = types.UpstreamProtocol;
 pub const UpstreamNode = types.UpstreamNode;
+pub const LbStrategy = types.LbStrategy;
 pub const IpFamily = types.IpFamily;
 pub const IpAddr = types.IpAddr;
 pub const ProxyParams = types.ProxyParams;
@@ -36,12 +37,17 @@ pub const parseIpv6 = dns.parseIpv6;
 pub const resolveDnsIpv4 = dns.resolveDnsIpv4;
 pub const resolveDnsIpv6 = dns.resolveDnsIpv6;
 pub const resolveDnsDual = dns.resolveDnsDual;
+pub const configureDnsTimeout = dns.configureDnsTimeout;
+pub const configureDnsPacing = dns.configureDnsPacing;
 
 pub const addUpstreamWithProtoAndFamily = upstreams.addUpstreamWithProtoAndFamily;
 pub const addUpstreamWithProtoAndFamilyFor = upstreams.addUpstreamWithProtoAndFamilyFor;
 pub const addUpstreamWithProto = upstreams.addUpstreamWithProto;
 pub const addUpstreamWithProtoFor = upstreams.addUpstreamWithProtoFor;
 pub const addUpstream = upstreams.addUpstream;
+pub const setMaxUpstreamsFor = upstreams.setMaxUpstreamsFor;
+pub const setLbStrategyFor = upstreams.setLbStrategyFor;
+pub const setLbStrategy = upstreams.setLbStrategy;
 pub const upstreamCount = upstreams.upstreamCount;
 pub const upstreamCountFor = upstreams.upstreamCountFor;
 pub const upstreamAt = upstreams.upstreamAt;
@@ -50,6 +56,8 @@ pub const resetUpstreamsForTest = upstreams.resetUpstreamsForTest;
 pub const resetUpstreamsForTestFor = upstreams.resetUpstreamsForTestFor;
 pub const selectNode = upstreams.selectNode;
 pub const selectNodeFor = upstreams.selectNodeFor;
+pub const selectStartFor = upstreams.selectStartFor;
+pub const selectStart = upstreams.selectStart;
 pub const beginProxy = upstreams.beginProxy;
 
 fn state() *server_context.ProxyState {

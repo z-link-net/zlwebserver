@@ -2,15 +2,23 @@
 // ============================================================================
 // Worker 基础定义（叶子模块）
 //
-// 只依赖 std，不引用任何 Worker 子系统。worker.zig / worker_stats.zig /
-// worker_ops_*.zig / filter/metrics.zig 共同引用本模块，用于打破
-// “worker ⇄ 操作群” 与 “worker ⇄ metrics” 的循环 import。
+// 只依赖 std 与编译期 build_options（-D 容量选项），不引用任何 Worker 子系统。
+// worker.zig / worker_stats.zig / worker_ops_*.zig / filter/metrics.zig 共同引用
+// 本模块，用于打破 “worker ⇄ 操作群” 与 “worker ⇄ metrics” 的循环 import。
 // ============================================================================
 
 const std = @import("std");
+const build_options = @import("build_options");
 
 /// 单 Worker 缓冲池容量（连接表 / 发送队列 / RX·TX 池的统一上限）。
-pub const WORKER_BUFFER_POOL_SIZE: usize = 8192;
+pub const WORKER_BUFFER_POOL_SIZE: usize = build_options.worker_buffer_pool;
+
+/// 单连接 RX/TX 缓冲块大小（BufferPool 元素大小）。
+pub const WORKER_IO_BUFFER_SIZE: usize = 4096; // allow-hardcoded: 容量默认值，改动需同步池容量评估
+/// 跨 Worker 任务队列容量（-Dworker-task-queue）。
+pub const WORKER_TASK_QUEUE_CAPACITY: usize = build_options.worker_task_queue;
+/// QUIC UDP 事件队列容量（-Dworker-udp-queue）。
+pub const WORKER_UDP_QUEUE_CAPACITY: usize = build_options.worker_udp_queue;
 
 /// Phase 8 / Task 12.5 埋点：pipeline per-worker 请求分布的线程标识
 /// （Worker.run 设置；pipeline 完成请求时读取）。

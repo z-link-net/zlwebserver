@@ -65,6 +65,35 @@ test "pipeline: ProcessHandler dispatches api status route" {
     try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "UP-AND-OK") != null);
 }
 
+test "pipeline: HTTP1 large body accumulates across recv beyond rx buffer" {
+    MockNet.reset();
+    var rx: [128]u8 = undefined;
+    var tx: [512]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 24,
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .rx_buffer = &rx,
+        .tx_buffer = &tx,
+        .conn_gpa = std.testing.allocator,
+    };
+    defer ctx.deinit();
+
+    const body = "B" ** 1000;
+    const header = "POST /echo HTTP/1.1\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+    MockNet.feed(header);
+    try step(MockNet, &ctx);
+    try std.testing.expectEqual(ctx_mod.ConnectionState.ReadRxBuffer, ctx.state);
+    try std.testing.expect(ctx.hasOwnedRx());
+    try std.testing.expectEqual(header.len, ctx.rxPendingLen());
+
+    MockNet.feed(body);
+    try step(MockNet, &ctx);
+    try std.testing.expectEqual(ctx_mod.ConnectionState.WriteTxBuffer, ctx.state);
+    try std.testing.expectEqualStrings(body, ctx.body);
+    try std.testing.expectEqualStrings(body, ctx.tx_file_data);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "Content-Length: 1000") != null);
+}
+
 test "pipeline: HTTP1 pipeline reads fragmented body before dispatch and preserves next request" {
     MockNet.reset();
     var rx: [512]u8 = undefined;

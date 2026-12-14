@@ -6,7 +6,7 @@
 
 zlwebserver 是基于 **zlcore** 抽象层构建的 Web 服务器：网络后端通过 zlcore 的 socket trait 注入，可选择用户态网络栈（Kernel Bypass）或 posix 内核栈。源码位于 [../../src/](../../src/)，入口为 [../../src/main.zig](../../src/main.zig)。
 
-依赖边：`build.zig.zon` 仅依赖 `zlcore`；2026-12 起不再直接依赖/链接 zlstack、zlquic（QUIC 类型由 zlcore 单向拉入），源码中无 `@import("zlstack")`、无 `extern fn`。规模为 `src/` 下 114 个 .zig 文件、23,920 行，顶层测试 285 个（283 命名 + 2 匿名）。
+依赖边：`build.zig.zon` 仅依赖 `zlcore`；2026-12 起不再直接依赖/链接 zlstack、zlquic（QUIC 类型由 zlcore 单向拉入），源码中无 `@import("zlstack")`、无 `extern fn`。规模为 `src/` 下 114 个 .zig 文件、24,766 行，顶层测试 306 个（304 命名 + 2 匿名）。
 
 ## 2. 核心特性（以代码为准）
 
@@ -48,7 +48,7 @@ zig build -Doptimize=ReleaseFast
 # posix 内核栈路径（无需 AF_XDP 硬件）
 zig build -Denable-zlstack=false -Doptimize=ReleaseFast
 
-# 运行（读取当前目录 zlwebserver.toml，可用 ZLWEBSERVER_CONFIG 指定路径）
+# 运行（默认读取当前目录 zlwebserver.toml；可用 -c <file> 或 -d <dir> 指定）
 ./zig-out/bin/zlwebserver
 ```
 

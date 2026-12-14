@@ -33,7 +33,11 @@ fn renderInto(buf: []u8, comptime fmt: []const u8, args: anytype) usize {
 }
 
 pub const AltSvcState = struct {
-    port: u16 = port_defaults.default_https_port,
+    port: u16 = port_defaults.default_quic_port,
+    /// Alt-Svc 的 ma 参数（秒），与 [alt_svc_max_age_secs] 配置对应。
+    max_age_secs: u32 = port_defaults.default_alt_svc_max_age_secs,
+    /// 是否携带 persist=1。
+    persist: bool = port_defaults.default_alt_svc_persist,
     rendered: bool = false,
     line_buf: [96]u8 = undefined,
     line_len: usize = 0,
@@ -57,12 +61,20 @@ pub const AltSvcState = struct {
             self.not_found_len = renderInto(&self.not_found_buf, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", .{});
             return;
         }
-        const line_text = std.fmt.bufPrint(&self.line_buf, "Alt-Svc: h3=\":{d}\"; ma=86400; persist=1\r\n", .{port}) catch return;
+        const persist_part = if (self.persist) "; persist=1" else "";
+        const line_text = std.fmt.bufPrint(&self.line_buf, "Alt-Svc: h3=\":{d}\"; ma={d}{s}\r\n", .{ port, self.max_age_secs, persist_part }) catch return;
         self.line_len = line_text.len;
         self.index_len = renderInto(&self.index_buf, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n{s}\r\nHello Final", .{line_text});
         self.status_len = renderInto(&self.status_buf, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n{s}\r\nUP-AND-OK", .{line_text});
         self.not_found_len = renderInto(&self.not_found_buf, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n{s}\r\n", .{line_text});
-        self.h3_len = renderInto(&self.h3_buf, "h3=\":{d}\"; ma=86400; persist=1", .{port});
+        self.h3_len = renderInto(&self.h3_buf, "h3=\":{d}\"; ma={d}{s}", .{ port, self.max_age_secs, persist_part });
+    }
+
+    /// 一次性配置端口与缓存策略；端口为 0 时不下发 Alt-Svc。
+    pub fn configure(self: *AltSvcState, port: u16, max_age_secs: u32, persist: bool) void {
+        self.max_age_secs = max_age_secs;
+        self.persist = persist;
+        self.setPort(port);
     }
 
     fn ensure(self: *AltSvcState) void {
@@ -104,9 +116,71 @@ pub const StaticCacheState = struct {
 pub const UpstreamState = struct {
     nodes: [proxy_types.max_upstreams]proxy_types.UpstreamNode = undefined,
     count: usize = 0,
+    /// 运行时有效节点上限（<= 编译期容量）。
+    max_nodes: usize = proxy_types.max_upstreams,
     host_pool: [4096]u8 = undefined,
     host_used: usize = 0,
     rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// 负载均衡策略（[proxy].lb）；启动期设置，运行期只读。
+    strategy: proxy_types.LbStrategy = .round_robin,
+};
+
+/// 静态重定向规则（[[redirects]]）；from/to 拷贝进静态池，启动后只读。
+pub const max_redirects: usize = 64;
+
+pub const RedirectEntry = struct { from: []const u8, to: []const u8, status: u16 };
+
+pub const RedirectState = struct {
+    entries: [max_redirects]RedirectEntry = undefined,
+    count: usize = 0,
+    from_pool: [4096]u8 = undefined, // allow-hardcoded: 重定向前缀静态池
+    from_used: usize = 0,
+    to_pool: [8192]u8 = undefined, // allow-hardcoded: 重定向目标静态池
+    to_used: usize = 0,
+};
+
+/// 静态响应头注入规则（[[headers]]）：匹配前缀后追加 name: value。
+pub const max_header_rules: usize = 64;
+
+pub const HeaderRuleEntry = struct { match: []const u8, name: []const u8, value: []const u8 };
+
+pub const HeaderRuleState = struct {
+    entries: [max_header_rules]HeaderRuleEntry = undefined,
+    count: usize = 0,
+    match_pool: [4096]u8 = undefined, // allow-hardcoded: 响应头匹配前缀静态池
+    match_used: usize = 0,
+    name_pool: [2048]u8 = undefined, // allow-hardcoded: 响应头名静态池
+    name_used: usize = 0,
+    value_pool: [8192]u8 = undefined, // allow-hardcoded: 响应头值静态池
+    value_used: usize = 0,
+};
+
+/// 路径重写（[[rewrites]]）：静态查找前把前缀 from 替换为 to。
+pub const max_rewrites: usize = 64;
+
+pub const RewriteEntry = struct { from: []const u8, to: []const u8 };
+
+pub const RewriteState = struct {
+    entries: [max_rewrites]RewriteEntry = undefined,
+    count: usize = 0,
+    from_pool: [4096]u8 = undefined, // allow-hardcoded: 重写源前缀静态池
+    from_used: usize = 0,
+    to_pool: [4096]u8 = undefined, // allow-hardcoded: 重写目标前缀静态池
+    to_used: usize = 0,
+};
+
+/// 多站点（[[sites]]）：按 Host 选择静态根目录。
+pub const max_sites: usize = 64;
+
+pub const SiteEntry = struct { host: []const u8, root: []const u8 };
+
+pub const SiteState = struct {
+    entries: [max_sites]SiteEntry = undefined,
+    count: usize = 0,
+    host_pool: [4096]u8 = undefined, // allow-hardcoded: 站点 host 静态池
+    host_used: usize = 0,
+    root_pool: [4096]u8 = undefined, // allow-hardcoded: 站点 root 静态池
+    root_used: usize = 0,
 };
 
 pub const AccessLogState = struct {
@@ -115,6 +189,10 @@ pub const AccessLogState = struct {
     path_len: usize = 0,
     fd: i32 = -1,
     mutex: zlcore.utils.mutex.Mutex = .{},
+    /// 轮转：单文件上限（0=关闭）、保留数量、按时间清理上限（0=关闭）。
+    max_size_bytes: usize = 0,
+    keep_files: u32 = 5,
+    max_age_secs: u32 = 0,
 };
 
 pub const ServerContext = struct {
@@ -124,6 +202,10 @@ pub const ServerContext = struct {
     alt_svc: AltSvcState = .{},
     static_cache: StaticCacheState = .{},
     upstreams: UpstreamState = .{},
+    redirects: RedirectState = .{},
+    response_headers: HeaderRuleState = .{},
+    rewrites: RewriteState = .{},
+    sites: SiteState = .{},
     access_log: AccessLogState = .{},
     guard_state: ?*anyopaque = null,
     firewall_state: ?*anyopaque = null,
@@ -131,6 +213,32 @@ pub const ServerContext = struct {
     tls_engine: ?*anyopaque = null,
     /// HTTP/2 运行时 MAX_CONCURRENT_STREAMS（<= 构建期流槽容量）。
     h2_max_streams: u16 = 16,
+    /// HTTP/2 单请求头字段上限（<= 编译期数组容量）。
+    h2_header_limit: usize = 128,
+    /// HTTP/2 头块聚合上限（字节）。
+    h2_header_block_limit: usize = 64 * 1024, // allow-hardcoded: 运行时默认值与调优默认值一致
+    /// HTTP/3 请求/响应头条目上限（<= threadlocal 数组容量）。
+    h3_request_header_limit: usize = 64,
+    h3_response_header_limit: usize = 32,
+    /// 后台维护线程指标刷新间隔与 trim 周期（热加载与线程并发读，使用原子）。
+    lifecycle_metrics_interval_ms: std.atomic.Value(u32) = std.atomic.Value(u32).init(1000), // allow-hardcoded: 运行时默认值与调优默认值一致
+    lifecycle_malloc_trim_ticks: std.atomic.Value(u32) = std.atomic.Value(u32).init(5),
+    /// 排空阶段日志窗口与轮询粒度（毫秒）。
+    lifecycle_drain_poll_ms: u32 = 100, // allow-hardcoded: 运行时默认值与调优默认值一致
+    /// 排空超时（秒）；env 覆盖值在启动/热加载时写入。
+    lifecycle_drain_timeout_secs: u64 = 5,
+    /// 后台维护线程句柄；关停时 join，保证线程不再读取已销毁的 ServerContext。
+    timer_thread: ?std.Thread = null,
+    /// 静态文件 Cache-Control max-age（秒）；仅 H1 静态响应使用。
+    static_max_age_secs: u32 = port_defaults.default_static_max_age_secs,
+
+    pub fn staticCacheMaxAgeSecs(self: *const ServerContext) u32 {
+        return self.static_max_age_secs;
+    }
+
+    pub fn setStaticCacheMaxAgeSecs(self: *ServerContext, secs: u32) void {
+        self.static_max_age_secs = secs;
+    }
 
     pub fn staticRoot(self: *const ServerContext) []const u8 {
         if (self.static_root_len == 0) return "www";
@@ -145,6 +253,30 @@ pub const ServerContext = struct {
 };
 
 pub var global: ServerContext = .{};
+
+test "server_context: default alt-svc port follows QUIC default" {
+    var a = ServerContext{};
+    try std.testing.expect(std.mem.indexOf(u8, a.alt_svc.indexMsg(), "h3=\":9443\"") != null);
+}
+
+test "server_context: alt-svc ma and persist are configurable" {
+    var a = ServerContext{};
+    a.alt_svc.configure(9443, 120, false);
+    try std.testing.expect(std.mem.indexOf(u8, a.alt_svc.indexMsg(), "ma=120") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a.alt_svc.indexMsg(), "persist=1") == null);
+    try std.testing.expectEqualStrings("h3=\":9443\"; ma=120", a.alt_svc.h3Value());
+
+    // 仅改端口时保留既有策略。
+    a.alt_svc.setPort(9444);
+    try std.testing.expectEqualStrings("h3=\":9444\"; ma=120", a.alt_svc.h3Value());
+}
+
+test "server_context: static cache max-age defaults to 3600 and is mutable" {
+    var a = ServerContext{};
+    try std.testing.expectEqual(@as(u32, 3600), a.staticCacheMaxAgeSecs());
+    a.setStaticCacheMaxAgeSecs(600);
+    try std.testing.expectEqual(@as(u32, 600), a.staticCacheMaxAgeSecs());
+}
 
 test "server_context: instances isolate static root and proxy route" {
     var a = ServerContext{};

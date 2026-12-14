@@ -46,6 +46,86 @@ pub fn configure(enabled: bool, path: []const u8) void {
     configureFor(&server_context.global, enabled, path);
 }
 
+/// 配置轮转参数（大小阈值/保留数/按时间清理）；0 表示对应维度关闭。
+pub fn configureRotationFor(server_ctx: *server_context.ServerContext, max_size_bytes: usize, keep_files: u32, max_age_secs: u32) void {
+    const state = stateFor(server_ctx);
+    state.mutex.lock();
+    defer state.mutex.unlock();
+    state.max_size_bytes = max_size_bytes;
+    state.keep_files = @min(keep_files, 1000); // allow-hardcoded: 保留文件数防御上限，非调优项
+    state.max_age_secs = max_age_secs;
+}
+
+const suffix_buf_len = std.fs.max_path_bytes + 16;
+
+fn unlinkSuffix(path: []const u8, idx: u32) void {
+    var buf: [suffix_buf_len]u8 = undefined;
+    const z = std.fmt.bufPrintZ(buf[0..], "{s}.{d}", .{ path, idx }) catch return;
+    _ = std.os.linux.unlink(z);
+}
+
+fn renameSuffix(path: []const u8, from: u32, to: u32) void {
+    var b_from: [suffix_buf_len]u8 = undefined;
+    var b_to: [suffix_buf_len]u8 = undefined;
+    const z_from = std.fmt.bufPrintZ(b_from[0..], "{s}.{d}", .{ path, from }) catch return;
+    const z_to = std.fmt.bufPrintZ(b_to[0..], "{s}.{d}", .{ path, to }) catch return;
+    _ = std.os.linux.rename(z_from, z_to);
+}
+
+fn renameBaseToSuffix(base_z: [*:0]const u8, path: []const u8, idx: u32) void {
+    var buf: [suffix_buf_len]u8 = undefined;
+    const z = std.fmt.bufPrintZ(buf[0..], "{s}.{d}", .{ path, idx }) catch return;
+    _ = std.os.linux.rename(base_z, z);
+}
+
+fn cleanupAged(path: []const u8, keep: u32, max_age_secs: u32) void {
+    const now: i128 = @divFloor(@import("../utils/time.zig").nanoTimestamp(), std.time.ns_per_s);
+    var idx: u32 = 1;
+    while (idx <= keep) : (idx += 1) {
+        var buf: [suffix_buf_len]u8 = undefined;
+        const z = std.fmt.bufPrintZ(buf[0..], "{s}.{d}", .{ path, idx }) catch continue;
+        var stx: std.os.linux.Statx = undefined;
+        const mask: std.os.linux.STATX = .{ .MTIME = true };
+        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, z, 0, mask, &stx);
+        if (std.os.linux.errno(rc) != .SUCCESS) continue;
+        const age: i128 = now - @as(i128, stx.mtime.sec);
+        if (age > @as(i128, max_age_secs)) _ = std.os.linux.unlink(z);
+    }
+}
+
+/// 超过大小上限时滚动：path→.1、.1→.2…，丢弃最旧，并清理超龄文件。
+fn rotateFor(state: *server_context.AccessLogState) void {
+    if (state.fd >= 0) {
+        _ = std.os.linux.close(state.fd);
+        state.fd = -1;
+    }
+    const path = pathFor(state);
+    if (path.len == 0 or path.len > std.fs.max_path_bytes) return;
+    var base_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    @memcpy(base_buf[0..path.len], path);
+    base_buf[path.len] = 0;
+
+    const keep = state.keep_files;
+    if (keep == 0) {
+        _ = std.os.linux.unlink(&base_buf);
+        return;
+    }
+    unlinkSuffix(path, keep);
+    var i: u32 = keep;
+    while (i > 1) : (i -= 1) renameSuffix(path, i - 1, i);
+    renameBaseToSuffix(&base_buf, path, 1);
+    if (state.max_age_secs != 0) cleanupAged(path, keep, state.max_age_secs);
+}
+
+fn maybeRotateFor(state: *server_context.AccessLogState, incoming: usize) void {
+    if (state.max_size_bytes == 0 or state.fd < 0) return;
+    const end = std.os.linux.lseek(state.fd, 0, 2); // SEEK_END
+    if (std.os.linux.errno(end) != .SUCCESS) return;
+    const size: usize = @intCast(end);
+    if (size + incoming <= state.max_size_bytes) return;
+    rotateFor(state);
+}
+
 pub fn configuredPathFor(server_ctx: *const server_context.ServerContext) []const u8 {
     return pathFor(&server_ctx.access_log);
 }
@@ -67,10 +147,10 @@ fn openAccessLogFileFor(state: *server_context.AccessLogState) i32 {
     const path = pathFor(state);
     if (path.len == 0 or path.len > std.fs.max_path_bytes) return -1;
 
-    const o_rdwr = @as(u32, 2);
-    const o_creat = @as(u32, 64);
-    const o_append = @as(u32, 1024);
-    const o_nofollow = @as(u32, 0o400000);
+    const o_rdwr = @as(u32, 2); // allow-hardcoded: Linux O_RDWR
+    const o_creat = @as(u32, 64); // allow-hardcoded: Linux O_CREAT
+    const o_append = @as(u32, 1024); // allow-hardcoded: Linux O_APPEND
+    const o_nofollow = @as(u32, 0o400000); // allow-hardcoded: Linux O_NOFOLLOW
     var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
@@ -96,10 +176,16 @@ fn writeLineFor(server_ctx: *server_context.ServerContext, line: []const u8) voi
         std.log.warn("access_log: open failed path={s}", .{path});
         return;
     }
+    maybeRotateFor(state, line.len);
+    const write_fd = openAccessLogFileFor(state); // 轮转后重开
+    if (write_fd < 0) {
+        std.log.warn("access_log: reopen after rotate failed path={s}", .{path});
+        return;
+    }
 
     var written: usize = 0;
     while (written < line.len) {
-        const n = std.os.linux.write(fd, line.ptr + written, line.len - written);
+        const n = std.os.linux.write(write_fd, line.ptr + written, line.len - written);
         if (std.os.linux.errno(n) != .SUCCESS) {
             std.log.warn("access_log: write failed path={s}", .{path});
             return;
@@ -173,4 +259,64 @@ test "access_log: configure copies path and falls back for empty path" {
     try std.testing.expectEqualStrings("/tmp/zlwebserver_access_test.log", configuredPath());
     configure(true, "");
     try std.testing.expectEqualStrings(default_path, configuredPath());
+}
+
+fn fileExistsZ(p: []const u8) bool {
+    var b: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (p.len == 0 or p.len > std.fs.max_path_bytes) return false;
+    @memcpy(b[0..p.len], p);
+    b[p.len] = 0;
+    const fd = std.os.linux.open(&b, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(fd) != .SUCCESS) return false;
+    _ = std.os.linux.close(@intCast(fd));
+    return true;
+}
+
+fn unlinkZ(p: []const u8) void {
+    var b: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (p.len == 0 or p.len > std.fs.max_path_bytes) return;
+    @memcpy(b[0..p.len], p);
+    b[p.len] = 0;
+    _ = std.os.linux.unlink(&b);
+}
+
+test "access_log: size-based rotation creates rotated files" {
+    const a = std.testing.allocator;
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    defer a.destroy(sc);
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/zlw_access_rot_{d}.log", .{std.os.linux.getpid()});
+    unlinkZ(path);
+    var p1_buf: [160]u8 = undefined;
+    const p1 = try std.fmt.bufPrint(&p1_buf, "{s}.1", .{path});
+    unlinkZ(p1);
+    var p2_buf: [160]u8 = undefined;
+    const p2 = try std.fmt.bufPrint(&p2_buf, "{s}.2", .{path});
+    unlinkZ(p2);
+    defer {
+        configureFor(sc, false, path);
+        unlinkZ(path);
+        unlinkZ(p1);
+        unlinkZ(p2);
+    }
+
+    configureFor(sc, true, path);
+    configureRotationFor(sc, 40, 2, 0);
+
+    const arena = std.heap.ArenaAllocator.init(a);
+    var rx: [16]u8 = undefined;
+    var tx: [16]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 1, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..], .server_ctx = sc };
+    defer ctx.deinit();
+    ctx.method = "GET";
+    ctx.path = "/some/long/path/that/forces/line/over/limit";
+
+    AccessLogFilter.logIngress(&ctx);
+    AccessLogFilter.logIngress(&ctx);
+    AccessLogFilter.logIngress(&ctx);
+
+    try std.testing.expect(fileExistsZ(path));
+    try std.testing.expect(fileExistsZ(p1));
 }

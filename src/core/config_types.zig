@@ -8,6 +8,7 @@
 // ============================================================================
 const std = @import("std");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_types = @import("../handler/proxy_types.zig");
 
 pub const UpstreamProtocol = proxy_mod.UpstreamProtocol;
 
@@ -16,6 +17,37 @@ pub const UpstreamConfig = struct {
     proto: UpstreamProtocol = .tcp,
     host: []const u8,
     port: u16 = 0,
+    /// 轮询权重（>=1；round_robin 生效）
+    weight: u16 = 1,
+};
+
+/// 静态重定向规则（[[redirects]]）：前缀匹配后 3xx 重定向到 `to`。
+pub const RedirectConfig = struct {
+    /// 匹配前缀（必须以 '/' 开头；按段边界匹配）
+    from: []const u8 = "",
+    /// 目标基址（可为绝对 URL 或站内路径）
+    to: []const u8 = "",
+    /// 3xx 状态码：301/302/303/307/308
+    status: u16 = 302,
+};
+
+/// 静态响应头注入规则（[[headers]]）：match（空前缀=全站）匹配后追加 name: value。
+pub const HeaderRuleConfig = struct {
+    match: []const u8 = "",
+    name: []const u8 = "",
+    value: []const u8 = "",
+};
+
+/// 路径重写规则（[[rewrites]]）：静态查找前把前缀 from 替换为 to。
+pub const RewriteConfig = struct {
+    from: []const u8 = "",
+    to: []const u8 = "",
+};
+
+/// 多站点规则（[[sites]]）：Host → 静态根目录。
+pub const SiteConfig = struct {
+    host: []const u8 = "",
+    root: []const u8 = "",
 };
 
 /// 解析上游 node 字符串，支持 schema:
@@ -52,10 +84,13 @@ pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host
     }
 }
 
+/// Keep-Alive 空闲超时默认值（秒），供 Config 与 Worker 兜底共用。
+pub const default_keepalive_idle_timeout_secs: u64 = 10;
+
 /// Keep-Alive 配置
 pub const KeepAliveConfig = struct {
     /// 连接空闲超时（秒），默认 10
-    idle_timeout_secs: u64 = 10,
+    idle_timeout_secs: u64 = default_keepalive_idle_timeout_secs,
     /// 单连接最大 Keep-Alive 请求数，0 表示不限制
     max_requests: u32 = 0,
 };
@@ -66,6 +101,13 @@ const port_defaults = @import("port_defaults.zig");
 pub const default_http_port = port_defaults.default_http_port;
 pub const default_https_port = port_defaults.default_https_port;
 pub const default_quic_port = port_defaults.default_quic_port;
+/// HTTP 运行时默认值（Alt-Svc / 静态缓存），供 Config 与运行时上下文共用。
+pub const default_alt_svc_max_age_secs = port_defaults.default_alt_svc_max_age_secs;
+pub const default_alt_svc_persist = port_defaults.default_alt_svc_persist;
+pub const default_static_max_age_secs = port_defaults.default_static_max_age_secs;
+pub const default_max_header_bytes = port_defaults.default_max_header_bytes;
+pub const default_max_body_bytes = port_defaults.default_max_body_bytes;
+pub const max_quic_tx_payload = port_defaults.max_quic_tx_payload;
 
 /// 阶段三：TLS 安全配置
 pub const TlsConfig = struct {
@@ -86,11 +128,11 @@ pub const TlsConfig = struct {
 /// 性能调优参数配置 (可由 zlwebserver.toml [tuning] 灵活调优，改配置重启即生效)
 pub const TuningConfig = struct {
     /// Worker 单轮事件收割批处理预算
-    control_reap_budget: usize = 4096,
+    control_reap_budget: usize = 4096, // allow-hardcoded: 调优默认值单一事实源
     /// 新连接并发 accept 批量预算
-    control_accept_budget: usize = 2048,
+    control_accept_budget: usize = 2048, // allow-hardcoded: 调优默认值单一事实源
     /// 待发送数据刷新预算
-    control_outgoing_budget: usize = 2048,
+    control_outgoing_budget: usize = 2048, // allow-hardcoded: 调优默认值单一事实源
     /// 忙碌轮询控制面驱动节拍
     control_busy_poll_interval: usize = 8,
     /// 耗时采样率（每 N 个请求采样一次 clock_gettime，0 为禁用）
@@ -108,6 +150,47 @@ pub const TuningConfig = struct {
     /// HTTP/2 MAX_CONCURRENT_STREAMS 运行时上限；0 = 使用构建期容量（-Dh2-max-streams）。
     /// 取值会被钳制到 [1, 构建期容量]。
     h2_max_streams: u16 = 0,
+    /// HTTP/2 单请求头字段数上限（不得超过构建期容量 128）
+    h2_max_headers: usize = 128, // allow-hardcoded: 调优默认值单一事实源
+    /// HTTP/2 头块聚合上限（字节，含 CONTINUATION）
+    h2_max_header_block_bytes: usize = 64 * 1024, // allow-hardcoded: 调优默认值单一事实源
+    /// HTTP/3 请求头条目上限（不得超过 threadlocal 容量 64）
+    h3_max_request_headers: usize = 64, // allow-hardcoded: 调优默认值单一事实源
+    /// HTTP/3 响应头条目上限（不得超过 threadlocal 容量 32）
+    h3_max_response_headers: usize = 32, // allow-hardcoded: 调优默认值单一事实源
+    /// TCP 连接超时清理节拍（毫秒）
+    tcp_cleanup_interval_ms: u32 = 10,
+    /// QUIC 连接到期清理节拍（毫秒）
+    quic_cleanup_interval_ms: u32 = 1,
+    /// 后台指标/proc 快照刷新间隔（毫秒）
+    metrics_interval_ms: u32 = 1000, // allow-hardcoded: 调优默认值单一事实源
+    /// 每 N 个指标周期执行一次 malloc_trim
+    malloc_trim_every_ticks: u32 = 5,
+    /// 排空阶段日志窗口与轮询粒度（毫秒）
+    drain_poll_interval_ms: u32 = 100, // allow-hardcoded: 调优默认值单一事实源
+    /// 排空超时（秒）；env ZLWEBSERVER_DRAIN_TIMEOUT_SECS 优先
+    drain_timeout_secs: u64 = 5,
+    /// 空闲退避阈值：连续空闲轮次达到后分别睡眠 5us/20us/100us（需递增）。
+    idle_sleep_5us_threshold: usize = 2048, // allow-hardcoded: 调优默认值单一事实源
+    idle_sleep_20us_threshold: usize = 8192, // allow-hardcoded: 调优默认值单一事实源
+    idle_sleep_100us_threshold: usize = 16384, // allow-hardcoded: 调优默认值单一事实源
+};
+
+/// QUIC 传输参数（[quic] 段）：此前硬编码在 worker 初始化处，现由配置驱动。
+/// 默认值与历史硬编码完全一致，未配置时行为不变。
+pub const QuicParamsConfig = struct {
+    /// 本端通告的 max_idle_timeout（毫秒，0 = 不宣告空闲超时）
+    idle_timeout_ms: u64 = 10_000, // allow-hardcoded: QUIC 默认参数单一事实源
+    /// RFC 9002 初始 RTT 猜测（毫秒），必须 > 0
+    initial_rtt_ms: u64 = 2,
+    /// RFC 9000 max_ack_delay（毫秒），必须 < 2^21
+    max_ack_delay_ms: u64 = 1,
+    /// ACK 频率（每 N 个包确认一次），取值 1..=255
+    ack_frequency: u32 = 4,
+    /// 初始路径 MTU（RFC 9000 首包最小 1200）
+    initial_ptu: u16 = 1472, // allow-hardcoded: QUIC 默认参数单一事实源
+    /// 本端愿意接收的最大 UDP 载荷，必须 >= initial_ptu 且 <= 65527
+    max_ptu: u16 = 1472, // allow-hardcoded: QUIC 默认参数单一事实源
 };
 
 /// 反向代理配置（P3 接线，docs/08 §4）：全部 fail-safe 默认，**默认关闭**。
@@ -118,13 +201,25 @@ pub const ProxyConfig = struct {
     /// 命中前缀的请求走反向代理（在精确路由之后、静态回退之前判断）
     path_prefix: []const u8 = "/api",
     /// 上游 connect 完成上限（毫秒）；超时视为失败换下一节点
-    connect_timeout_ms: u32 = 3000,
+    connect_timeout_ms: u32 = proxy_types.default_connect_timeout_ms,
     /// 已建桥下游长连接空闲上限（毫秒，WS 友好）
-    bridge_idle_timeout_ms: u32 = 300_000,
+    bridge_idle_timeout_ms: u32 = proxy_types.default_bridge_idle_timeout_ms,
     /// 请求字节缓存上限（超限 413/502 fail-closed）
-    max_buffered_request: usize = 131_072,
+    max_buffered_request: usize = proxy_types.default_max_buffered_request,
     /// 主动健康检查间隔（毫秒）
-    health_check_interval_ms: u32 = 5000,
+    health_check_interval_ms: u32 = proxy_types.default_health_check_interval_ms,
+    /// 上游域名 DNS 解析超时（毫秒）
+    dns_timeout_ms: u32 = proxy_types.default_dns_timeout_ms,
+    /// 上游节点表运行时上限（不得超过编译期容量 64）
+    max_upstreams: usize = proxy_types.max_upstreams,
+    /// 连续失败达到该次数后将节点标记为不健康
+    unhealthy_after: u32 = proxy_types.default_unhealthy_after,
+    /// DNS 用户态轮询间隔（微秒）
+    dns_poll_interval_us: u32 = proxy_types.default_dns_poll_interval_us,
+    /// DNS 用户态重试间隔（微秒）
+    dns_retry_interval_us: u32 = proxy_types.default_dns_retry_interval_us,
+    /// 负载均衡策略：round_robin（默认）/ least_conn / ip_hash
+    lb: proxy_types.LbStrategy = .round_robin,
 };
 
 /// 流量守卫配置（[guard] 段）：令牌桶限流。全部 fail-safe 默认，**默认关闭**。
@@ -140,6 +235,10 @@ pub const GuardConfig = struct {
     per_ip_rate: f64 = 0,
     /// 每对端 IP 突发容量；0 表示取 per_ip_rate 值
     per_ip_burst: f64 = 0,
+    /// per-IP 令牌桶槽数（2 的幂，<= 编译期容量 4096）
+    per_ip_slots: usize = 4096, // allow-hardcoded: 守卫默认值单一事实源
+    /// per-IP 开放定址最大探测次数
+    per_ip_probe: usize = 16,
 };
 
 /// L3/L4 防火墙配置（[firewall] 段）：默认关闭；未知对端默认放行。
@@ -149,6 +248,8 @@ pub const FirewallConfig = struct {
     blacklist: []const u8 = "",
     /// peer_known=false（包括无 IPv4 身份的后端）时的决策。
     unknown_peer: @import("../filter/firewall.zig").UnknownPeerPolicy = .allow,
+    /// 黑名单条目运行时上限（不得超过编译期容量 1024）
+    max_entries: usize = 1024, // allow-hardcoded: 防火墙默认值单一事实源
 };
 
 /// 访问日志默认路径；保持历史行为，配置可覆盖。
@@ -160,6 +261,18 @@ pub const AccessLogConfig = struct {
     enabled: bool = false,
     /// 日志文件绝对路径；默认沿用历史 /tmp 路径。
     path: []const u8 = default_access_log_path,
+    /// 单文件大小上限（字节）；0 表示不按大小轮转。
+    max_size_bytes: usize = 0,
+    /// 轮转保留的历史文件数（path.1..path.N）。
+    keep_files: u32 = 5,
+    /// 轮转文件最长保留时间（秒）；0 表示不按时间清理。
+    max_age_secs: u32 = 0,
+};
+
+/// 日志配置（[logging] 段）：运行期级别过滤，默认 warn。
+pub const LoggingConfig = struct {
+    /// error / warn / info（debug 未编入，会被钳制为 info）。
+    level: std.log.Level = .warn,
 };
 
 /// 指标/超时快照目录默认值；空表示由启动层按构建后端选择。
@@ -170,6 +283,14 @@ pub const MetricsConfig = struct {
     /// proc 文件写入目录（如 /var/run/zlwebserver）；
     /// 空 = 按构建后端自动选择（/var/run/zlstack 或 /var/run/zlwebserver）。
     proc_dir: []const u8 = default_proc_dir,
+    /// 是否在主 HTTP 监听上暴露 Prometheus 文本端点（默认关闭）。
+    http_enabled: bool = false,
+    /// 端点路径（须以 '/' 开头，默认 /metrics）。
+    http_path: []const u8 = "/metrics",
+    /// 允许访问的 IPv4 列表（逗号分隔）；空 = 允许任意已知对端。
+    allowlist: []const u8 = "",
+    /// 是否放行无 IPv4 身份（peer_known=false）的对端；默认 false（拒绝）。
+    allow_unknown_peer: bool = false,
 };
 
 /// QUIC 引擎类型选型

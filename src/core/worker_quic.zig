@@ -14,6 +14,11 @@ const hot = @import("hot_counters.zig");
 
 const QuicEngineV2 = zlcore.quic.engine.QuicEngineV2;
 
+/// QUIC deadline 检查节拍：每 16 轮检查一次。
+const QUIC_DEADLINE_STRIDE: usize = 16;
+/// 长空闲轮次阈值：超过后每轮检查 deadline。
+const QUIC_DEADLINE_IDLE_THRESHOLD: usize = 2048; // allow-hardcoded: 调度节拍
+
 /// 阶段 6/7：超时清理、本地计数器刷新、代理诊断与 QUIC/HTTP3 超时/重传驱动
 /// （P2 巨型函数拆分 2026-10-27）。原主循环收尾整体搬入，无循环级控制流逃逸；
 /// idle_count/has_event 经指针写回（本轮对 has_event 的赋值收尾后不再被读取，保持原样）。
@@ -45,7 +50,7 @@ fn cleanupTcpIfDue(comptime Net: type, self: anytype, now: i128, loop_iter: usiz
     if (comptime build_options.http1 or build_options.http2) {
         // 仅当存在活跃 TCP 连接时才检查超时，纯 UDP/H3 负载下彻底消除 128 位减法与清理开销
         if (self.hasActiveTcpConns()) {
-            if (now - self.last_cleanup > 10 * std.time.ns_per_ms) {
+            if (now - self.last_cleanup > self.cleanup_interval_ns) {
                 self.cleanupTimeouts(now);
                 self.last_cleanup = now;
             }
@@ -104,12 +109,12 @@ fn quicCleanupDue(
     _ = Net;
     var should_cleanup = false;
     mono_now.* = 0;
-    if ((loop_iter & 15) == 0 or idle_count.* >= 2048) {
+    if ((loop_iter & (QUIC_DEADLINE_STRIDE - 1)) == 0 or idle_count.* >= QUIC_DEADLINE_IDLE_THRESHOLD) {
         if (engine.nextDeadline()) |earliest| {
             if (self.hot.last_quic_mono_ns >= earliest) {
                 should_cleanup = true;
                 mono_now.* = self.hot.last_quic_mono_ns;
-            } else if (now - self.last_quic_cleanup >= 1 * std.time.ns_per_ms) {
+            } else if (now - self.last_quic_cleanup >= self.quic_cleanup_interval_ns) {
                 mono_now.* = self.getMonoTimeNs(loop_iter);
                 self.last_quic_cleanup = now;
                 if (mono_now.* >= earliest) {
@@ -174,6 +179,7 @@ const FakeStats = struct {
 const FakeSelf = struct {
     active: bool = true,
     last_cleanup: i128 = 0,
+    cleanup_interval_ns: i128 = 10 * std.time.ns_per_ms,
     cleanup_calls: usize = 0,
     local_stats: FakeStats = .{},
 
