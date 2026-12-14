@@ -7,6 +7,7 @@
 // ============================================================================
 const std = @import("std");
 const ctx_mod = @import("../../pipeline/context.zig");
+const http_types = @import("../../core/http_types.zig");
 const c = @import("session_constants.zig");
 const stream = @import("session_stream.zig");
 
@@ -70,6 +71,7 @@ pub fn statusIndex(status: u16) ?u8 {
     return switch (status) {
         200 => 0x88,
         204 => 0x89,
+        206 => 0x8A,
         304 => 0x8B,
         404 => 0x8D,
         500 => 0x8E,
@@ -94,6 +96,91 @@ pub fn emitResponseHeaders(ctx: *ctx_mod.RequestContext, stream_id: u32, status:
     writeFrameHeader(frame[0..9], @intCast(plen), 0x01, flags, stream_id);
     if (ctx.tx_len + 9 + plen > ctx.tx_buffer.len) return false;
     appendBytes(ctx, frame[0 .. 9 + plen]);
+    return true;
+}
+
+/// HPACK 整数编码（RFC 7541 §5.1）：7 位前缀（此处固定用于字符串长度）。
+fn writeInt7(out: []u8, off: *usize, value: usize) bool {
+    if (value < 127) {
+        if (off.* + 1 > out.len) return false;
+        out[off.*] = @intCast(value);
+        off.* += 1;
+        return true;
+    }
+    if (off.* + 1 > out.len) return false;
+    out[off.*] = 127;
+    off.* += 1;
+    var v = value - 127;
+    while (v >= 128) {
+        if (off.* + 1 > out.len) return false;
+        out[off.*] = @intCast((v % 128) + 128);
+        off.* += 1;
+        v /= 128;
+    }
+    if (off.* + 1 > out.len) return false;
+    out[off.*] = @intCast(v);
+    off.* += 1;
+    return true;
+}
+
+/// 写 :status（已索引则单字节；否则字面量 name index 8）。
+fn writeStatus(out: []u8, off: *usize, status: u16) bool {
+    if (statusIndex(status)) |idx| {
+        if (off.* + 1 > out.len) return false;
+        out[off.*] = idx;
+        off.* += 1;
+        return true;
+    }
+    if (off.* + 5 > out.len) return false;
+    const digits = std.fmt.bufPrint(out[off.* + 2 .. off.* + 5], "{d}", .{status}) catch return false;
+    if (digits.len != 3) return false;
+    out[off.*] = 0x18; // literal without indexing, name index 8 (:status)
+    out[off.* + 1] = 0x03;
+    off.* += 5;
+    return true;
+}
+
+/// 写一个字面量头（无索引、新名、无 Huffman）。名字必须已小写（HTTP/2 要求）。
+fn writeLiteral(out: []u8, off: *usize, name: []const u8, value: []const u8) bool {
+    if (off.* + 1 > out.len) return false;
+    out[off.*] = 0x00; // literal header field without indexing, new name
+    off.* += 1;
+    if (!writeInt7(out, off, name.len)) return false;
+    if (off.* + name.len > out.len) return false;
+    @memcpy(out[off.* .. off.* + name.len], name);
+    off.* += name.len;
+    if (!writeInt7(out, off, value.len)) return false;
+    if (off.* + value.len > out.len) return false;
+    @memcpy(out[off.* .. off.* + value.len], value);
+    off.* += value.len;
+    return true;
+}
+
+/// 写响应 HEADERS 帧并附带任意响应头。`headers` 为空时退化为仅 :status，
+/// 与 `emitResponseHeaders` 字节级一致（保留既有最快路径与定长测试）。
+pub fn emitResponseHeadersEx(
+    ctx: *ctx_mod.RequestContext,
+    stream_id: u32,
+    status: u16,
+    headers: []const http_types.HeaderEntry,
+    has_body: bool,
+) bool {
+    if (headers.len == 0) return emitResponseHeaders(ctx, stream_id, status, has_body);
+    var payload: [1024]u8 = undefined; // allow-hardcoded: HPACK 响应头块栈上限
+    var off: usize = 0;
+    if (!writeStatus(&payload, &off, status)) return false;
+    for (headers) |h| {
+        if (!writeLiteral(&payload, &off, h.name, h.value)) {
+            // 编码超缓冲（极端静态头）：退回仅 :status，保证帧结构有效。
+            return emitResponseHeaders(ctx, stream_id, status, has_body);
+        }
+    }
+    if (ctx.tx_len + 9 + off > ctx.tx_buffer.len) return false;
+    const flags: u8 = 0x04 | if (has_body) @as(u8, 0) else @as(u8, 0x01);
+    var hdr: [9]u8 = undefined;
+    writeFrameHeader(hdr[0..9], @intCast(off), 0x01, flags, stream_id);
+    appendBytes(ctx, hdr[0..9]);
+    appendBytes(ctx, payload[0..off]);
     return true;
 }
 
@@ -192,4 +279,43 @@ pub fn accountRx(ctx: *ctx_mod.RequestContext, s: ?*ctx_mod.H2StreamState, n: us
             st.rx_unacked = 0;
         }
     }
+}
+
+test "session_response: emitResponseHeadersEx status-only matches legacy bytes" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [16]u8 = undefined;
+    var tx: [256]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 1, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+
+    try std.testing.expect(emitResponseHeadersEx(&ctx, 1, 200, &.{}, true));
+    try std.testing.expectEqual(@as(usize, 10), ctx.tx_len); // 9 帧头 + 1 字节 :status
+    try std.testing.expectEqual(@as(u8, 0x01), ctx.tx_buffer[3]); // HEADERS
+    try std.testing.expectEqual(@as(u8, 0x04), ctx.tx_buffer[4]); // END_HEADERS
+    try std.testing.expectEqual(@as(u8, 0x88), ctx.tx_buffer[9]); // indexed 200
+}
+
+test "session_response: emitResponseHeadersEx encodes extra headers as literals" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [16]u8 = undefined;
+    var tx: [1024]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 2, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+
+    const entries = [_]http_types.HeaderEntry{
+        .{ .name = "etag", .value = "\"a-1\"" },
+        .{ .name = "content-type", .value = "text/css" },
+    };
+    try std.testing.expect(emitResponseHeadersEx(&ctx, 1, 200, &entries, true));
+    const plen: usize = (@as(usize, ctx.tx_buffer[0]) << 16) |
+        (@as(usize, ctx.tx_buffer[1]) << 8) |
+        ctx.tx_buffer[2];
+    try std.testing.expect(plen > 1);
+    const payload = ctx.tx_buffer[9 .. 9 + plen];
+    try std.testing.expect(std.mem.indexOf(u8, payload, ":status") == null); // 状态用索引，非明文
+    try std.testing.expectEqual(@as(u8, 0x88), payload[0]);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "etag") != null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "\"a-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "content-type") != null);
+    try std.testing.expect(std.mem.indexOf(u8, payload, "text/css") != null);
 }

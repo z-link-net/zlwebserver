@@ -69,8 +69,8 @@ pub fn globalInit(allocator: std.mem.Allocator, webserver_workers: usize) anyerr
     decouple_state.app_conn_routes_flat = app_routes_ptr;
     decouple_state.app_listener_queues_flat = app_listener_queues_ptr;
 
-    const incoming_ptr = try allocator.alloc(LockFreeRingBuffer(HandoffEvent, 65536), webserver_workers);
-    const pending_ptr = try allocator.alloc(MutexRingBuffer(HandoffEvent, 65536), decouple_state.zlstack_shards_count);
+    const incoming_ptr = try allocator.alloc(LockFreeRingBuffer(HandoffEvent, decouple_state.EVENT_QUEUE_CAPACITY), webserver_workers);
+    const pending_ptr = try allocator.alloc(MutexRingBuffer(HandoffEvent, decouple_state.EVENT_QUEUE_CAPACITY), decouple_state.zlstack_shards_count);
     const counts_ptr = try allocator.alloc(std.atomic.Value(u32), webserver_workers);
     const sleep_ptr = try allocator.alloc(std.atomic.Value(bool), webserver_workers);
     for (0..webserver_workers) |i| {
@@ -79,7 +79,7 @@ pub fn globalInit(allocator: std.mem.Allocator, webserver_workers: usize) anyerr
         sleep_ptr[i] = std.atomic.Value(bool).init(false);
     }
     for (0..decouple_state.zlstack_shards_count) |i| {
-        pending_ptr[i] = MutexRingBuffer(HandoffEvent, 65536).init();
+        pending_ptr[i] = MutexRingBuffer(HandoffEvent, decouple_state.EVENT_QUEUE_CAPACITY).init();
     }
     decouple_state.incoming_event_queues = incoming_ptr;
     decouple_state.pending_incoming_event_queues = pending_ptr;
@@ -90,9 +90,9 @@ pub fn globalInit(allocator: std.mem.Allocator, webserver_workers: usize) anyerr
     for (worker_diag_ptr) |*diag| diag.* = decouple_state.WorkerEventDiag{};
     decouple_state.worker_event_diag = worker_diag_ptr;
 
-    const outgoing_ptr = try allocator.alloc(MutexRingBuffer(WriteRequest, 65536), decouple_state.zlstack_shards_count);
+    const outgoing_ptr = try allocator.alloc(MutexRingBuffer(WriteRequest, decouple_state.EVENT_QUEUE_CAPACITY), decouple_state.zlstack_shards_count);
     for (0..decouple_state.zlstack_shards_count) |i| {
-        outgoing_ptr[i] = MutexRingBuffer(WriteRequest, 65536).init();
+        outgoing_ptr[i] = MutexRingBuffer(WriteRequest, decouple_state.EVENT_QUEUE_CAPACITY).init();
     }
     decouple_state.outgoing_write_queues = outgoing_ptr;
 

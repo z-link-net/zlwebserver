@@ -10,6 +10,38 @@ const std = @import("std");
 const build_options = @import("build_options");
 const decouple = @import("decouple.zig");
 
+/// QUIC 活跃窗口的空闲轮次上限（窗口内保持 0 延迟）。
+const QUIC_ACTIVE_IDLE_LIMIT: usize = 8192; // allow-hardcoded: 调度节拍
+/// 空闲退避阈值：达到后分别睡眠 5us / 20us / 100us（默认值；运行期可经 [tuning] 覆盖）。
+const IDLE_SLEEP_5US_THRESHOLD: usize = 2048; // allow-hardcoded: 调度节拍
+const IDLE_SLEEP_20US_THRESHOLD: usize = 8192; // allow-hardcoded: 调度节拍
+const IDLE_SLEEP_100US_THRESHOLD: usize = 16384; // allow-hardcoded: 调度节拍
+
+/// 运行期退避阈值（[tuning].idle_sleep_*）；原子读写供热加载修改。
+var g_idle_sleep_5us = std.atomic.Value(usize).init(IDLE_SLEEP_5US_THRESHOLD);
+var g_idle_sleep_20us = std.atomic.Value(usize).init(IDLE_SLEEP_20US_THRESHOLD);
+var g_idle_sleep_100us = std.atomic.Value(usize).init(IDLE_SLEEP_100US_THRESHOLD);
+
+/// 设置退避阈值；强制 5us<20us<100us 严格递增，避免非法配置导致退避错乱。
+pub fn setIdleThresholds(t5: usize, t20: usize, t100: usize) void {
+    const a = @max(t5, 1);
+    const b = @max(t20, a + 1);
+    const c = @max(t100, b + 1);
+    g_idle_sleep_5us.store(a, .monotonic);
+    g_idle_sleep_20us.store(b, .monotonic);
+    g_idle_sleep_100us.store(c, .monotonic);
+}
+
+const IdleThresholds = struct { t5: usize, t20: usize, t100: usize };
+
+fn idleThresholds() IdleThresholds {
+    return .{
+        .t5 = g_idle_sleep_5us.load(.monotonic),
+        .t20 = g_idle_sleep_20us.load(.monotonic),
+        .t100 = g_idle_sleep_100us.load(.monotonic),
+    };
+}
+
 /// wait_for_events 的流转决策：.cont = 原主循环 continue（跳过本轮收尾），
 /// .fallthrough = 自然推进到阶段 6/7。（P2 巨型函数拆分 2026-10-27）
 pub const IdleDecision = enum { cont, fallthrough };
@@ -79,7 +111,7 @@ fn quicDynamicTimeout(comptime Net: type, self: anytype, idle_count: *usize, loo
         if (self.quic_engine) |engine| {
             // V2: 在活跃 QUIC 交互窗口 (idle_count < 8192) 内保持 0 延迟，避免陷入内核睡眠导致 UDP 队列积压；
             // 每 64 轮检查一次 nextDeadline()，消除每轮虚函数遍历开销
-            if (idle_count.* < 8192) {
+            if (idle_count.* < QUIC_ACTIVE_IDLE_LIMIT) {
                 if ((idle_count.* & 63) == 0) {
                     self.hot.cached_quic_has_deadline = (engine.nextDeadline() != null);
                 }
@@ -108,9 +140,10 @@ fn computeIdleTimeout(comptime Net: type, self: anytype, idle_count: *usize, qui
     else if (quic_dynamic_timeout) |qt|
         qt
     else blk: {
-        if (idle_count.* >= 16384) break :blk 100;
-        if (idle_count.* >= 8192) break :blk 20;
-        if (idle_count.* >= 2048) break :blk 5;
+        const t = idleThresholds();
+        if (idle_count.* >= t.t100) break :blk 100;
+        if (idle_count.* >= t.t20) break :blk 20;
+        if (idle_count.* >= t.t5) break :blk 5;
         break :blk 1;
     };
 }
@@ -179,6 +212,22 @@ test "worker_wait: idle timeout follows four-tier backoff" {
     idle = 1_000_000;
     try testing.expectEqual(@as(i32, 100), computeIdleTimeout(void, &self, &idle, null));
 }
+
+test "worker_wait: runtime idle thresholds can be retuned" {
+    var self = FakeSelf{};
+    var idle: usize = 10;
+    setIdleThresholds(10, 20, 30);
+    defer setIdleThresholds(IDLE_SLEEP_5US_THRESHOLD, IDLE_SLEEP_20US_THRESHOLD, IDLE_SLEEP_100US_THRESHOLD);
+    try testing.expectEqual(@as(i32, 5), computeIdleTimeout(void, &self, &idle, null));
+    idle = 20;
+    try testing.expectEqual(@as(i32, 20), computeIdleTimeout(void, &self, &idle, null));
+    idle = 30;
+    try testing.expectEqual(@as(i32, 100), computeIdleTimeout(void, &self, &idle, null));
+    // 非法（非递增）配置被钳制为严格递增。
+    setIdleThresholds(50, 10, 5);
+    idle = 49;
+    try testing.expectEqual(@as(i32, 1), computeIdleTimeout(void, &self, &idle, null));
+} 
 
 test "worker_wait: QUIC deadline and pending proxy override backoff" {
     var self = FakeSelf{};

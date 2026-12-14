@@ -4,9 +4,9 @@
 
 > 行数实测（`wc -l`）；接线状态判据：生产数据面是否存在调用方（grep 实测），与 [01-项目概览](01-overview.md) §3 一致。
 >
-> 口径说明：本页逐文件行数为 2026-12-05 快照；最新总量为 **114 个 .zig 文件 / 23,920 行**（2026-12-11 源码核查，`find src -name '*.zig' | wc -l`），与各分节小计可能存在少量差异，以 Home 与概览页口径为准。
+> 口径说明：本页逐文件行数为 2026-12-05 快照；最新总量为 **114 个 .zig 文件 / 24,766 行**（2026-12-14 源码核查，`find src -name '*.zig' | wc -l`），与各分节小计可能存在少量差异，以 Home 与概览页口径为准。
 
-## 1. 全量源码地图（114 文件 / 23,920 行）
+## 1. 全量源码地图（114 文件 / 24,766 行）
 
 > 注：本页行数为当前源码全量重测（2026-12-05）。为打破循环依赖新增 `core/worker_base.zig` 与 `core/worker_ops_test.zig`；为控制文件规模将配置测试拆到 `core/config_test.zig`；为收敛 H1/H2/H3 重复预检新增 `filter/preflight.zig`；入口层 `main.zig` 拆为 `main_env.zig`（环境/配置）、`main_boot.zig`（启动装配）、`main_lifecycle.zig`（信号/主循环/关停）、`main_test.zig`（测试）；`pipeline.zig` 的采样/阶段时钟等冷辅助外提为 `pipeline_stats.zig`，测试外提为 `pipeline_test.zig`（热路径状态机不跨文件）。`io.zig`、`logger_thread.zig`、`sm_crypto.zig`、`radix_router.zig`、`plugins.zig`、`task_pool.zig` **保留为未接线模块**（无生产调用方；已纳入 `main.zig` 测试聚合的编译见证，见 §1.1 说明）。原 `comptime/dummy_zlquic.zig` 桩与未使用的 `build_options_witness.zig` 已删除，QUIC 凭证加载在 `core/quic_credentials.zig`。P3 进一步拆分：`config.zig` 的值类型外提为 `core/config_types.zig`；`tls_engine.zig` 的握手/记录层/测试分别外提为 `tls_engine_handshake.zig`、`tls_engine_io.zig`、`tls_engine_test.zig`；`pipeline_test.zig` 与 `worker_test.zig` 共用 `core/test_mock_net.zig`。随后 P0/P1 继续拆分：解耦 accept/出站、UDP 路由、HTTP/2 session（constants/stream/response/frames）与 pipeline 的 TLS/H2 冷分支外提。
 
@@ -15,64 +15,64 @@
 | 文件 | 行数 | 状态 | 说明 |
 |------|-----|------|------|
 | [main.zig](../../src/main.zig) | 109 | 生产 | 进程入口：`std_options`/信号安装/驱动选择/测试聚合 |
-| [main_env.zig](../../src/main_env.zig) | 212 | 生产 | CLI（`-c/--config`、`-d/--config-dir`）/环境变量/配置路径、运行时长/排空超时/绑定延迟解析（env 覆盖表驱动） |
-| [main_boot.zig](../../src/main_boot.zig) | 314 | 生产 | 启动装配：静态/过滤/代理/调优接线、Worker/TLS/监听器/健康检查 |
-| [main_lifecycle.zig](../../src/main_lifecycle.zig) | 336 | 生产 | 运行期：信号/热加载/排空/watchdog/关停回收 |
-| [main_test.zig](../../src/main_test.zig) | 160 | 测试 | 入口层 14 个单测（配置路径/env 覆盖/解析回退/worker 计数/watchdog 判定） |
+| [main_env.zig](../../src/main_env.zig) | 229 | 生产 | CLI（`-c/--config`、`-d/--config-dir`）/环境变量/配置路径、运行时长/排空超时/绑定延迟解析（env 覆盖表驱动） |
+| [main_boot.zig](../../src/main_boot.zig) | 322 | 生产 | 启动装配：静态/过滤/代理/调优接线、Worker/TLS/监听器/健康检查 |
+| [main_lifecycle.zig](../../src/main_lifecycle.zig) | 366 | 生产 | 运行期：信号/热加载/排空/watchdog/关停回收 |
+| [main_test.zig](../../src/main_test.zig) | 199 | 测试 | 入口层 14 个单测（配置路径/env 覆盖/解析回退/worker 计数/watchdog 判定） |
 | [verify_proxy_dns.zig](../../src/verify_proxy_dns.zig) | 109 | 工具 | 代理 DNS 解析验证工具（独立可执行） |
 
 ### 1.2 core/ —— 调度与框架层（53 文件 / 10,668 行）
 
 | 文件 | 行数 | 说明 |
 |------|-----|------|
-| [worker.zig](../../src/core/worker.zig) | 616 | `Worker(comptime Net)` 泛型：主循环/资源池/薄转发+re-export（Phase1/2/4 拆分；引擎句柄已改持 zlcore.quic 的 EngineDriver） |
+| [worker.zig](../../src/core/worker.zig) | 684 | `Worker(comptime Net)` 泛型：主循环/资源池/薄转发+re-export（Phase1/2/4 拆分；引擎句柄已改持 zlcore.quic 的 EngineDriver） |
 | [worker_dispatch.zig](../../src/core/worker_dispatch.zig) | 17 | 事件分发门面：re-export 任务队列与事件路由 |
 | [worker_dispatch_tasks.zig](../../src/core/worker_dispatch_tasks.zig) | 117 | 跨 Worker 任务队列 drain 与节拍测试 |
 | [worker_dispatch_events.zig](../../src/core/worker_dispatch_events.zig) | 396 | accept/UDP/TCP/桥接事件路由、晚接受补偿与 conn_map miss 处置 |
 | [worker_wait.zig](../../src/core/worker_wait.zig) | 187 | 空闲自适应退避、QUIC deadline 超时计算、busy 控制面节拍（含 2 个退避档位测试） |
-| [worker_quic.zig](../../src/core/worker_quic.zig) | 211 | 维护收尾：TCP 超时清理节拍、代理诊断、QUIC 排空/到期/重传与 TX 观测（含 2 个节流/刷新测试） |
+| [worker_quic.zig](../../src/core/worker_quic.zig) | 223 | 维护收尾：TCP/QUIC 清理节拍（配置驱动）、代理诊断、QUIC 排空/到期/重传与 TX 观测（含 2 个节流/刷新测试） |
 | [decouple_adapter.zig](../../src/core/decouple_adapter.zig) | 240 | `DecoupledSocketAdapter` 门面：保留全部 trait 方法与同名薄转发 |
 | [decouple_adapter_state.zig](../../src/core/decouple_adapter_state.zig) | 162 | 全局堆表分配/批量初始化/释放（globalInit/globalDeinit） |
 | [decouple_adapter_control.zig](../../src/core/decouple_adapter_control.zig) | 246 | Worker/监听器注册、listen/accept、同步与异步外联、事件投递 |
 | [decouple_adapter_io.zig](../../src/core/decouple_adapter_io.zig) | 288 | send/recv/recvZc/close、TX 缓冲、零拷贝释放、批量发送与 reap |
-| [decouple_adapter_dispatch.zig](../../src/core/decouple_adapter_dispatch.zig) | 256 | waitOn 编排、底层事件收割、休眠唤醒竞态防护与事件路由（accept/出站已外提） |
-| [decouple_adapter_accept.zig](../../src/core/decouple_adapter_accept.zig) | 247 | pending listener 批量 accept、known listener 节流探测、owner 分配与跨 shard 投递 |
+| [decouple_adapter_dispatch.zig](../../src/core/decouple_adapter_dispatch.zig) | 257 | waitOn 编排、底层事件收割、休眠唤醒竞态防护与事件路由（accept/出站已外提） |
+| [decouple_adapter_accept.zig](../../src/core/decouple_adapter_accept.zig) | 248 | pending listener 批量 accept、known listener 节流探测、owner 分配与跨 shard 投递 |
 | [decouple_adapter_outgoing.zig](../../src/core/decouple_adapter_outgoing.zig) | 115 | 按 shard 消费出站队列（send/close/release_zc/connect）与 leftover 续发 |
 | [worker_test.zig](../../src/core/worker_test.zig) | 659 | Worker 单测（Bridge Mock 复用 `core/test_mock_net.zig`） |
 | [worker_ops_test.zig](../../src/core/worker_ops_test.zig) | 619 | 操作群集成测试（依赖真实 Worker 类型，集中放置以保持生产 import 无环） |
-| [config.zig](../../src/core/config.zig) | 284 | Config 结构 + 加载 + 严格校验（值类型与 TOML 解析已外提；已移除 3 个死键） |
-| [config_parse.zig](../../src/core/config_parse.zig) | 269 | TOML 段落状态、表驱动键值赋值与各 `[section]` 解析 |
-| [config_types.zig](../../src/core/config_types.zig) | 172 | 各 `[section]` 配置结构体、QUIC 枚举与上游 node 解析（自 config.zig 拆出，config.zig re-export） |
-| [server_context.zig](../../src/core/server_context.zig) | 179 | 服务上下文：静态根、反代路由/参数、上游表、静态缓存、Alt-Svc、TLS 引擎；RequestContext/Worker/HealthChecker 可注入独立实例 |
-| [server_instance.zig](../../src/core/server_instance.zig) | 113 | 多实例编排入口：创建 ServerContext、绑定 Worker/HealthChecker、初始化/释放静态缓存 |
+| [config.zig](../../src/core/config.zig) | 384 | Config 结构 + 加载 + 严格校验（值类型与 TOML 解析已外提；已移除 3 个死键） |
+| [config_parse.zig](../../src/core/config_parse.zig) | 312 | TOML 段落状态、表驱动键值赋值与各 `[section]` 解析 |
+| [config_types.zig](../../src/core/config_types.zig) | 264 | 各 `[section]` 配置结构体、QUIC 枚举与上游 node 解析（自 config.zig 拆出，config.zig re-export） |
+| [server_context.zig](../../src/core/server_context.zig) | 227 | 服务上下文：静态根、反代路由/参数、上游表、静态缓存、Alt-Svc、TLS 引擎；RequestContext/Worker/HealthChecker 可注入独立实例 |
+| [server_instance.zig](../../src/core/server_instance.zig) | 120 | 多实例编排入口：创建 ServerContext、绑定 Worker/HealthChecker、初始化/释放静态缓存 |
 | [test_mock_net.zig](../../src/core/test_mock_net.zig) | 76 | 测试共享 Mock Net：脚本化 recv + 可配 send 预算/上限（pipeline_test/worker_test 共用） |
 | [http_error.zig](../../src/core/http_error.zig) | 140 | 统一 H1 错误响应构造（403/404/411/413/429/500/502，含截断降级） |
-| [config_test.zig](../../src/core/config_test.zig) | 385 | 配置解析/校验/死配置告警测试（自 config.zig 拆出） |
+| [config_test.zig](../../src/core/config_test.zig) | 534 | 配置解析/校验/死配置告警测试（自 config.zig 拆出） |
 | [worker_ops_accept.zig](../../src/core/worker_ops_accept.zig) | 367 | accept 操作群（Phase1/2 外提；self 采用 anytype） |
 | [worker_ops_proxy.zig](../../src/core/worker_ops_proxy.zig) | 297 | 代理建桥/502/diag 转储操作群 |
 | [worker_ops_send.zig](../../src/core/worker_ops_send.zig) | 269 | 发送/flush/完成操作群（含 logComplete 接线） |
-| [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | 363 | 初始化/NUMA/env 超时注入/readStatsErased（引擎构造经 zlcore.quic.createEngine） |
+| [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | 378 | 初始化/NUMA/env 超时注入/readStatsErased（引擎构造经 zlcore.quic.createEngine） |
 | [worker_ops_udp.zig](../../src/core/worker_ops_udp.zig) | 232 | UDP/QUIC 入站批处理与出站排空（路由决策已外提，符号 re-export） |
 | [worker_ops_udp_route.zig](../../src/core/worker_ops_udp_route.zig) | 366 | QUIC varint、短/长头 DCID 亲和决策、逐包路由与唤醒合并（含 5 个纯函数测试） |
 | [worker_ops_lifecycle.zig](../../src/core/worker_ops_lifecycle.zig) | 341 | 超时清理/pipeline step 辅助/关闭级联/CPU 亲和（Phase2 外提；超时统计经 recordTimeoutScan 成组发布；含 cleanupTimeouts Mock 用例） |
 | [decouple_queues.zig](../../src/core/decouple_queues.zig) | 201 | 跨 Worker 环形队列与 HandoffEvent/ConnectRequest 等消息契约 |
 | [decouple_route.zig](../../src/core/decouple_route.zig) | 226 | ConnRoute/listener 路由表 |
-| [decouple_state.zig](../../src/core/decouple_state.zig) | 180 | 解耦全局状态 + applyTuning（MAX_WORKERS=128/MAX_SHARDS=64） |
-| [decouple_test.zig](../../src/core/decouple_test.zig) | 420 | decouple 队列/状态/路由/适配器纯函数单测（含孤儿事件/shard 掩码边界） |
+| [decouple_state.zig](../../src/core/decouple_state.zig) | 184 | 解耦全局状态 + applyTuning（默认值取 TuningConfig，MAX_WORKERS=128/MAX_SHARDS=64） |
+| [decouple_test.zig](../../src/core/decouple_test.zig) | 418 | decouple 队列/状态/路由/适配器纯函数单测（含孤儿事件/shard 掩码边界） |
 | [worker_stats.zig](../../src/core/worker_stats.zig) | 141 | LocalStats / WorkerPathDiag re-export |
 | [worker_base.zig](../../src/core/worker_base.zig) | 54 | 叶子模块：WORKER_BUFFER_POOL_SIZE / pipeline_worker_index / WorkerPathDiag |
 | [buffer_pool.zig](../../src/core/buffer_pool.zig) | 144 | mmap 泛型缓冲池（Hugepages、LIFO 无锁栈） |
 | [config_manager.zig](../../src/core/config_manager.zig) | 132 | 热加载：原子指针交换 + 延迟一代回收 |
 | [decouple_events.zig](../../src/core/decouple_events.zig) | 109 | 跨 Worker 事件 handoff 与唤醒 |
-| [decouple.zig](../../src/core/decouple.zig) | 57 | 解耦门面（re-export 5 子模块） |
+| [decouple.zig](../../src/core/decouple.zig) | 56 | 解耦门面（re-export 5 子模块） |
 | [task_pool.zig](../../src/core/task_pool.zig) | 45 | 异步任务池骨架（**未接线**，保留作慢路径剥离基础） |
 | [http_types.zig](../../src/core/http_types.zig) | 202 | 统一 HttpRequest/HttpResponse/HeaderView 契约 |
 | [trace.zig](../../src/core/trace.zig) | 102 | 追踪门面 + 24 类 EventType / 14 类 Stage（含标签稳定性与空实现测试） |
-| [health_check.zig](../../src/core/health_check.zig) | 171 | HealthChecker(Net)：可停止、按注入的 ServerContext 读上游表（含 runOnce/Mock 确定性测试） |
+| [health_check.zig](../../src/core/health_check.zig) | 174 | HealthChecker(Net)：可停止、按注入的 ServerContext 读上游表（含 runOnce/Mock 确定性测试） |
 | [accept_dispatch.zig](../../src/core/accept_dispatch.zig) | 74 | accept 归属/闩锁分桶/热轮推进/超时堆 |
-| [worker_bridge.zig](../../src/core/worker_bridge.zig) | 72 | bridgeForward/effectiveIdleNs/级联判定 |
+| [worker_bridge.zig](../../src/core/worker_bridge.zig) | 74 | bridgeForward/effectiveIdleNs/级联判定 |
 | [event_loop.zig](../../src/core/event_loop.zig) | 75 | EventLoop(Net)：waitOn/reapOn 封装 |
-| [worker_proxy_types.zig](../../src/core/worker_proxy_types.zig) | 33 | ProxySlot/Pending（容量 64、超时 3s、缓冲 128KB 兜底常量） |
+| [worker_proxy_types.zig](../../src/core/worker_proxy_types.zig) | 28 | ProxySlot/Pending 与在途槽上限（默认参数已收敛到 handler/proxy_types.zig） |
 | [shared_state.zig](../../src/core/shared_state.zig) | 15 | GenericGlobalState(anyopaque) 单例 |
 | [swallowed.zig](../../src/core/swallowed.zig) | 54 | 吞错路径统一原子计数（替代裸 catch） |
 | [io.zig](../../src/core/io.zig) | 41 | 非 Worker 简化 IO 封装（**未接线（保留）**，无生产调用方；已纳入测试编译见证） |
@@ -83,14 +83,14 @@
 
 | 文件 | 行数 | 状态 | 说明 |
 |------|-----|------|------|
-| [pipeline/pipeline.zig](../../src/pipeline/pipeline.zig) | 786 | 生产 | `step(Net, ctx)` 状态机驱动 + firewall/guard 预检（热路径不跨文件；TLS/H2 冷分支已外提） |
+| [pipeline/pipeline.zig](../../src/pipeline/pipeline.zig) | 796 | 生产 | `step(Net, ctx)` 状态机驱动 + firewall/guard 预检（热路径不跨文件；TLS/H2 冷分支已外提） |
 | [pipeline/pipeline_tls.zig](../../src/pipeline/pipeline_tls.zig) | 84 | 生产 | TLS 响应加密发送、流式文件发送与 Keep-Alive 推进（自 pipeline.zig 拆出） |
 | [pipeline/pipeline_http2.zig](../../src/pipeline/pipeline_http2.zig) | 53 | 生产 | HTTP/2 识别与帧驱动状态推进（自 pipeline.zig 拆出） |
 | [pipeline/pipeline_stats.zig](../../src/pipeline/pipeline_stats.zig) | 32 | 生产 | 冷辅助：profile 采样门控/阶段时钟/解析耗时记录 |
-| [pipeline/pipeline_test.zig](../../src/pipeline/pipeline_test.zig) | 92 | 测试 | 3 个 Pipeline 集成测试（复用 `core/test_mock_net.zig` 驱动状态机） |
-| [pipeline/context.zig](../../src/pipeline/context.zig) | 486 | 生产 | RequestContext（零拷贝/KA/H2 流槽 h2_max_streams=16） |
+| [pipeline/pipeline_test.zig](../../src/pipeline/pipeline_test.zig) | 122 | 测试 | 4 个 Pipeline 集成测试（复用 `core/test_mock_net.zig` 驱动状态机） |
+| [pipeline/context.zig](../../src/pipeline/context.zig) | 693 | 生产 | RequestContext（零拷贝/跨 recv 累积缓冲/KA/H2 流槽 h2_max_streams=16） |
 | [pipeline/state.zig](../../src/pipeline/state.zig) | 39 | 生产 | ConnectionState 14 态唯一定义源（叶子模块） |
-| [router/router_gen.zig](../../src/router/router_gen.zig) | 383 | 生产 | Wyhash 编译期路由表 3 条 + notFound 分发契约 + dispatchUnified |
+| [router/router_gen.zig](../../src/router/router_gen.zig) | 406 | 生产 | Wyhash 编译期路由表 3 条 + notFound 分发契约 + dispatchUnified |
 | [router/radix_router.zig](../../src/router/radix_router.zig) | 215 | **未接线（保留）** | Radix Tree + 参数捕获（仅测试 import，无生产调用方） |
 
 ### 1.4 protocol/（18 文件 / 4,398 行）
@@ -107,10 +107,10 @@
 | [tls/tls_engine_handshake.zig](../../src/protocol/tls/tls_engine_handshake.zig) | 211 | TLS 1.3 握手状态机：setup 凭据、ClientHello、Client Finished、KeyUpdate |
 | [tls/tls_engine_io.zig](../../src/protocol/tls/tls_engine_io.zig) | 163 | TLS 记录层：应用数据解密（KeyUpdate 分派/背压）与响应 16KB 分片加密发送 |
 | [tls/tls_engine_test.zig](../../src/protocol/tls/tls_engine_test.zig) | 296 | TLS 引擎 KeyUpdate/生命周期/套件解析测试（自 tls_engine.zig 外迁） |
-| [http1/parser_gen.zig](../../src/protocol/http1/parser_gen.zig) | 482 | 编译期 H1 解析器 + 走私防护 4 规则 |
+| [http1/parser_gen.zig](../../src/protocol/http1/parser_gen.zig) | 488 | 编译期 H1 解析器 + 走私防护 4 规则 |
 | [http2/huffman.zig](../../src/protocol/http2/huffman.zig) | 469 | RFC 7541 Huffman 码表 |
 | [http2/hpack.zig](../../src/protocol/http2/hpack.zig) | 667 | HPACK 编解码 |
-| [http3/adapter.zig](../../src/protocol/http3/adapter.zig) | 333 | H3↔统一契约适配、头直通、Alt-Svc（经 zlcore.quic.http3 访问 server/qpack） |
+| [http3/adapter.zig](../../src/protocol/http3/adapter.zig) | 342 | H3↔统一契约适配、头直通、Alt-Svc（经 zlcore.quic.http3 访问 server/qpack） |
 | [http1/simd_parser.zig](../../src/protocol/http1/simd_parser.zig) | 42 | 头部边界查找门面 |
 | [tls/tls_handshake.zig](../../src/protocol/tls/tls_handshake.zig) | 19 | zlcore impl/tls re-export |
 | [tls/tls_record.zig](../../src/protocol/tls/tls_record.zig) | 16 | 同上 |
@@ -120,11 +120,11 @@
 
 | 文件 | 行数 | 状态 | 说明 |
 |------|-----|------|------|
-| [handler/static.zig](../../src/handler/static.zig) | 555 | 生产 | 静态服务：4 槽 LRU 头缓存/ETag/MIME/遍历防护（FileCache 预热已外提） |
+| [handler/static.zig](../../src/handler/static.zig) | 655 | 生产 | 静态服务：4 槽 LRU 头缓存/ETag/MIME/遍历防护（FileCache 预热已外提） |
 | [handler/static_cache.zig](../../src/handler/static_cache.zig) | 114 | 生产 | 全局 FileCache 懒加载/创建/释放与启动期 root 目录预热 |
-| [handler/proxy.zig](../../src/handler/proxy.zig) | 114 | 生产（默认关） | 门面 re-export + 路由挂载/params/captureRequestIfProxied/write502（经 http_error） |
-| [handler/proxy_types.zig](../../src/handler/proxy_types.zig) | 76 | 生产（默认关） | 上游节点/IP 族/ProxyParams 纯类型定义 |
-| [handler/proxy_dns.zig](../../src/handler/proxy_dns.zig) | 428 | 生产（默认关） | IP 字面量解析与双栈 DNS（zlstack 用户态旁路 + 内核回退） |
+| [handler/proxy.zig](../../src/handler/proxy.zig) | 145 | 生产（默认关） | 门面 re-export + 路由挂载/params/captureRequestIfProxied/write502（经 http_error） |
+| [handler/proxy_types.zig](../../src/handler/proxy_types.zig) | 86 | 生产（默认关） | 上游节点/IP 族/ProxyParams 纯类型定义与代理默认参数单一事实源 |
+| [handler/proxy_dns.zig](../../src/handler/proxy_dns.zig) | 440 | 生产（默认关） | IP 字面量解析与双栈 DNS（zlstack 用户态旁路 + 内核回退；超时与轮询间隔常量统一） |
 | [handler/proxy_upstreams.zig](../../src/handler/proxy_upstreams.zig) | 111 | 生产（默认关） | 上游表 64/host 静态池/RR 选点/beginProxy |
 | [handler/proxy_test.zig](../../src/handler/proxy_test.zig) | 326 | 测试 | 12 个代理单测（经 proxy.zig 门面调用公开 API） |
 | [filter/preflight.zig](../../src/filter/preflight.zig) | 55 | 生产 | H1/H2/H3 统一预检：防火墙 → 限流判定，响应格式由各协议保留 |
@@ -149,7 +149,7 @@
 | [utils/cache_align.zig](../../src/utils/cache_align.zig) | 16 | 缓存行对齐 |
 | [utils/ring_buffer.zig](../../src/utils/ring_buffer.zig) | 16 | zlcore ring re-export |
 
-> 分节合计（2026-12-05 快照）：1,102（根，6 文件）+ 10,668（core，53 文件）+ 1,572（pipeline，7 文件）+ 598（router，2 文件）+ 4,398（protocol，18 文件）+ 1,734（handler，7 文件）+ 1,311（filter，8 文件）+ 763（observability，4 文件）+ 284（utils，4 文件）= **22,430 行 / 109 文件**；2026-12-11 全量重测为 **23,920 行 / 114 文件**。复跑：`find src -name '*.zig' | xargs wc -l | tail -1`。
+> 分节合计（2026-12-05 快照）：1,102（根，6 文件）+ 10,668（core，53 文件）+ 1,572（pipeline，7 文件）+ 598（router，2 文件）+ 4,398（protocol，18 文件）+ 1,734（handler，7 文件）+ 1,311（filter，8 文件）+ 763（observability，4 文件）+ 284（utils，4 文件）= **22,430 行 / 109 文件**；2026-12-14 全量重测为 **24,766 行 / 114 文件**。复跑：`find src -name '*.zig' | xargs wc -l | tail -1`。
 
 ## 2. 非源码资产
 

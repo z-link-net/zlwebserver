@@ -15,6 +15,28 @@ const types = @import("proxy_types.zig");
 const IpFamily = types.IpFamily;
 const IpAddr = types.IpAddr;
 
+/// DNS 运行时参数：超时与用户态轮询间隔（启动期由 [proxy] 配置覆盖）。
+pub const DnsRuntime = struct {
+    timeout_ms: u32 = types.default_dns_timeout_ms,
+    poll_ns: u64 = std.time.ns_per_ms,
+    retry_ns: u64 = std.time.ns_per_ms / 2,
+};
+
+pub var dns_runtime: DnsRuntime = .{};
+
+/// 配置 DNS 解析超时；0 或非法值保留默认，避免把解析退化为必然超时。
+pub fn configureDnsTimeout(timeout_ms: u32) void {
+    if (timeout_ms > 0) dns_runtime.timeout_ms = timeout_ms;
+}
+
+/// 配置用户态 DNS 轮询/重试间隔（微秒，钳制到 [50, 1000000]）。
+pub fn configureDnsPacing(poll_us: u32, retry_us: u32) void {
+    const poll = @min(@max(poll_us, 50), 1_000_000); // allow-hardcoded: 校验边界
+    const retry = @min(@max(retry_us, 50), 1_000_000); // allow-hardcoded: 校验边界
+    dns_runtime.poll_ns = @as(u64, poll) * std.time.ns_per_us;
+    dns_runtime.retry_ns = @as(u64, retry) * std.time.ns_per_us;
+}
+
 /// 纯 IPv4 点分十进制字符串解析为网络序 u32
 pub fn parseIpv4(text: []const u8) ?u32 {
     var it = std.mem.splitScalar(u8, text, '.');
@@ -167,7 +189,7 @@ fn resolveDnsUserspaceSdk(host: []const u8, timeout_ms: u32) ?u32 {
     var addrs: [8][4]u8 = undefined;
     var count: usize = 0;
     var status: u32 = 0;
-    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * 1_000_000;
+    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * std.time.ns_per_ms;
     while (time_util.monotonicNowNs() < deadline_ns) {
         _ = g_sdk_resolver.fn_poll_one.?(0);
         const poll_rc = g_sdk_resolver.fn_poll.?(query, &addrs, 8, &count, &status);
@@ -185,7 +207,7 @@ fn resolveDnsUserspaceSdk(host: []const u8, timeout_ms: u32) ?u32 {
             std.log.err("resolveDnsUserspaceSdk: status={}", .{status});
             return null;
         }
-        const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = 1 * 1000 * 1000 };
+        const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(dns_runtime.poll_ns) };
         _ = std.os.linux.nanosleep(&sleep_ts, null);
     }
     std.log.err("resolveDnsUserspaceSdk: timed out, last status={}", .{status});
@@ -205,7 +227,7 @@ fn resolveDnsZlcoreNative(host: []const u8, timeout_ms: u32) ?u32 {
         swallowed.note(.close);
     };
 
-    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * 1_000_000;
+    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * std.time.ns_per_ms;
     while (time_util.monotonicNowNs() < deadline_ns) {
         _ = resolver.poll() catch |err| {
             std.log.err("resolveDnsZlcoreNative: poll err={any}", .{err});
@@ -220,7 +242,7 @@ fn resolveDnsZlcoreNative(host: []const u8, timeout_ms: u32) ?u32 {
                 return null;
             },
             .active => {
-                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = 500 * 1000 };
+                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(dns_runtime.retry_ns) };
                 _ = std.os.linux.nanosleep(&sleep_ts, null);
             },
             else => |st| {
@@ -247,7 +269,7 @@ fn resolveDnsUserspaceSdkIpv6(host: []const u8, timeout_ms: u32) ?[16]u8 {
     var addrs: [8][16]u8 = undefined;
     var count: usize = 0;
     var status: u32 = 0;
-    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * 1_000_000;
+    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * std.time.ns_per_ms;
     while (time_util.monotonicNowNs() < deadline_ns) {
         _ = g_sdk_resolver.fn_poll_one.?(0);
         const poll_rc = poll_fn(query, &addrs, 8, &count, &status);
@@ -259,7 +281,7 @@ fn resolveDnsUserspaceSdkIpv6(host: []const u8, timeout_ms: u32) ?[16]u8 {
             return null;
         }
         if (status != 0) return null;
-        const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = 1 * 1000 * 1000 };
+        const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(dns_runtime.poll_ns) };
         _ = std.os.linux.nanosleep(&sleep_ts, null);
     }
     return null;
@@ -279,7 +301,7 @@ fn resolveDnsZlcoreNativeIpv6(host: []const u8, timeout_ms: u32) ?[16]u8 {
         swallowed.note(.close);
     };
 
-    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * 1_000_000;
+    const deadline_ns = time_util.monotonicNowNs() + @as(u64, timeout_ms) * std.time.ns_per_ms;
     while (time_util.monotonicNowNs() < deadline_ns) {
         _ = resolver.poll() catch return null;
         switch (resolver.query.state) {
@@ -290,7 +312,7 @@ fn resolveDnsZlcoreNativeIpv6(host: []const u8, timeout_ms: u32) ?[16]u8 {
                 return null;
             },
             .active => {
-                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = 500 * 1000 };
+                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(dns_runtime.retry_ns) };
                 _ = std.os.linux.nanosleep(&sleep_ts, null);
             },
             else => return null,
@@ -331,7 +353,7 @@ pub fn resolveDnsIpv4(host: []const u8, port: u16) ?u32 {
     if (host.len == 0 or std.mem.indexOfScalar(u8, host, '.') == null) return null;
 
     // 优先尝试纯用户态旁路 DNS 解析（通过 zlstack-sdk 或 zlcore 用户态栈）
-    const timeout_ms: u32 = 5000;
+    const timeout_ms: u32 = dns_runtime.timeout_ms;
     if (resolveDnsUserspaceSdk(host, timeout_ms)) |ip| return ip;
     if (resolveDnsZlcoreNative(host, timeout_ms)) |ip| return ip;
 
@@ -388,7 +410,7 @@ pub fn resolveDnsIpv6(host: []const u8, port: u16) ?[16]u8 {
     }
 
     // 优先尝试纯用户态原生 AAAA 查询（通过 zlstack-sdk 或 zlcore 原生用户态适配器）
-    const timeout_ms: u32 = 5000;
+    const timeout_ms: u32 = dns_runtime.timeout_ms;
     if (resolveDnsUserspaceSdkIpv6(clean, timeout_ms)) |ip6| return ip6;
     if (resolveDnsZlcoreNativeIpv6(clean, timeout_ms)) |ip6| return ip6;
 
@@ -426,4 +448,15 @@ pub fn resolveDnsDual(host: []const u8, port: u16, prefer_ipv6: bool) ?IpAddr {
         if (resolveDnsIpv6(host, port)) |ip6| return .{ .ipv6 = ip6 };
     }
     return null;
+}
+
+test "proxy_dns: pacing intervals clamp to 50us" {
+    const saved = dns_runtime;
+    defer dns_runtime = saved;
+    configureDnsPacing(1, 2);
+    try std.testing.expectEqual(50 * std.time.ns_per_us, dns_runtime.poll_ns);
+    try std.testing.expectEqual(50 * std.time.ns_per_us, dns_runtime.retry_ns);
+    configureDnsPacing(2000, 750);
+    try std.testing.expectEqual(2000 * std.time.ns_per_us, dns_runtime.poll_ns);
+    try std.testing.expectEqual(750 * std.time.ns_per_us, dns_runtime.retry_ns);
 }

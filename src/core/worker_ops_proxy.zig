@@ -17,6 +17,7 @@ const worker_bridge = @import("worker_bridge.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_types = @import("../handler/proxy_types.zig");
 const shared = @import("shared_state.zig");
 const time_util = @import("../utils/time.zig");
 const swallowed = @import("swallowed.zig");
@@ -132,6 +133,7 @@ pub fn proxyFail502(comptime Net: type, self: anytype, id: u64, dctx: *ctx_mod.R
 
 /// 发起一次异步外联尝试；所有失败路径在内部收敛为 proxyFail502（终态保证）。
 pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: *ctx_mod.RequestContext) void {
+    dctx.proxy_node = null;
     if (comptime !@hasDecl(Net, "connectAsync")) {
         std.log.err("Proxy: 后端缺少 connectAsync，拒绝阻塞事件循环的代理路径", .{});
         self.proxyFail502(down_id, dctx);
@@ -165,7 +167,7 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         slot.used = false;
         // 同步失败（如 ECONNREFUSED 立即返回）：与异步失败同口径，标记节点并轮换
         // 下一节点；直接 502 会让多上游容灾在"同步拒绝"路径上失效。
-        if (proxy_mod.upstreamAtFor(dctx.server_ctx, idx)) |n| n.markUnhealthy();
+        if (proxy_mod.upstreamAtFor(dctx.server_ctx, idx)) |n| n.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
         dctx.proxy_tries +%= 1;
         if (dctx.proxy_tries < proxy_mod.upstreamCountFor(dctx.server_ctx) and
             proxy_mod.selectNodeFor(dctx.server_ctx, dctx.proxy_tries, dctx.proxy_start_idx) != null)
@@ -214,6 +216,13 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     };
     uctx.backend = .posix;
     uctx.role = .upstream;
+    // least_conn 计数：命中节点随上游 ctx 持有；bridge 关闭时统一 -1。
+    uctx.proxy_node = dctx.proxy_node;
+    dctx.proxy_node = null;
+    if (uctx.proxy_node) |np| {
+        const node: *proxy_types.UpstreamNode = @ptrCast(@alignCast(np));
+        _ = node.active_conns.fetchAdd(1, .monotonic);
+    }
     uctx.generation +%= 1;
     dctx.generation +%= 1;
     uctx.peer_generation = dctx.generation;
@@ -275,9 +284,11 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
             continue;
         }
         if (err_opt == null and up_opt != null) {
+            // 记录命中节点供建桥后增量 active_conns（least_conn）。
+            dctx.proxy_node = if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |n| @ptrCast(n) else null;
             self.finishProxyBridge(e.conn_id, dctx, up_opt.?) catch |err| {
                 std.log.warn("Proxy: 建桥失败 conn={}: {}", .{ e.conn_id, err });
-                if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| node.markUnhealthy();
+                if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| node.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
                 dctx.close_reason = .bridge_error;
                 self.closeConnection(e.conn_id); // P1 级联会一并关闭已注册的上游端
             };
@@ -291,7 +302,7 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
             continue;
         }
         // 真实失败：标记节点并轮换下一尝试（全灭 → startProxyConnect 内部 502 收敛）。
-        if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| node.markUnhealthy();
+        if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| node.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
         dctx.proxy_tries +%= 1;
         self.startProxyConnect(e.conn_id, dctx);
     }

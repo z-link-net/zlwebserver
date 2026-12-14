@@ -29,20 +29,29 @@ const http3_server = zlquic.http3.server;
 const guard_mod = @import("../../filter/guard.zig");
 const firewall_mod = @import("../../filter/firewall.zig");
 const preflight = @import("../../filter/preflight.zig");
+const static_mod = @import("../../handler/static.zig");
 
 /// 请求头直通缓冲（QPACK 字段 → 统一 HeaderEntry）。threadlocal：
 /// dispatch 同步消费，无跨线程竞争；容量上限外的头部截断丢弃（防御）。
-threadlocal var g_req_entries: [64]http_types.HeaderEntry = undefined;
+/// threadlocal 头缓冲容量（请求/响应）。
+const request_header_capacity = 64; // allow-hardcoded: threadlocal 头缓冲布局
+const response_header_capacity = 32;
+threadlocal var g_req_entries: [request_header_capacity]http_types.HeaderEntry = undefined;
 /// 本轮 dispatch 实际填充的条目数（测试/诊断可观测；防陈旧尾部条目误判）
 threadlocal var g_req_entry_count: usize = 0;
 
 /// 响应头缓冲：文件作用域，生命周期覆盖 engine 消费点（见头注释）。
 threadlocal var g_default_resp_headers: [2]http3_server.Header = undefined;
-threadlocal var g_custom_resp_headers: [32]http3_server.Header = undefined;
+threadlocal var g_custom_resp_headers: [response_header_capacity]http3_server.Header = undefined;
 
 /// 设置指定上下文的 Alt-Svc 通告端口（启动期由 main 依据配置调用）。
 pub fn setAltSvcPortFor(server_ctx: *server_context.ServerContext, port: u16) void {
     server_ctx.alt_svc.setPort(port);
+}
+
+/// 按端口、ma 与 persist 策略设置指定上下文的 Alt-Svc 模板。
+pub fn configureAltSvcFor(server_ctx: *server_context.ServerContext, port: u16, max_age_secs: u32, persist: bool) void {
+    server_ctx.alt_svc.configure(port, max_age_secs, persist);
 }
 
 /// 进程级兼容入口。
@@ -80,8 +89,9 @@ pub const Http3Adapter = struct {
             g_req_entries[n] = .{ .name = ":authority", .value = h3_req.authority };
             n += 1;
         }
+        const req_limit = @min(g_req_entries.len, server_ctx.h3_request_header_limit);
         for (h3_req.headers.items) |hd| {
-            if (n >= g_req_entries.len) break;
+            if (n >= req_limit) break;
             if (hd.name.len > 0 and hd.name[0] == ':') continue; // 伪头已在上方重建
             g_req_entries[n] = .{ .name = hd.name, .value = hd.value };
             n += 1;
@@ -135,7 +145,7 @@ pub const Http3Adapter = struct {
             g_default_resp_headers[1] = .{ .name = "alt-svc", .value = server_ctx.alt_svc.h3Value() };
             h3_resp.headers = g_default_resp_headers[0..2];
         } else {
-            const copy_len = @min(unified_resp.headers.len, g_custom_resp_headers.len);
+            const copy_len = @min(unified_resp.headers.len, g_custom_resp_headers.len, server_ctx.h3_response_header_limit);
             for (unified_resp.headers[0..copy_len], 0..) |hd, i| {
                 g_custom_resp_headers[i] = .{ .name = hd.name, .value = hd.value };
             }
@@ -180,6 +190,41 @@ test "adapter: Http3Adapter dispatch 404 nonexistent route" {
     try Http3Adapter.dispatch(null, &h3_req, &h3_resp, std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 404), h3_resp.status);
     try std.testing.expectEqualStrings("Not Found", h3_resp.body);
+}
+
+test "adapter: Http3Adapter static file response carries entity headers" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.css", .data = "body{}" });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.setStaticRoot(root);
+    defer {
+        static_mod.deinitFileCacheFor(sc);
+        a.destroy(sc);
+    }
+
+    var h3_req = http3_server.Request{ .method = "GET", .path = "/a.css" };
+    var h3_resp = http3_server.Response{};
+    try Http3Adapter.dispatch(@ptrCast(sc), &h3_req, &h3_resp, a);
+
+    try std.testing.expectEqual(@as(u16, 200), h3_resp.status);
+    var saw_etag = false;
+    var saw_ct = false;
+    var saw_alt_svc = false;
+    for (h3_resp.headers) |hd| {
+        if (std.ascii.eqlIgnoreCase(hd.name, "etag")) saw_etag = true;
+        if (std.ascii.eqlIgnoreCase(hd.name, "alt-svc")) saw_alt_svc = true;
+        if (std.ascii.eqlIgnoreCase(hd.name, "content-type")) {
+            saw_ct = true;
+            try std.testing.expectEqualStrings("text/css", hd.value);
+        }
+    }
+    try std.testing.expect(saw_etag and saw_ct and saw_alt_svc);
 }
 
 test "adapter: Http3Adapter request headers passed through to unified view" {

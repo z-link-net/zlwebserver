@@ -20,7 +20,7 @@ zlwebserver 是基于 **zlcore** 抽象层构建的 HTTP 服务器：网络后�
 | 反向代理 | Round-Robin 负载均衡、异步建桥、健康检查（默认 `proxy.enabled=false`） |
 | 静态文件 | FileCache 启动期 mmap 预热；POSIX 明文 H1 走 `sendfile(2)` |
 
-规模（2026-12-11）：`src/` 下 114 个 Zig 文件 / 23,920 行，顶层测试 285 个；
+规模（2026-12-14）：`src/` 下 114 个 Zig 文件 / 24,766 行，顶层测试 306 个；
 `build.zig.zon` 仅依赖 `zlcore`。
 
 ## 2. 构建

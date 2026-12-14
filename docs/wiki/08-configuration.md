@@ -13,7 +13,7 @@
 
 ## 2. 顶层字段（Config，代码默认值实测）
 
-`Config` 顶层共 **22 个字段**（含 `upstreams`、`allocator`、`owned_strings` 三个非 TOML 键）。下表列出可配置项：
+`Config` 顶层共 **28 个字段**（含 `upstreams`、`allocator`、`owned_strings` 三个非 TOML 键）。下表列出可配置项：
 
 | 键 | 类型 | 代码默认 | 仓库.toml | 说明 |
 |----|------|----------|-----------|------|
@@ -25,11 +25,30 @@
 | `quic_congestion_control` / `quic_cc` | string | cubic | — | 拥塞控制：`cubic` / `reno` / `bbr` / `bbr2` / `bbr3`，无法识别回退 `cubic` |
 | `quic_port` | u16 | 9443 | 9443 | QUIC 端口（若 HTTP/3 关闭则通告端口自动置 0，消除 Alt-Svc 头部） |
 | `dual_stack_enabled` | — | — | — | **已移除**：旧配置出现时按未知键告警（单端口双栈行为不随字段切换） |
-| `max_concurrent_streams` | u32 | 16384 | —（同默认） | QUIC 最大并发流（注释写"默认 100"与代码值 16384 不一致，以代码为准） |
+| `max_concurrent_streams` | u32 | 16384 | —（同默认） | QUIC 最大并发流 |
 | `worker_capacity` | u32 | 131072 | 32768 | 每 Worker 连接容量（传给 `TcpConnPool` 预分配） |
 | `max_conns_per_worker` | u32 | 131072 | 32768 | TOML 生效；env `ZLWEBSERVER_MAX_CONNS_PER_WORKER` 优先，实际门限取配置、worker 容量与 8192 缓冲池上限中的最小值 |
-| `max_body_bytes` | usize | 1048576 | —（同默认） | H1/H2 请求体上限（此前硬编码在 parser） |
+| `max_body_bytes` | usize | 1048576 | —（同默认） | H1/H2 请求体上限 |
+| `max_header_bytes` | usize | 16384 | —（同默认） | H1 请求行 + 头部字节上限，取值必须在 `[256, 1048576]`，超限 413；支持 SIGHUP 热加载 |
+| `static_max_age_secs` | u32 | 3600 | —（同默认） | H1 静态响应的 `Cache-Control: max-age`；SIGHUP 热加载 |
+| `alt_svc_max_age_secs` | u32 | 86400 | —（同默认） | Alt-Svc 的 `ma`（秒）；HTTP/3 关闭时不下发该头 |
+| `alt_svc_persist` | bool | true | —（同默认） | Alt-Svc 是否携带 `persist=1` |
 | `driver` | string | auto（按构建取 user-direct / kernel） | —（注释） | 后端选择：`user` / `user-direct` / `kernel`（`posix` 等价 `kernel`）；无法识别时启动 fail-closed。配置优先，未被配置时才回退旧环境变量 `ZLWEBSERVER_DRIVER` |
+
+> 静态预压缩（无需配置）：静态根下若存在与请求文件同名的 `<file>.gz` / `<file>.br` / `<file>.zst`，且客户端 `Accept-Encoding` 接受，则按 gzip→br→zstd 优先级直接发送该变体并回 `Content-Encoding` / `Vary`；运行期不做压缩，变体由运维旁路生成。
+
+### 2.1 `[quic]`（QUIC 传输参数）
+
+此前硬编码在 Worker 初始化处（`worker_ops_init.zig`），现由配置驱动；默认值与历史硬编码一致，未配置时行为不变。修改需重启。
+
+| 键 | 类型 | 默认 | 说明 |
+|----|------|------|------|
+| `idle_timeout_ms` | u64 | 10000 | 本端通告的 `max_idle_timeout`；0 = 不宣告空闲超时 |
+| `initial_rtt_ms` | u64 | 2 | RFC 9002 初始 RTT 猜测，必须 > 0 |
+| `max_ack_delay_ms` | u64 | 1 | RFC 9000 `max_ack_delay`，必须 < 2^21 |
+| `ack_frequency` | u32 | 4 | 每 N 个包确认一次，取值 1..=255 |
+| `initial_ptu` | u16 | 1472 | 初始路径 MTU，取值范围 `[1200, 1536]`（不得超过 worker 出站槽位上限） |
+| `max_ptu` | u16 | 1472 | 本端可接收的最大 UDP 载荷，必须 ≥ `initial_ptu` 且 ≤ 65527 |
 
 ## 3. `[keepalive]`
 
@@ -38,12 +57,15 @@
 | `idle_timeout_secs` | 10 | 60 | 连接空闲超时 |
 | `max_requests` | 0 | 0 | 单连接最大请求数，0=不限（旧死配置 `max_requests_per_conn` 已删除） |
 
-## 4. `[tuning]`（11 项，默认值 → toml 覆盖）
+## 4. `[tuning]`（24 项，默认值 → toml 覆盖）
 
-`control_reap_budget`(4096→8192)、`control_accept_budget`(2048→32768)、`control_outgoing_budget`(2048→8192)、`control_busy_poll_interval`(8→4)、`profile_sample_rate`(128→0)、`zero_copy_tx`(false→按 toml)、`reap_batch_size`(256→1024)、`adaptive_spin_count`(64→64)、`shm_magazine_capacity`(512)、`shm_magazine_batch_refill`(256)、`h2_max_streams`(0→沿用编译期容量)。逐项语义见 [04-线程模型与调度](04-threading-scheduling.md) §9；调优方法论见 [18-性能与容量规划](18-performance-capacity.md) §5。
+`control_reap_budget`(4096→8192)、`control_accept_budget`(2048→32768)、`control_outgoing_budget`(2048→8192)、`control_busy_poll_interval`(8→4)、`profile_sample_rate`(128→0)、`zero_copy_tx`(false→按 toml)、`reap_batch_size`(256→1024)、`adaptive_spin_count`(64→64)、`shm_magazine_capacity`(512)、`shm_magazine_batch_refill`(256)、`h2_max_streams`(0→沿用编译期容量)、`tcp_cleanup_interval_ms`(10)、`quic_cleanup_interval_ms`(1)、`h2_max_headers`(128，范围 `[16,128]`)、`h2_max_header_block_bytes`(65536，范围 `[4096,1048576]`)、`h3_max_request_headers`(64，范围 `[8,64]`)、`h3_max_response_headers`(32，范围 `[4,32]`)、`metrics_interval_ms`(1000，范围 `[100,60000]`)、`malloc_trim_every_ticks`(5，范围 `[1,1000]`)、`drain_poll_interval_ms`(100，范围 `[10,1000]`)、`drain_timeout_secs`(5，范围 `[0,3600]`；env 优先)、`idle_sleep_5us_threshold`(2048)、`idle_sleep_20us_threshold`(8192)、`idle_sleep_100us_threshold`(16384)（三者须递增，用于 Worker 空闲退避；默认不变，调整需在目标硬件复测）。逐项语义见 [04-线程模型与调度](04-threading-scheduling.md) §9；调优方法论见 [18-性能与容量规划](18-performance-capacity.md) §5。
 
 - `zero_copy_tx`：默认 **false**；仅 AF_XDP/DPDK 类后端可开启，其他后端必须保持关闭（后端无该方法时静默忽略）。
 - `h2_max_streams`：默认 0 = 沿用编译期容量（`-Dh2-max-streams`，上限 128）；非 0 时被钳制到 `[1, 编译期容量]`，同时决定 HTTP/2 SETTINGS 通告值与每连接流槽位数。
+- `h2_max_headers` / `h2_max_header_block_bytes` / `h3_max_request_headers` / `h3_max_response_headers`：运行时上限，分别作用于 HPACK 解码后的头字段数、CONTINUATION 聚合字节数与 H3 适配器头拷贝；H2 头字段数组与 H3 threadlocal 缓冲仍按编译期容量分配，配置值只可下调。
+- `metrics_interval_ms` / `malloc_trim_every_ticks` / `drain_poll_interval_ms` / `drain_timeout_secs`：后台维护线程与排空阶段节拍；`drain_timeout_secs` 可被 `ZLWEBSERVER_DRAIN_TIMEOUT_SECS` 覆盖。
+- 静态头缓存的内联阈值、键长与槽数是**编译期布局**，用 `-Dstatic-inline-max-bytes`（默认 4096）、`-Dstatic-cache-key-max`（默认 256）、`-Dstatic-cache-slots`（默认 4）配置；运行时无法改变定长数组。
 
 ## 5. `[tls]`（TlsConfig）
 
@@ -80,16 +102,64 @@
 | `bridge_idle_timeout_ms` | 300000 | 已建桥长连接空闲上限（WS 友好） |
 | `max_buffered_request` | 131072 | 请求字节缓存上限，超限 fail-closed |
 | `health_check_interval_ms` | 5000 | 主动健康检查间隔 |
+| `dns_timeout_ms` | 5000 | 上游域名 DNS 解析超时，取值 `[1, 60000]`；同时作用于健康检查与上游注册 |
+| `max_upstreams` | 64 | 上游节点表运行时上限，取值 `[1, 64]`；超出部分注册失败并告警 |
+| `unhealthy_after` | 3 | 连续失败达到该次数后标记节点不健康，取值 `[1, 100]` |
+| `dns_poll_interval_us` | 1000 | 用户态 DNS 轮询间隔（微秒），取值 `[50, 1000000]` |
+| `dns_retry_interval_us` | 500 | 用户态 DNS 无结果重试间隔（微秒），取值 `[50, 1000000]` |
+| `lb` | `round_robin` | 负载均衡策略：`round_robin`（按节点 `weight` 加权轮询）/ `least_conn`（最少活跃桥接，计数建桥 +1、关闭 -1）/ `ip_hash`（同客户端 IP 固定落点，未知对端退回轮询） |
 
-`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80），上限 64 节点；**热加载不支持，变更需重启**（V1 决策）。
+`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80），可选 `weight = N`（≥1，须写在对应 `node` 之后，`round_robin` 时生效）；运行时上限由 `max_upstreams` 控制（编译期容量 64）；**热加载不支持，变更需重启**（V1 决策）。
+
+### 6.1 `[[redirects]]`（静态重定向，P1 指令化）
+
+按前缀（段边界，最长匹配）返回 3xx，优先于代理/静态回退。键：`from`（必填，`/` 开头的路径前缀）、`to`（必填，目标基址）、`status`（可选，`301/302/303/307/308`，默认 `302`）。`to`/`status` 须写在对应 `from` 之后（每个 `[[redirects]]` 表内）。运行期 H1 与 H2/H3 一致；**热加载不支持，变更需重启**。
+
+```toml
+[[redirects]]
+from = "/old"
+to = "/new"
+status = 308
+```
+
+### 6.2 `[[headers]]`（静态响应头注入，P1 指令化）
+
+按前缀（段边界；空前缀 `match = ""` 表示全站）为**静态资源响应**追加响应头。键：`match`（空前缀或 `/` 开头，须先出现）、`name`、`value`。`name`/`value` 禁止 CR/LF（防注入），非法 name 该条跳过。仅静态响应（200/206/304/416）生效，内置路由/代理不适用；H1 与 H2/H3 一致；**重启生效**。
+
+```toml
+[[headers]]
+match = "/assets"
+name = "Cache-Control"
+value = "public, max-age=31536000, immutable"
+```
+
+### 6.3 `[[rewrites]]`（路径重写，P1 指令化）
+
+静态查找前把前缀 `from` 替换为 `to`（段边界、最长匹配；保留查询串）。键：`from`（`/` 开头、非 `/` 结尾，须先出现）、`to`（`/` 开头）。仅影响**静态资源解析与静态响应头匹配**；代理路径仍转发原始请求字节。H1 与 H2/H3 一致；**重启生效**。
+
+```toml
+[[rewrites]]
+from = "/assets"
+to = "/static"
+```
+
+### 6.4 `[[sites]]`（多站点静态根目录，P2）
+
+按请求 Host（H1 `Host`，H2/H3 `:authority`）选择静态根目录，未命中回退顶层 `static_root`。键：`host`（须先出现；匹配忽略大小写并剥离端口，IPv6 保留方括号）、`root`。仅影响静态资源解析；代理前缀/证书按站点区分留待后续。**重启生效**。
+
+```toml
+[[sites]]
+host = "a.example"
+root = "/srv/site-a"
+```
 
 ## 7. `[guard]`（令牌桶限流，默认关）
 
-`enabled`(false)、`rate`(0，req/s)、`burst`(0，取 rate)、`per_ip_rate`(0，0=关 per-IP 维度)、`per_ip_burst`(0)。算法与接线见 [09-过滤器与安全](09-filters-security.md)。
+`enabled`(false)、`rate`(0，req/s)、`burst`(0，取 rate)、`per_ip_rate`(0，0=关 per-IP 维度)、`per_ip_burst`(0)、`per_ip_slots`(4096，2 的幂，范围 `[64,4096]`)、`per_ip_probe`(16，范围 `[1,128]`)。算法与接线见 [09-过滤器与安全](09-filters-security.md)。`per_ip_slots` 变更会清空既有 per-IP 桶状态。
 
 ## 8. `[firewall]`（L3/L4 黑名单，默认关）
 
-`enabled`(false)、`blacklist`（逗号分隔 IPv4 字符串，上限 1024 条）、`unknown_peer`（`"allow"`，可选 `"reject"`）。黑名单只匹配已知 IPv4；`peer_known=false`（包括当前 zlstack 后端及无法表示为 IPv4 的来源）默认放行。设置 `unknown_peer="reject"` 后，这些来源返回 403，可能覆盖 zlstack 后端全部请求及 IPv6 请求；`enabled=false` 时策略不生效。非法策略值会使加载失败。示例：
+`enabled`(false)、`blacklist`（逗号分隔 IPv4 字符串）、`unknown_peer`（`"allow"`，可选 `"reject"`）、`max_entries`（1024，运行时上限 `[1,1024]`）。黑名单只匹配已知 IPv4；`peer_known=false`（包括当前 zlstack 后端及无法表示为 IPv4 的来源）默认放行。设置 `unknown_peer="reject"` 后，这些来源返回 403，可能覆盖 zlstack 后端全部请求及 IPv6 请求；`enabled=false` 时策略不生效。非法策略值会使加载失败。示例：
 
 ```toml
 [firewall]
@@ -100,18 +170,24 @@ unknown_peer = "reject"
 
 ## 9. `[logging]`、`[access_log]` 与 `[metrics]`
 
-- `[logging]` 未被识别：启动时告警 `unknown section [logging] ignored`，其下键值全部忽略（不会误落到顶层解析）。实际日志级别由编译期 `std_options.log_level = .warn`（main.zig `std_options`，P1-fix：保留 warn/err、消除 info/debug）决定。
-- `[access_log] enabled`（默认 `false`）：启动时注入运行时开关；`[access_log].path` 指定日志绝对路径（默认 `/tmp/zlwebserver_access.log`，0644、`O_NOFOLLOW`），修改需重启。等价环境变量 `ZLWEBSERVER_ACCESS_LOG=true` 与 `ZLWEBSERVER_ACCESS_LOG_PATH`。
+- `[logging] level`（默认 `warn`）：运行期日志级别过滤，取值 `error`/`warn`/`info`；编译期上限为 `info`（`debug`/`trace` 未编入，会被钳制为 `info` 并告警）。启动与 SIGHUP 热加载均经 `core/log_level.zig` 立即生效。其余 `[logging]` 键忽略并告警。
+- `[access_log] enabled`（默认 `false`）：启动时注入运行时开关；`[access_log].path` 指定日志绝对路径（默认 `/tmp/zlwebserver_access.log`，0644、`O_NOFOLLOW`）。SIGHUP 会关闭并重开文件，可用于日志轮转（rename 后 reload）。等价环境变量 `ZLWEBSERVER_ACCESS_LOG=true` 与 `ZLWEBSERVER_ACCESS_LOG_PATH`。
+- `[access_log]` 内置轮转：`max_size_bytes`（0=不按大小轮转，默认 0）、`keep_files`（保留 `path.1..path.N`，默认 5）、`max_age_secs`（轮转文件按 mtime 清理，0=不清理）。写入时超过 `max_size_bytes` 触发滚动，均在写锁内完成，支持 SIGHUP 热加载。
 - `[metrics].proc_dir`（默认 `""`）：proc 快照目录（`metrics`、`timeout`、`app_stage`）。优先级为 **TOML `[metrics].proc_dir` > `ZLWEBSERVER_RUN_DIR` > 按后端默认目录**（zlstack 构建 `/var/run/zlstack`，否则 `/var/run/zlwebserver`）；空值即走后续回退。
+- `[metrics]` Prometheus 端点（默认关闭）：`http_enabled`(false) 在主 H1 监听上以 `http_path`（默认 `/metrics`）返回 Prometheus 文本（`zlwebserver_*`）。`allowlist` 为逗号分隔 IPv4：**空 = 允许任意已知对端**，未知对端一律 403；非空仅允许所列 IP（其余 403）。`allow_unknown_peer`(false) 决定无 IPv4 身份（`peer_known=false`，如部分 posix/zlstack 后端）的对端是否放行；默认拒绝，需本地/无身份后端访问时显式置 true。仅 H1；独立监听为后续项。启动与 SIGHUP 热加载均生效。
 
 ```toml
 [metrics]
 proc_dir = "/var/run/zlwebserver"
+http_enabled = true
+http_path = "/metrics"
+allowlist = "127.0.0.1,10.0.0.5"
+allow_unknown_peer = false
 ```
 
 ## 10. 环境变量覆盖（实测 grep 汇总）
 
-共 34 个 `ZLWEBSERVER_*` 名字（含 `ZLWEBSERVER_CONFIG` / `ZLWEBSERVER_CONFIG_FILE` 两个定位项）。
+共 62 个 `ZLWEBSERVER_*` 名字（含 `ZLWEBSERVER_CONFIG` / `ZLWEBSERVER_CONFIG_FILE` 两个定位项）。
 
 | 变量 | 作用点 | 默认 |
 |------|--------|------|
@@ -129,11 +205,24 @@ proc_dir = "/var/run/zlwebserver"
 | `ZLWEBSERVER_MAX_RUNTIME_SECS` | 运行时长上限（0=不限，压测护栏） | 0 |
 | `ZLWEBSERVER_BIND_DELAY_MS` | 监听前延迟（联调窗口） | 0 |
 | `ZLWEBSERVER_HANDOFF_OLD_PID` | 滚动升级连接接管 | — |
-| `ZLWEBSERVER_CLEANUP_INTERVAL_SECS` | 历史字段已移除；设置时启动告警一次（清理节拍固定 10ms） | 忽略 |
+| `ZLWEBSERVER_CLEANUP_INTERVAL_SECS` | 历史字段已废弃；设置时启动告警一次 | 改用 `[tuning].tcp_cleanup_interval_ms` / `ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS` |
 | `ZLWEBSERVER_ACCESS_LOG` / `ZLWEBSERVER_ACCESS_LOG_PATH` | 访问日志开关/路径（同 `[access_log]`） | `false` / `/tmp/zlwebserver_access.log` |
 | `ZLWEBSERVER_ENABLE_TLS` / `ZLWEBSERVER_TLS_CERT_FILE` / `ZLWEBSERVER_TLS_KEY_FILE` | TLS 开关与证书路径 | cfg.tls |
 | `ZLWEBSERVER_IDLE_TIMEOUT_SECS` / `ZLWEBSERVER_KEEPALIVE_TIMEOUT_SECS` | 空闲/KA 超时 | cfg.keepalive |
 | `ZLWEBSERVER_KEEPALIVE_MAX_REQUESTS` | 单连接请求上限 | cfg.keepalive |
+| `ZLWEBSERVER_MAX_HEADER_BYTES` | H1 请求行 + 头部字节上限 | 16384 |
+| `ZLWEBSERVER_STATIC_MAX_AGE_SECS` | H1 静态响应 Cache-Control max-age | 3600 |
+| `ZLWEBSERVER_ALT_SVC_MAX_AGE_SECS` / `ZLWEBSERVER_ALT_SVC_PERSIST` | Alt-Svc `ma` / `persist` | 86400 / true |
+| `ZLWEBSERVER_DNS_TIMEOUT_MS` | 上游域名解析超时（同 `[proxy].dns_timeout_ms`） | 5000 |
+| `ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS` / `ZLWEBSERVER_QUIC_CLEANUP_INTERVAL_MS` | TCP/QUIC 清理节拍（同 `[tuning]`） | 10 / 1 |
+| `ZLWEBSERVER_QUIC_IDLE_TIMEOUT_MS` / `ZLWEBSERVER_QUIC_INITIAL_RTT_MS` / `ZLWEBSERVER_QUIC_MAX_ACK_DELAY_MS` / `ZLWEBSERVER_QUIC_ACK_FREQUENCY` / `ZLWEBSERVER_QUIC_INITIAL_PTU` / `ZLWEBSERVER_QUIC_MAX_PTU` | `[quic]` 传输参数 | 同 `[quic]` 表 |
+| `ZLWEBSERVER_PROXY_MAX_UPSTREAMS` / `ZLWEBSERVER_PROXY_UNHEALTHY_AFTER` | 上游表上限 / 不健康阈值 | 64 / 3 |
+| `ZLWEBSERVER_PROXY_DNS_POLL_INTERVAL_US` / `ZLWEBSERVER_PROXY_DNS_RETRY_INTERVAL_US` | 用户态 DNS 轮询/重试间隔 | 1000 / 500 |
+| `ZLWEBSERVER_GUARD_PER_IP_SLOTS` / `ZLWEBSERVER_GUARD_PER_IP_PROBE` | per-IP 桶槽数 / 探测上限 | 4096 / 16 |
+| `ZLWEBSERVER_FIREWALL_MAX_ENTRIES` | 黑名单运行时容量 | 1024 |
+| `ZLWEBSERVER_H2_MAX_HEADERS` / `ZLWEBSERVER_H2_MAX_HEADER_BLOCK_BYTES` | H2 头字段数 / 头块字节上限 | 128 / 65536 |
+| `ZLWEBSERVER_H3_MAX_REQUEST_HEADERS` / `ZLWEBSERVER_H3_MAX_RESPONSE_HEADERS` | H3 请求/响应头条目上限 | 64 / 32 |
+| `ZLWEBSERVER_METRICS_INTERVAL_MS` / `ZLWEBSERVER_MALLOC_TRIM_TICKS` / `ZLWEBSERVER_DRAIN_POLL_INTERVAL_MS` | 维护线程与排空节拍 | 1000 / 5 / 100 |
 | `ZLWEBSERVER_TOTAL_CPUS` | 绑核 CPU 数上限 | 进程 affinity 掩码 |
 | `ZWSPROXY_DIAG` | 存在即开启：每秒转储桥接态连接诊断 | 关 |
 
@@ -145,11 +234,18 @@ proc_dir = "/var/run/zlwebserver"
 
 | 项 | 热加载 | 依据 |
 |----|--------|------|
-| `[guard]` 全部 | ✅ | 主循环重放 `guard.configure`（main_lifecycle.zig `applyHotReload`） |
-| `[firewall]`（含 `unknown_peer`） | ✅ | 主循环调用 `firewall.configure`，读写同步保护热更新 |
+| `[guard]` 全部（含 `per_ip_slots`/`per_ip_probe`） | ✅ | 主循环重放 `guard.configurePerIpLimits`/`configure`（main_lifecycle.zig `applyHotReload`） |
+| `[firewall]`（含 `unknown_peer`/`max_entries`） | ✅ | 主循环调用 `setMaxEntries`/`configure`，读写同步保护热更新 |
 | `max_body_bytes` | ✅ | main_lifecycle.zig `applyHotReload` |
-| `[tuning]` / `[keepalive]` / `[tls]` / `[access_log]` / 端口 / workers / 容量 | ❌ 需重启 | reload 重放列表未包含 |
-| `static_root` / `[[upstreams]]` / `[proxy]` | ❌ 需重启 | V1 决策（头注释明示） |
+| `max_header_bytes` | ✅ | main_lifecycle.zig `applyHotReload` |
+| `static_max_age_secs` / `alt_svc_*` | ✅ | `runtime_tuning.apply` 重写 `ServerContext` 与 Alt-Svc 模板，后续响应生效 |
+| `[tuning]` 的 `h2_max_headers` / `h2_max_header_block_bytes` / `h3_max_*` / `h2_max_streams` | ✅ | 同上；`h2_max_streams` 只影响新连接 SETTINGS |
+| `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、DNS 超时与轮询间隔 | ✅ | `runtime_tuning.apply` 更新 `ProxyParams` 与 DNS 运行参数 |
+| `[quic]` 传输参数 | ❌ 需重启 | Worker 初始化时注入 QUIC 引擎 |
+| `[tuning]` 的 metrics/trim/drain 节拍、`drain_timeout_secs`、`idle_sleep_*` 退避阈值 | ✅ | 维护线程每轮读取原子字段；drain 节拍/超时读取 `ServerContext`；退避阈值经 `worker_wait` 原子热更新 |
+| `[access_log]` | ✅ | `access_log.configureFor` 关闭并重开文件（支持轮转） |
+| `[keepalive]` / `[tls]` 证书 / 端口 / workers / 容量 / `path_prefix` / `[[upstreams]]` / `[[redirects]]` / `[[headers]]` / `[[rewrites]]` / `[[sites]]` / `[proxy].lb` | ❌ 需重启 | reload 重放列表未包含；TLS 证书暂无安全的热替换路径 |
+| `static_root` / `[[upstreams]]` / `path_prefix` / `max_upstreams` | ❌ 需重启 | 表结构与路由在 Worker 装配期快照（V1 决策） |
 
 ## 12. 配置有效性审计（消费点实测）
 
@@ -166,24 +262,29 @@ done
 |------|--------|------|
 | `port` / `workers` | main_boot.zig `startListeners` / `resolveWorkerCount` | ✅ |
 | `static_root` | main_boot.zig `wireStaticServing` 的 `setStaticRoot` | ✅ |
-| `quic_port` | Alt-Svc 重渲染（main_boot.zig `wireBodyAndAltSvc` / main_lifecycle.zig `applyHotReload`）与 Worker init | ✅ |
+| `quic_port` | Alt-Svc 重渲染（`runtime_tuning.apply`，启动与热加载共用）与 Worker init | ✅ |
 | `max_concurrent_streams` | Worker init → QUIC 引擎 | ✅ |
 | `worker_capacity` | `TcpConnPool.init(capacity)` | ✅ |
 | `max_conns_per_worker` | Worker 接受连接门限 | TOML 生效；env 优先，并受 worker 容量与缓冲池上限限制 |
 | `enable_http3` | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) `initHttp3Resources`（`build_options.http3` 与配置双重门控） | ✅（需 `-Dhttp3=true` 构建） |
 | `dual_stack_enabled` | —（键已移除） | ❌ 已移除；旧键按未知键告警 |
-| `[access_log] enabled` | main 启动 `access_log.configure` | ✅（默认 false，需重启） |
-| `max_body_bytes` | `parser_gen.max_body_bytes`（main_boot.zig `wireBodyAndAltSvc` / main_lifecycle.zig `applyHotReload`） | ✅ |
+| `[access_log]` enabled / path / max_size_bytes / keep_files / max_age_secs | main 启动与 `applyHotReload` 的 `access_log.configureFor`/`configureRotationFor` | ✅（SIGHUP 重开文件 + 轮转参数热加载） |
+| `max_body_bytes` | `parser_gen.max_body_bytes`（`runtime_tuning.apply`，启动与热加载共用） | ✅ |
+| `max_header_bytes` | `parser_gen.max_header_bytes`（`runtime_tuning.apply`，启动与热加载共用） | ✅ |
+| `static_max_age_secs` | `runtime_tuning.apply` → `server_context.setStaticCacheMaxAgeSecs` → `static.zig` 头部构造 | ✅（含热加载） |
+| `alt_svc_max_age_secs` / `alt_svc_persist` | `router_gen.configureAltSvcFor` / H3 `adapter.configureAltSvcFor`（启动与热加载共用 `runtime_tuning.apply`） | ✅（含热加载） |
+| `[quic]` 6 键 | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) `initHttp3Resources` → `QuicConfig`；`initial_ptu` 受 worker `QUIC_TX_MTU` 上限约束 | ✅（需重启） |
 | `[keepalive]` 两项 | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | ✅ |
-| `[tuning]` 全部 | `decouple_state.applyTuning`（main_boot.zig `wireTuning`，**仅 decouple 模式**）+ pipeline 采样率 + `setZeroCopyTx` | ✅（user 模式）；`h2_max_streams` 例外，由 main_boot.zig 直接写入 `server_ctx`，各后端生效 |
+| `[tuning]` 全部 | `decouple_state.applyTuning`（main_boot.zig `wireTuning`，**仅 decouple 模式**）+ pipeline 采样率 + `setZeroCopyTx`；`h2_max_streams`/`h2_max_headers`/`h2_max_header_block_bytes`/`h3_max_*` 经 `runtime_tuning.apply` 写入 `server_ctx`（含热加载）；`metrics_interval_ms`/`malloc_trim_every_ticks`/`drain_poll_interval_ms`/`drain_timeout_secs` 经原子字段与 `ServerContext` 热加载 | ✅（含热加载） |
 | `[metrics].proc_dir` | main_lifecycle.zig `resolveRunDir`（高于 `ZLWEBSERVER_RUN_DIR`） | ✅（默认空，走回退） |
+| `[metrics].http_enabled` / `http_path` / `allowlist` | main_lifecycle.zig `metrics.configureHttp`（启动 + SIGHUP） | ✅（含热加载；H1） |
 | `[tls]` 的 `enabled` / `port` / `cipher_suite` | main_boot.zig `initTlsEngine`（setup 参数） | ✅ |
 | `[tls]` 的 `cert_file` / `key_file` / `ocsp_file` | `TlsEngine.setup` → `quic_credentials.createWithOcsp`；握手使用 `credentials.cert_entries`/`ocsp_response` | ✅（EC 链 ≤7600B，ML-DSA 叶+CA 链 ≤12000B；`ocsp_file` 可选，DER staple） |
 | `[tls]` 的 `min_version` / `prefer_hardware_offload` | —（键已移除） | ❌ 已移除；旧键按未知键告警 |
-| `[proxy]` 6 键 / `[[upstreams]]` | `proxy.params()`、main 启动快照 | ✅ |
+| `[proxy]` 12 键 / `[[upstreams]]` (含 `weight`) | `runtime_tuning.apply` → `ProxyParams`/DNS pacing（含热加载）；`max_upstreams`/`path_prefix`/`[[upstreams]]` 启动快照 | ✅（运行参数热加载；表结构需重启） |
 | `[guard]` / `[firewall]` | main_boot.zig `wireFilters`、main_lifecycle.zig `applyHotReload` | ✅（含热加载） |
-| `[logging] level` | —（未识别段落，告警并整体忽略） | ❌ 编译期固定 `.warn` |
-| `driver` 键 | —（未识别顶层键，告警） | ❌ 仅注释参考 |
+| `[logging] level` | `runtime_tuning.apply` → `core/log_level.set`（`main.zig` filterLog 读取） | ✅（启动 + SIGHUP 热加载；编译期上限 info） |
+| `driver` 键 | config_parse.zig `setDriver` → main_env.zig `resolveDriver` | ✅（配置优先，`ZLWEBSERVER_DRIVER` 仅兜底） |
 
 关键含义：
 
@@ -191,6 +292,7 @@ done
 2. HTTP/3 需 `-Dhttp3=true` 构建且 `enable_http3=true`（TOML/env）才初始化数据面；两者缺一都不会启用。
 3. `[tuning]` 的 `control_*`、`reap_batch_size`、`adaptive_spin_count` 仅在 `ZLWEBSERVER_DRIVER=user`（decoupled）下生效；posix / user-direct 走各自驱动参数。
 4. TLS/QUIC 证书由 `[tls].cert_file` / `key_file` 经 `quic_credentials.create` 加载并在握手中使用；文件不存在/不可读会被 `validate()` 阻断，EC 链 >7600B 或 ML-DSA 链 >12000B 会拒绝启动。验证方式为 `openssl s_client`（ML-DSA 需纯 Zig 客户端）。
+5. 静态头缓存布局是编译期容量：`-Dstatic-inline-max-bytes` / `-Dstatic-cache-key-max` / `-Dstatic-cache-slots`，默认 4096 / 256 / 4；也可用 `allow-hardcoded` 之外的构建参数整体重建。
 
 ## 相关页面
 

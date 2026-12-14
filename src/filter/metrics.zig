@@ -190,6 +190,170 @@ pub const MetricsFilter = struct {
     }
 };
 
+// ============================================================================
+// Prometheus 文本端点（[metrics].http_enabled / http_path / allowlist）
+// ============================================================================
+
+const max_allow = 16;
+var g_http_enabled = std.atomic.Value(bool).init(false);
+var g_http_path: [128]u8 = undefined;
+var g_http_path_len = std.atomic.Value(usize).init(0);
+var g_allow: [max_allow]u32 = undefined;
+var g_allow_n = std.atomic.Value(usize).init(0);
+var g_allow_unknown = std.atomic.Value(bool).init(false);
+
+fn parseIpv4(s: []const u8) ?u32 {
+    var parts: [4]u32 = undefined;
+    var n: usize = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= s.len) : (i += 1) {
+        if (i == s.len or s[i] == '.') {
+            if (n >= 4) return null;
+            const seg = s[start..i];
+            if (seg.len == 0) return null;
+            const v = std.fmt.parseUnsigned(u32, seg, 10) catch return null;
+            if (v > 255) return null;
+            parts[n] = v;
+            n += 1;
+            start = i + 1;
+        }
+    }
+    if (n != 4) return null;
+    // 与 RequestContext.peer_ip4 / firewall.parseIp4 同字节序（sockaddr_in.addr 原生序）。
+    const b = [4]u8{ @intCast(parts[0]), @intCast(parts[1]), @intCast(parts[2]), @intCast(parts[3]) };
+    return std.mem.readInt(u32, &b, .little);
+}
+
+/// 配置 Prometheus 端点（启动与 SIGHUP 热加载）；allowlist 为逗号分隔 IPv4。
+pub fn configureHttp(enabled: bool, path: []const u8, allowlist: []const u8, allow_unknown: bool) void {
+    const use_path = if (path.len > 0 and path[0] == '/' and path.len <= g_http_path.len) path else "/metrics";
+    @memcpy(g_http_path[0..use_path.len], use_path);
+
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, allowlist, ',');
+    while (it.next()) |raw| {
+        const tok = std.mem.trim(u8, raw, " \t");
+        if (tok.len == 0) continue;
+        if (parseIpv4(tok)) |ip| {
+            if (n < max_allow) {
+                g_allow[n] = ip;
+                n += 1;
+            }
+        } else {
+            std.log.warn("metrics: invalid allowlist entry {s}, ignored", .{tok});
+        }
+    }
+    g_allow_n.store(n, .monotonic);
+    g_allow_unknown.store(allow_unknown, .monotonic);
+    g_http_path_len.store(use_path.len, .monotonic);
+    g_http_enabled.store(enabled, .monotonic);
+}
+
+fn peerAllowed(ctx: *ctx_mod.RequestContext) bool {
+    if (!ctx.peer_known) return g_allow_unknown.load(.monotonic);
+    const n = g_allow_n.load(.monotonic);
+    if (n == 0) return true;
+    for (g_allow[0..n]) |a| {
+        if (a == ctx.peer_ip4) return true;
+    }
+    return false;
+}
+
+fn renderPrometheus(buf: []u8) ?[]const u8 {
+    const stats = shared.global_state.getSnapshot();
+    const lc = shared.global_state.lifecycleSnapshot();
+    return std.fmt.bufPrint(
+        buf,
+        "# HELP zlwebserver_active_connections Current active connections\n" ++
+            "# TYPE zlwebserver_active_connections gauge\n" ++
+            "zlwebserver_active_connections {d}\n" ++
+            "# HELP zlwebserver_total_requests Total HTTP requests\n" ++
+            "# TYPE zlwebserver_total_requests counter\n" ++
+            "zlwebserver_total_requests {d}\n" ++
+            "# HELP zlwebserver_rx_bytes_total Total bytes received\n" ++
+            "# TYPE zlwebserver_rx_bytes_total counter\n" ++
+            "zlwebserver_rx_bytes_total {d}\n" ++
+            "# HELP zlwebserver_tx_bytes_total Total bytes sent\n" ++
+            "# TYPE zlwebserver_tx_bytes_total counter\n" ++
+            "zlwebserver_tx_bytes_total {d}\n" ++
+            "# HELP zlwebserver_connections_created_total Total connections created\n" ++
+            "# TYPE zlwebserver_connections_created_total counter\n" ++
+            "zlwebserver_connections_created_total {d}\n" ++
+            "# HELP zlwebserver_connections_destroyed_total Total connections destroyed\n" ++
+            "# TYPE zlwebserver_connections_destroyed_total counter\n" ++
+            "zlwebserver_connections_destroyed_total {d}\n" ++
+            "# HELP zlwebserver_responses_total Total responses completed\n" ++
+            "# TYPE zlwebserver_responses_total counter\n" ++
+            "zlwebserver_responses_total {d}\n" ++
+            "# HELP zlwebserver_errors_total Total completion errors\n" ++
+            "# TYPE zlwebserver_errors_total counter\n" ++
+            "zlwebserver_errors_total {d}\n",
+        .{
+            stats.active,
+            stats.total,
+            stats.rx,
+            stats.tx,
+            shared.global_state.connections_created.load(.monotonic),
+            shared.global_state.connections_destroyed.load(.monotonic),
+            lc.response_complete,
+            lc.completion_err,
+        },
+    ) catch null;
+}
+
+fn writeStatus(ctx: *ctx_mod.RequestContext, code: u16) void {
+    const reason: []const u8 = if (code == 403) "Forbidden" else "Internal Server Error";
+    var b: [128]u8 = undefined;
+    const t = std.fmt.bufPrint(&b, "HTTP/1.1 {d} {s}\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n", .{
+        code, reason, if (ctx.keep_alive) "keep-alive" else "close",
+    }) catch return;
+    if (t.len > ctx.tx_buffer.len) {
+        ctx.tx_len = 0;
+        return;
+    }
+    @memcpy(ctx.tx_buffer[0..t.len], t);
+    ctx.tx_len = t.len;
+}
+
+fn writeText(ctx: *ctx_mod.RequestContext, body: []const u8) void {
+    var hb: [256]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hb, "HTTP/1.1 200 OK\r\n" ++
+        "Content-Type: text/plain; version=0.0.4\r\n" ++
+        "Content-Length: {d}\r\nConnection: {s}\r\n\r\n", .{
+        body.len, if (ctx.keep_alive) "keep-alive" else "close",
+    }) catch {
+        writeStatus(ctx, 500);
+        return;
+    };
+    if (hdr.len + body.len > ctx.tx_buffer.len) {
+        writeStatus(ctx, 500);
+        return;
+    }
+    @memcpy(ctx.tx_buffer[0..hdr.len], hdr);
+    @memcpy(ctx.tx_buffer[hdr.len .. hdr.len + body.len], body);
+    ctx.tx_len = hdr.len + body.len;
+}
+
+/// 若本次请求命中已启用的 Prometheus 端点则写出并返回 true。
+pub fn handleHttp(ctx: *ctx_mod.RequestContext) bool {
+    if (!g_http_enabled.load(.monotonic)) return false;
+    const plen = g_http_path_len.load(.monotonic);
+    const raw = if (std.mem.indexOfScalar(u8, ctx.path, '?')) |q| ctx.path[0..q] else ctx.path;
+    if (!std.mem.eql(u8, raw, g_http_path[0..plen])) return false;
+    if (!peerAllowed(ctx)) {
+        writeStatus(ctx, 403);
+        return true;
+    }
+    var body_buf: [2048]u8 = undefined; // allow-hardcoded: Prometheus 文本栈上限
+    const body = renderPrometheus(&body_buf) orelse {
+        writeStatus(ctx, 500);
+        return true;
+    };
+    writeText(ctx, body);
+    return true;
+}
+
 test "metrics: MetricsFilter preHandle and postHandle count requests and bytes" {
     const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     var rx_buf: [128]u8 = undefined;
@@ -215,4 +379,61 @@ test "metrics: MetricsFilter preHandle and postHandle count requests and bytes" 
     try std.testing.expectEqual(req_before + 1, shared.global_state.total_requests.load(.monotonic));
     try std.testing.expectEqual(rx_before + 42, shared.global_state.rx_bytes.load(.monotonic));
     try std.testing.expectEqual(tx_before + 120, shared.global_state.tx_bytes.load(.monotonic));
+}
+
+test "metrics: Prometheus endpoint gated by enable and allowlist" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [16]u8 = undefined;
+    var tx_buf: [2048]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 1,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+        .peer_known = true,
+        .peer_ip4 = std.mem.readInt(u32, &[4]u8{ 127, 0, 0, 1 }, .little),
+    };
+    defer ctx.deinit();
+    ctx.path = "/metrics";
+
+    configureHttp(true, "/metrics", "127.0.0.1", false);
+    defer configureHttp(false, "/metrics", "", false);
+    try std.testing.expect(handleHttp(&ctx));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "zlwebserver_total_requests") != null);
+
+    // 非白名单 IP → 403
+    var denied = ctx;
+    denied.tx_len = 0;
+    denied.peer_ip4 = std.mem.readInt(u32, &[4]u8{ 8, 8, 8, 8 }, .little);
+    try std.testing.expect(handleHttp(&denied));
+    try std.testing.expect(std.mem.indexOf(u8, denied.tx_buffer[0..denied.tx_len], "403") != null);
+
+    // 关闭后不接管
+    configureHttp(false, "/metrics", "", false);
+    try std.testing.expect(!handleHttp(&ctx));
+}
+
+test "metrics: unknown peer gated by allow_unknown_peer" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [16]u8 = undefined;
+    var tx_buf: [2048]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 2,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+        .peer_known = false,
+    };
+    defer ctx.deinit();
+    ctx.path = "/metrics";
+
+    configureHttp(true, "/metrics", "", false);
+    try std.testing.expect(handleHttp(&ctx));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "403") != null);
+
+    configureHttp(true, "/metrics", "", true);
+    defer configureHttp(false, "/metrics", "", false);
+    ctx.tx_len = 0;
+    try std.testing.expect(handleHttp(&ctx));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "200 OK") != null);
 }

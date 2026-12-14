@@ -10,9 +10,10 @@ const std = @import("std");
 const ctx_mod = @import("../pipeline/context.zig");
 const shared = @import("shared_state.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_types = @import("../handler/proxy_types.zig");
 
-/// 已建桥（peer_id 绑定）下游长连接的空闲上限，默认 300s；P3 接入配置化。
-pub const bridge_idle_ns_default: i128 = 300 * std.time.ns_per_s;
+/// 已建桥（peer_id 绑定）下游长连接的空闲上限；由 [proxy].bridge_idle_timeout_ms 覆盖。
+pub const bridge_idle_ns_default: i128 = proxy_types.default_bridge_idle_ns;
 
 /// 有效 idle 上限：upstream 外联端默认永不超时（返回 null，生命周期跟随下游桥），
 /// 但若为无连接数据报（UDP / Unix Dgram，无 FIN/EOF），则应用 bridge_idle_ns 回收句柄；

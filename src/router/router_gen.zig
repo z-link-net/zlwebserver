@@ -3,7 +3,14 @@ const std = @import("std");
 const config_types = @import("../core/config_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const static_mod = @import("../handler/static.zig");
+const static_meta = @import("../handler/static_meta.zig");
+const redirects_mod = @import("../handler/redirects.zig");
+const response_headers = @import("../handler/response_headers.zig");
+const rewrites_mod = @import("../handler/rewrites.zig");
+const metrics_mod = @import("../filter/metrics.zig");
+const sites_mod = @import("../handler/sites.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const http_error = @import("../core/http_error.zig");
 const server_context = @import("../core/server_context.zig");
 
 /// C 层 Comptime 特化：Wyhash 编译期静态路由匹配
@@ -51,6 +58,11 @@ pub fn setAltSvcPortFor(server_ctx: *server_context.ServerContext, port: u16) vo
     server_ctx.alt_svc.setPort(port);
 }
 
+/// 按端口、ma 与 persist 策略重渲染指定服务上下文的 Alt-Svc 模板。
+pub fn configureAltSvcFor(server_ctx: *server_context.ServerContext, port: u16, max_age_secs: u32, persist: bool) void {
+    server_ctx.alt_svc.configure(port, max_age_secs, persist);
+}
+
 /// 进程级兼容入口：重渲染 server_context.global 的响应模板。
 pub fn setAltSvcPort(port: u16) void {
     setAltSvcPortFor(&server_context.global, port);
@@ -81,29 +93,100 @@ fn echoHandler(ctx: *ctx_mod.RequestContext) void {
         @memcpy(ctx.tx_buffer[0..head.len], head);
         @memcpy(ctx.tx_buffer[head.len..total], body_str);
         ctx.tx_len = total;
+        return;
     }
+    // 大 body 超出 H1 tx 缓冲：头部留在 tx_buffer，body 走 tx_file_data 分片发送。
+    // body 指向 rx 缓冲，生命周期持续到 finishResponse 的 resetForNextRequest。
+    if (head.len > ctx.tx_buffer.len) {
+        _ = http_error.write(ctx, .{ .status = 500, .close = true });
+        return;
+    }
+    @memcpy(ctx.tx_buffer[0..head.len], head);
+    ctx.tx_len = head.len;
+    ctx.tx_file_data = body_str;
+    ctx.tx_file_off = 0;
 }
 
 /// 404 未找到处理器（接线点）：优先回退到静态文件服务。
 /// StaticHandler 内部完成 路径遍历防护/查询串剥离/线程本地头部缓存，
 /// 文件不存在时自行响应 404；静态根目录被显式禁用时退回旧式 404（带 Alt-Svc）。
 fn notFoundHandler(ctx: *ctx_mod.RequestContext) void {
+    // P2 观测：Prometheus 端点（默认关闭，命中即写出并返回）。
+    if (metrics_mod.handleHttp(ctx)) return;
     // 仅对非空、以 '/' 开始的请求路径回退静态服务；空/畸形路径走旧式 404。
     // 防止把 "" 归一成 index.html 误发首页（曾触发 tx 越界 panic）。
     // P3 分发顺序（docs/08 §4）：精确路由 → [proxy] 前缀 → 静态回退 → 404。
     // beginProxy 仅置 .ProxyConnecting 态，建桥由 worker 异步驱动（P2 机制）。
+    // P1 指令化：静态重定向优先于代理/静态回退。
+    if (redirects_mod.matchFor(ctx.server_ctx, ctx.path)) |m| {
+        writeRedirectH1(ctx, m, ctx.path);
+        return;
+    }
     if (proxy_mod.routeMatchFor(ctx.server_ctx, ctx.path)) {
         proxy_mod.beginProxy(ctx);
         return;
     }
-    const static_root = ctx.server_ctx.staticRoot();
+    // 方法语义（P0）：OPTIONS（含 `OPTIONS *`）返回 Allow。
+    if (std.mem.eql(u8, ctx.method, "OPTIONS")) {
+        static_mod.StaticHandler.sendAllowOptions(ctx);
+        return;
+    }
+    const static_root = sites_mod.rootForHost(ctx.server_ctx, ctx.host) orelse ctx.server_ctx.staticRoot();
     if (static_root.len > 0 and ctx.path.len > 0 and ctx.path[0] == '/') {
+        // P1 指令化：静态查找前应用 [[rewrites]]（代理仍转发原始请求字节）。
+        var rw_buf: [512]u8 = undefined;
+        if (rewrites_mod.applyFor(ctx.server_ctx, ctx.path, &rw_buf)) |eff| {
+            const saved = ctx.path;
+            ctx.path = eff;
+            static_mod.StaticHandler.handle(ctx, static_root);
+            ctx.path = saved;
+            return;
+        }
         static_mod.StaticHandler.handle(ctx, static_root);
         return;
     }
     const msg = ctx.server_ctx.alt_svc.notFoundMsg();
     @memcpy(ctx.tx_buffer[0..msg.len], msg);
     ctx.tx_len = msg.len;
+}
+
+fn redirectReason(status: u16) []const u8 {
+    return switch (status) {
+        301 => "Moved Permanently",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        else => "Found",
+    };
+}
+
+fn writeServerError(ctx: *ctx_mod.RequestContext) void {
+    const msg = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    if (msg.len > ctx.tx_buffer.len) {
+        ctx.tx_len = 0;
+        return;
+    }
+    @memcpy(ctx.tx_buffer[0..msg.len], msg);
+    ctx.tx_len = msg.len;
+    ctx.keep_alive = false;
+}
+
+/// H1 静态重定向：Location = to + 命中前缀之后的路径（含查询串）。
+fn writeRedirectH1(ctx: *ctx_mod.RequestContext, m: redirects_mod.Match, path: []const u8) void {
+    const suffix = if (path.len > m.prefix_len) path[m.prefix_len..] else "";
+    var buf: [1024]u8 = undefined; // allow-hardcoded: 重定向响应栈上限
+    const text = std.fmt.bufPrint(&buf, "HTTP/1.1 {d} {s}\r\nLocation: {s}{s}\r\nContent-Length: 0\r\nConnection: {s}\r\n\r\n", .{
+        m.status, redirectReason(m.status), m.to, suffix, if (ctx.keep_alive) "keep-alive" else "close",
+    }) catch {
+        writeServerError(ctx);
+        return;
+    };
+    if (text.len > ctx.tx_buffer.len) {
+        writeServerError(ctx);
+        return;
+    }
+    @memcpy(ctx.tx_buffer[0..text.len], text);
+    ctx.tx_len = text.len;
 }
 
 test "router_gen: matchRouteByPath dispatches root" {
@@ -159,6 +242,30 @@ test "router_gen: matchRouteByPath dispatches echo" {
     const handler = matchRouteByPath("/echo");
     handler(&ctx);
     try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "pong") != null);
+}
+
+test "router_gen: echo body larger than tx buffer streams via tx_file_data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rx_storage: [64]u8 = undefined;
+    var tx_storage: [128]u8 = undefined;
+    const payload = "x" ** 256;
+    var ctx = ctx_mod.RequestContext{
+        .id = 4,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+        .body = payload,
+        .keep_alive = true,
+    };
+    defer ctx.deinit();
+
+    const handler = matchRouteByPath("/echo");
+    handler(&ctx);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "Content-Length: 256") != null);
+    try std.testing.expectEqualStrings(payload, ctx.tx_file_data);
+    try std.testing.expectEqual(@as(usize, 0), ctx.tx_file_off);
+    try std.testing.expect(ctx.keep_alive);
 }
 
 test "router_gen: matchRouteByPath returns 404 for unknown" {
@@ -269,23 +376,186 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
             resp.body = if (req.body.len > 0) req.body else "echo";
         },
         else => {
+            // P1 指令化：静态重定向优先于代理/静态回退。
+            if (redirects_mod.matchFor(server_ctx, p)) |m| {
+                const suffix = if (p.len > m.prefix_len) p[m.prefix_len..] else "";
+                const loc = std.fmt.bufPrint(&g_redirect_loc, "{s}{s}", .{ m.to, suffix }) catch "";
+                g_redirect_hdr[0] = .{ .name = "location", .value = loc };
+                resp.status = m.status;
+                resp.body = "";
+                resp.headers = g_redirect_hdr[0..1];
+                return;
+            }
             if (proxy_mod.routeMatchFor(server_ctx, p)) {
                 resp.status = 502;
                 resp.body = "Bad Gateway";
                 return;
             }
-            const static_root = server_ctx.staticRoot();
+            // 方法语义 + 静态回退（P0）：OPTIONS→204、静态非 GET/HEAD→405、
+            // 命中条件请求→304，其余按静态文件返回。
+            const static_root = sites_mod.rootForHost(server_ctx, req.host() orelse "") orelse server_ctx.staticRoot();
             if (static_root.len > 0 and p.len > 0 and p[0] == '/') {
-                if (static_mod.StaticHandler.getFileDataFor(server_ctx, static_root, p)) |data| {
-                    resp.status = 200;
-                    resp.body = data;
+                switch (req.method) {
+                    .OPTIONS => {
+                        resp.status = 204;
+                        resp.body = "";
+                        fillAllowHeaders(resp, false);
+                        return;
+                    },
+                    .GET, .HEAD => {},
+                    else => {
+                        resp.status = 405;
+                        resp.body = "Method Not Allowed";
+                        fillAllowHeaders(resp, true);
+                        return;
+                    },
+                }
+                // P1 指令化：静态查找前应用 [[rewrites]]（代理仍用原始路径）。
+                var rw_buf: [512]u8 = undefined;
+                const sp = rewrites_mod.applyFor(server_ctx, p, &rw_buf) orelse p;
+                if (static_mod.StaticHandler.getFileMetaVariantFor(server_ctx, static_root, sp, req.headers.get("accept-encoding") orelse "")) |variant| {
+                    const meta = variant.meta;
+                    var etag_buf: [64]u8 = undefined;
+                    const etag = static_meta.makeEtag(meta.mtime, meta.size, &etag_buf);
+                    const mtime_secs: i64 = @intCast(@divFloor(meta.mtime, std.time.ns_per_s));
+                    if (requestNotModified(req, etag, mtime_secs)) {
+                        resp.status = 304;
+                        resp.body = "";
+                        fillStaticHeaders(server_ctx, resp, sp, meta, false, 0, "", variant.coding);
+                        return;
+                    }
+                    // 单段 Range（H2/H3 与 H1 语义一致）：206/416，否则整文件 200。
+                    // 注意：编码变体下 Range 作用于所选（压缩后）表示。
+                    var status: u16 = 200;
+                    var body: []const u8 = meta.data[0..meta.size];
+                    var content_length: usize = meta.size;
+                    var content_range: []const u8 = "";
+                    if (req.headers.get("range")) |range_val| {
+                        switch (static_meta.parseRange(range_val, meta.size)) {
+                            .none => {},
+                            .unsatisfiable => {
+                                const cr = std.fmt.bufPrint(&g_static_cr, "bytes */{d}", .{meta.size}) catch "";
+                                resp.status = 416;
+                                resp.body = "";
+                                fillStaticHeaders(server_ctx, resp, sp, meta, false, 0, cr, variant.coding);
+                                return;
+                            },
+                            .satisfiable => |r| {
+                                status = 206;
+                                body = meta.data[r.start..r.end_exclusive];
+                                content_length = r.end_exclusive - r.start;
+                                content_range = std.fmt.bufPrint(&g_static_cr, "bytes {d}-{d}/{d}", .{ r.start, r.end_exclusive - 1, meta.size }) catch "";
+                            },
+                        }
+                    }
+                    resp.status = status;
+                    resp.body = body;
                     resp.body_stable = true;
+                    fillStaticHeaders(server_ctx, resp, sp, meta, true, content_length, content_range, variant.coding);
                     return;
                 }
             }
             resp.status = 404;
             resp.body = "Not Found";
         },
+    }
+}
+
+/// 统一请求的条件请求判定（H2/H3）：If-None-Match 优先，其次 If-Modified-Since。
+fn requestNotModified(req: *const http_types.HttpRequest, etag: []const u8, mtime_secs: i64) bool {
+    if (req.headers.get("if-none-match")) |inm| return static_meta.ifNoneMatchMatches(inm, etag);
+    if (req.headers.get("if-modified-since")) |ims| {
+        if (static_meta.parseHttpDate(ims)) |ims_parts| {
+            return static_meta.notModifiedSince(static_meta.partsFromEpoch(mtime_secs), ims_parts);
+        }
+    }
+    return false;
+}
+
+// 统一响应头缓冲：threadlocal，dispatch 同步消费（H3 adapter 立即拷贝；H2 忽略）。
+threadlocal var g_static_hdr_entries: [32]http_types.HeaderEntry = undefined;
+threadlocal var g_static_date: [29]u8 = undefined;
+threadlocal var g_static_lm: [29]u8 = undefined;
+threadlocal var g_static_etag: [64]u8 = undefined;
+threadlocal var g_static_cc: [48]u8 = undefined;
+threadlocal var g_static_cl: [24]u8 = undefined;
+threadlocal var g_static_cr: [64]u8 = undefined;
+threadlocal var g_redirect_loc: [1024]u8 = undefined; // allow-hardcoded: 重定向 Location 栈上限
+threadlocal var g_redirect_hdr: [1]http_types.HeaderEntry = undefined;
+
+fn nowSecsRouter() i64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+    return ts.sec;
+}
+
+/// 为统一静态响应构造 ETag/Last-Modified/Date/Server/Vary 等头（H2/H3 均会编码发送）。
+/// `content_length` 为本次响应的实体长度（206 时为区间长度）；`content_range` 非空时追加。
+fn fillStaticHeaders(
+    server_ctx: *server_context.ServerContext,
+    resp: *http_types.HttpResponse,
+    path: []const u8,
+    meta: static_mod.StaticHandler.FileMeta,
+    include_entity: bool,
+    content_length: usize,
+    content_range: []const u8,
+    content_encoding: []const u8,
+) void {
+    var n: usize = 0;
+    const date = static_meta.formatHttpDate(nowSecsRouter(), &g_static_date);
+    const mtime_secs: i64 = @intCast(@divFloor(meta.mtime, std.time.ns_per_s));
+    const lm = static_meta.formatHttpDate(mtime_secs, &g_static_lm);
+    const etag = static_meta.makeEtag(meta.mtime, meta.size, &g_static_etag);
+    const cc = std.fmt.bufPrint(&g_static_cc, "public, max-age={d}", .{server_ctx.staticCacheMaxAgeSecs()}) catch "";
+    const cl = std.fmt.bufPrint(&g_static_cl, "{d}", .{content_length}) catch "";
+    if (include_entity) {
+        g_static_hdr_entries[n] = .{ .name = "content-type", .value = static_mod.StaticHandler.getMimeType(path) };
+        n += 1;
+        g_static_hdr_entries[n] = .{ .name = "content-length", .value = cl };
+        n += 1;
+        if (content_encoding.len != 0) {
+            g_static_hdr_entries[n] = .{ .name = "content-encoding", .value = content_encoding };
+            n += 1;
+        }
+    }
+    if (content_range.len != 0) {
+        g_static_hdr_entries[n] = .{ .name = "content-range", .value = content_range };
+        n += 1;
+    }
+    g_static_hdr_entries[n] = .{ .name = "date", .value = date };
+    n += 1;
+    g_static_hdr_entries[n] = .{ .name = "server", .value = "zlwebserver" };
+    n += 1;
+    g_static_hdr_entries[n] = .{ .name = "etag", .value = etag };
+    n += 1;
+    g_static_hdr_entries[n] = .{ .name = "last-modified", .value = lm };
+    n += 1;
+    g_static_hdr_entries[n] = .{ .name = "cache-control", .value = cc };
+    n += 1;
+    g_static_hdr_entries[n] = .{ .name = "accept-ranges", .value = "bytes" };
+    n += 1;
+    g_static_hdr_entries[n] = .{ .name = "vary", .value = "Accept-Encoding" };
+    n += 1;
+    g_static_hdr_entries[n] = .{ .name = "alt-svc", .value = server_ctx.alt_svc.h3Value() };
+    n += 1;
+    // [[headers]] 静态响应头注入（按请求路径前缀匹配）。
+    for (response_headers.rulesFor(server_ctx)) |r| {
+        if (!response_headers.pathMatches(path, r.match)) continue;
+        if (n >= g_static_hdr_entries.len) break;
+        g_static_hdr_entries[n] = .{ .name = r.name, .value = r.value };
+        n += 1;
+    }
+    resp.headers = g_static_hdr_entries[0..n];
+}
+
+/// OPTIONS / 405 的 Allow 头。
+fn fillAllowHeaders(resp: *http_types.HttpResponse, include_content_type: bool) void {
+    g_static_hdr_entries[0] = .{ .name = "allow", .value = static_mod.allow_methods };
+    if (include_content_type) {
+        g_static_hdr_entries[1] = .{ .name = "content-type", .value = "text/plain" };
+        resp.headers = g_static_hdr_entries[0..2];
+    } else {
+        resp.headers = g_static_hdr_entries[0..1];
     }
 }
 

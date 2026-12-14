@@ -13,7 +13,7 @@ pub const Options = struct {
     static_root: []const u8 = "www",
     proxy_enabled: bool = false,
     proxy_prefix: []const u8 = "",
-    alt_svc_port: u16 = @import("port_defaults.zig").default_https_port,
+    alt_svc_port: u16 = @import("port_defaults.zig").default_quic_port,
     tls: ?*tls_engine.TlsEngine = null,
     init_static_cache: bool = false,
 };
@@ -46,8 +46,9 @@ pub const ServerInstance = struct {
         allocator.destroy(self);
     }
 
-    pub fn configureAccessLog(self: *ServerInstance, enabled: bool, path: []const u8) void {
+    pub fn configureAccessLog(self: *ServerInstance, enabled: bool, path: []const u8, max_size_bytes: usize, keep_files: u32, max_age_secs: u32) void {
         access_log.configureFor(&self.ctx, enabled, path);
+        access_log.configureRotationFor(&self.ctx, max_size_bytes, keep_files, max_age_secs);
     }
 
     pub fn preloadStatic(self: *ServerInstance) usize {
@@ -75,6 +76,13 @@ pub const ServerInstance = struct {
         checker.server_ctx = &self.ctx;
     }
 };
+
+test "server_instance: default alt-svc port follows QUIC default" {
+    const alloc = std.testing.allocator;
+    const inst = try ServerInstance.create(alloc, .{});
+    defer inst.destroy();
+    try std.testing.expect(std.mem.indexOf(u8, inst.ctx.alt_svc.h3Value(), ":9443") != null);
+}
 
 test "server_instance: isolates contexts and attaches runtime objects" {
     const alloc = std.testing.allocator;

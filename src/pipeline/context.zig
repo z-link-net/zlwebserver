@@ -177,6 +177,10 @@ pub const RequestContext = struct {
     rx_zc_handle: ?*anyopaque = null,
     /// 零拷贝缓冲区释放回调函数
     rx_zc_release: ?ReleaseFn = null,
+    /// 跨 recv 累积缓冲（conn_gpa 持有）：请求总长超过 rx_buffer 时启用
+    rx_owned_buf: []u8 = &.{},
+    /// 累积缓冲中已填充字节数
+    rx_owned_len: usize = 0,
 
     // ============================================================================
     // 发送缓冲区
@@ -223,6 +227,14 @@ pub const RequestContext = struct {
     path: []const u8 = "",
     /// HTTP/1 请求体（完整 Content-Length body；指向接收缓冲区或 detach 后的副本）
     body: []const u8 = "",
+    /// H1 条件请求 / Range 头（P0）：指向接收缓冲区或 detach 后的副本。
+    if_none_match: []const u8 = "",
+    if_modified_since: []const u8 = "",
+    range: []const u8 = "",
+    /// Accept-Encoding（P1 压缩：预压缩 sidecar 协商）
+    accept_encoding: []const u8 = "",
+    /// Host / :authority（H1；多站点按 Host 选根目录）
+    host: []const u8 = "",
     /// 是否保持连接（Connection: keep-alive）
     keep_alive: bool = true,
 
@@ -246,6 +258,9 @@ pub const RequestContext = struct {
     /// 是否已发起建桥（与 proxy_buf 负载解耦）。旧代码以 proxy_buf.len==0（P4）
     /// 兼作二者，零拷贝 detach 后 rx_buffer 变空导致误判/悬挂。
     proxy_started: bool = false,
+    /// 本次桥接命中的上游节点（*UpstreamNode 弱引用；least_conn 计数用）。
+    /// 建桥成功时移动到上游 ctx，关闭时据此 active_conns -1。
+    proxy_node: ?*anyopaque = null,
 
     // ============================================================================
     // 路由参数
@@ -312,10 +327,81 @@ pub const RequestContext = struct {
     // Timeline 采样已完全内化到 trace.zig，RequestContext 不再持有任何 timeline 数据
 
     /// 获取完整请求数据
-    /// 优先返回零拷贝数据，否则返回 rx_buffer 中的内容
+    /// 优先返回跨 recv 累积缓冲，其次零拷贝数据，最后 rx_buffer
     pub fn requestBytes(self: *const RequestContext) []const u8 {
+        if (self.rx_owned_buf.len != 0) return self.rx_owned_buf[0..self.rx_owned_len];
         if (self.rx_zc_handle != null) return self.rx_zc_data;
         return self.rx_buffer[0..self.rx_len];
+    }
+
+    /// 当前是否使用跨 recv 累积缓冲（请求超过 rx_buffer 容量）。
+    pub fn hasOwnedRx(self: *const RequestContext) bool {
+        return self.rx_owned_buf.len != 0;
+    }
+
+    /// 当前请求已缓存字节数（owned / rx_buffer）。
+    pub fn rxPendingLen(self: *const RequestContext) usize {
+        return if (self.rx_owned_buf.len != 0) self.rx_owned_len else self.rx_len;
+    }
+
+    /// 当前接收目标剩余容量；0 表示暂时无法再接收。
+    pub fn rxWriteSlice(self: *RequestContext) []u8 {
+        if (self.rx_owned_buf.len != 0) return self.rx_owned_buf[self.rx_owned_len..];
+        if (self.rx_len < self.rx_buffer.len) return self.rx_buffer[self.rx_len..];
+        return &.{};
+    }
+
+    /// 提交本次写入的字节数。
+    pub fn commitRxWrite(self: *RequestContext, n: usize) void {
+        if (self.rx_owned_buf.len != 0) {
+            self.rx_owned_len += n;
+        } else {
+            self.rx_len += n;
+        }
+    }
+
+    /// 将当前请求视图复制到 conn_gpa 持有的累积缓冲；capacity 为总请求预估。
+    fn adoptOwnedCopy(self: *RequestContext, cur: []const u8, capacity: usize) !void {
+        const need_cap = @max(capacity, cur.len);
+        if (self.rx_owned_buf.len >= need_cap) return;
+        const buf = try self.conn_gpa.alloc(u8, need_cap);
+        @memcpy(buf[0..cur.len], cur);
+        self.releaseRxZeroCopy();
+        if (self.rx_owned_buf.len > 0) self.conn_gpa.free(self.rx_owned_buf);
+        self.rx_owned_buf = buf;
+        self.rx_owned_len = cur.len;
+        self.rx_len = 0;
+    }
+
+    fn freeOwnedRx(self: *RequestContext) void {
+        if (self.rx_owned_buf.len > 0) {
+            self.conn_gpa.free(self.rx_owned_buf);
+            self.rx_owned_buf = &.{};
+        }
+        self.rx_owned_len = 0;
+    }
+
+    /// 半包推进：请求超过 rx_buffer 时切换到累积缓冲；头部未完成时按 max_header 预留。
+    pub fn promotePendingRx(self: *RequestContext, header_capacity: usize) !void {
+        if (self.hasZeroCopyRx()) {
+            // 大请求/大零拷贝块直接进入累积缓冲，避免先塞进 4KB rx_buffer 再判定无空间。
+            if (self.req_len > self.rx_buffer.len or self.rx_zc_data.len > self.rx_buffer.len) {
+                try self.adoptOwnedCopy(self.rx_zc_data, @max(self.req_len, self.rx_zc_data.len));
+                return;
+            }
+            try self.promoteZeroCopyToOwned();
+            return;
+        }
+        if (self.req_len == 0) {
+            if (self.rx_owned_buf.len == 0 and self.rx_len >= self.rx_buffer.len) {
+                try self.adoptOwnedCopy(self.rx_buffer[0..self.rx_len], header_capacity);
+            }
+            return;
+        }
+        const cur = self.requestBytes();
+        if (cur.len >= self.req_len) return;
+        if (self.rx_owned_buf.len == 0 and self.req_len <= self.rx_buffer.len) return;
+        try self.adoptOwnedCopy(cur, self.req_len);
     }
 
     /// 判断当前是否使用零拷贝接收
@@ -350,13 +436,17 @@ pub const RequestContext = struct {
     }
 
     /// 将零拷贝数据提升到自有缓冲区
-    /// 当需要长时间持有数据（如半包等待更多数据）时，将数据拷贝到 rx_buffer 中
+    /// 小包走 rx_buffer 快路径；超过 rx_buffer 容量时分配累积缓冲。
     pub fn promoteZeroCopyToOwned(self: *RequestContext) !void {
         if (!self.hasZeroCopyRx()) return;
-        if (self.rx_zc_data.len > self.rx_buffer.len) return error.NoSpaceLeft;
-        @memcpy(self.rx_buffer[0..self.rx_zc_data.len], self.rx_zc_data);
-        self.rx_len = self.rx_zc_data.len;
-        self.releaseRxZeroCopy();
+        if (self.rx_zc_data.len <= self.rx_buffer.len) {
+            @memcpy(self.rx_buffer[0..self.rx_zc_data.len], self.rx_zc_data);
+            self.rx_len = self.rx_zc_data.len;
+            self.releaseRxZeroCopy();
+            return;
+        }
+        const need = @max(self.req_len, self.rx_zc_data.len);
+        try self.adoptOwnedCopy(self.rx_zc_data, need);
     }
 
     /// 分离零拷贝元数据（method/path）
@@ -373,6 +463,21 @@ pub const RequestContext = struct {
         if (self.body.len != 0) {
             self.body = try allocator.dupe(u8, self.body);
         }
+        if (self.if_none_match.len != 0) {
+            self.if_none_match = try allocator.dupe(u8, self.if_none_match);
+        }
+        if (self.if_modified_since.len != 0) {
+            self.if_modified_since = try allocator.dupe(u8, self.if_modified_since);
+        }
+        if (self.range.len != 0) {
+            self.range = try allocator.dupe(u8, self.range);
+        }
+        if (self.accept_encoding.len != 0) {
+            self.accept_encoding = try allocator.dupe(u8, self.accept_encoding);
+        }
+        if (self.host.len != 0) {
+            self.host = try allocator.dupe(u8, self.host);
+        }
         // P0-BugFix：Pipelining 修复
         // 若 ZC 缓冲区中有多个请求，绝不能丢弃它们！
         // 将剩余字节复制到 rx_buffer 并设置 req_len=0，以便
@@ -383,6 +488,13 @@ pub const RequestContext = struct {
                 @memcpy(self.rx_buffer[0..remaining], self.rx_zc_data[self.req_len..]);
                 self.rx_len = remaining;
                 self.req_len = 0; // Already consumed
+            } else {
+                // 超大流水线残余：转入累积缓冲，避免静默丢弃。
+                self.adoptOwnedCopy(self.rx_zc_data[self.req_len..], remaining) catch {
+                    self.releaseRxZeroCopy();
+                    return;
+                };
+                self.req_len = 0;
             }
         }
         self.releaseRxZeroCopy();
@@ -393,7 +505,21 @@ pub const RequestContext = struct {
     pub fn resetForNextRequest(self: *RequestContext) void {
         self.closeTxFile();
         // HTTP Pipelining 修复：不直接清空缓冲区，而是将剩余未处理的数据平移到头部
-        if (!self.hasZeroCopyRx() and self.rx_len > self.req_len) {
+        if (self.rx_owned_buf.len != 0) {
+            const remaining = if (self.rx_owned_len > self.req_len) self.rx_owned_len - self.req_len else 0;
+            if (remaining == 0) {
+                self.freeOwnedRx();
+                self.rx_len = 0;
+            } else if (remaining <= self.rx_buffer.len) {
+                @memcpy(self.rx_buffer[0..remaining], self.rx_owned_buf[self.req_len..self.rx_owned_len]);
+                self.freeOwnedRx();
+                self.rx_len = remaining;
+            } else {
+                std.mem.copyForwards(u8, self.rx_owned_buf[0..remaining], self.rx_owned_buf[self.req_len..self.rx_owned_len]);
+                self.rx_owned_len = remaining;
+                self.rx_len = 0;
+            }
+        } else if (!self.hasZeroCopyRx() and self.rx_len > self.req_len) {
             const remaining = self.rx_len - self.req_len;
             std.mem.copyForwards(u8, self.rx_buffer[0..remaining], self.rx_buffer[self.req_len..self.rx_len]);
             self.rx_len = remaining;
@@ -409,6 +535,11 @@ pub const RequestContext = struct {
         self.method = "";
         self.path = "";
         self.body = "";
+        self.if_none_match = "";
+        self.if_modified_since = "";
+        self.range = "";
+        self.accept_encoding = "";
+        self.host = "";
         // P4: 代理字段随 arena.reset 释放，必须置空防悬垂引用。
         self.proxy_buf = "";
         self.proxy_tries = 0;
@@ -470,6 +601,7 @@ pub const RequestContext = struct {
     pub fn deinit(self: *RequestContext) void {
         self.closeTxFile();
         self.releaseRxZeroCopy();
+        self.freeOwnedRx();
         if (self.h2_decoder) |d| {
             d.reset();
             self.conn_gpa.destroy(d);
@@ -514,6 +646,47 @@ test "context: zero-copy request can be promoted into owned rx buffer" {
     try std.testing.expectEqualStrings(req, ctx.rx_buffer[0..ctx.rx_len]);
     try std.testing.expect(released);
     try std.testing.expectEqualStrings(req, ctx.requestBytes());
+}
+
+test "context: large pending request accumulates into owned buffer" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_storage: [128]u8 = undefined;
+    var tx_storage: [64]u8 = undefined;
+    var released = false;
+
+    const Hooks = struct {
+        fn release(handle: *anyopaque) void {
+            const flag: *bool = @ptrCast(@alignCast(handle));
+            flag.* = true;
+        }
+    };
+
+    var ctx = RequestContext{
+        .id = 3,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+        .conn_gpa = std.testing.allocator,
+    };
+    defer ctx.deinit();
+
+    const first = "A" ** 300; // 超过 rx_buffer(128)
+    ctx.req_len = 400;
+    ctx.setRxZeroCopy(first, @ptrCast(&released), Hooks.release);
+    try ctx.promotePendingRx(16 * 1024);
+    try std.testing.expect(ctx.hasOwnedRx());
+    try std.testing.expect(released);
+    try std.testing.expectEqual(@as(usize, 300), ctx.rxPendingLen());
+
+    const write_slice = ctx.rxWriteSlice();
+    try std.testing.expectEqual(@as(usize, 100), write_slice.len);
+    @memset(write_slice, 'B');
+    ctx.commitRxWrite(100);
+    try std.testing.expectEqual(@as(usize, 400), ctx.requestBytes().len);
+
+    ctx.req_len = 400;
+    ctx.resetForNextRequest();
+    try std.testing.expect(!ctx.hasOwnedRx());
 }
 
 test "context: parsed zero-copy metadata can be detached before releasing packet" {

@@ -12,6 +12,7 @@
 // ============================================================================
 const std = @import("std");
 const proxy = @import("../handler/proxy.zig");
+const proxy_types = @import("../handler/proxy_types.zig");
 const swallowed = @import("swallowed.zig");
 const server_context = @import("server_context.zig");
 
@@ -31,7 +32,7 @@ pub fn stopRequested() bool {
 pub fn HealthChecker(comptime Net: type) type {
     return struct {
         /// 检查间隔（纳秒），main 从 [proxy] health_check_interval_ms 换算注入
-        interval_ns: i128 = 5 * std.time.ns_per_s,
+        interval_ns: i128 = @as(i128, proxy_types.default_health_check_interval_ms) * std.time.ns_per_ms,
         /// 节点表所属服务上下文；默认进程级，可注入独立实例。
         server_ctx: *server_context.ServerContext = &server_context.global,
 
@@ -52,8 +53,8 @@ pub fn HealthChecker(comptime Net: type) type {
                     // 探测恢复：清零失败计数并复活（半开 → 全开）
                     node.markHealthy();
                 } else {
-                    // 与数据面同口径：连续 3 次失败才置死（经 markUnhealthy 累计）
-                    node.markUnhealthy();
+                    // 与数据面同口径：连续 [proxy].unhealthy_after 次失败才置死
+                    node.markUnhealthy(proxy.paramsFor(self.server_ctx).unhealthy_after);
                     if (!node.is_alive.load(.monotonic)) {
                         std.log.warn("[HEALTH] 节点 {s}:{d} 探测失败，已下线", .{ node.host, node.port });
                     }

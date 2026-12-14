@@ -106,6 +106,7 @@ pub fn resolveDriver(cfg: *const config.Config) !config.NetworkDriver {
 const EnvSpec = union(enum) {
     u16: struct { names: []const [:0]const u8, ptr: *u16 },
     u32: struct { names: []const [:0]const u8, ptr: *u32 },
+    u64: struct { names: []const [:0]const u8, ptr: *u64 },
     usize: struct { names: []const [:0]const u8, ptr: *usize },
     boolean: struct { names: []const [:0]const u8, ptr: *bool },
     string: struct { names: []const [:0]const u8, ptr: *[]const u8 },
@@ -137,6 +138,33 @@ pub fn applyEnvOverrides(cfg: *config.Config) void {
         .{ .string = .{ .names = &.{"ZLWEBSERVER_ACCESS_LOG_PATH"}, .ptr = &cfg.access_log.path } },
         .{ .string = .{ .names = &.{"ZLWEBSERVER_TLS_CERT_FILE"}, .ptr = &cfg.tls.cert_file } },
         .{ .string = .{ .names = &.{"ZLWEBSERVER_TLS_KEY_FILE"}, .ptr = &cfg.tls.key_file } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_MAX_HEADER_BYTES"}, .ptr = &cfg.max_header_bytes } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_STATIC_MAX_AGE_SECS"}, .ptr = &cfg.static_max_age_secs } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_ALT_SVC_MAX_AGE_SECS"}, .ptr = &cfg.alt_svc_max_age_secs } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_DNS_TIMEOUT_MS"}, .ptr = &cfg.proxy.dns_timeout_ms } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_PROXY_MAX_UPSTREAMS"}, .ptr = &cfg.proxy.max_upstreams } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_PROXY_UNHEALTHY_AFTER"}, .ptr = &cfg.proxy.unhealthy_after } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_PROXY_DNS_POLL_INTERVAL_US"}, .ptr = &cfg.proxy.dns_poll_interval_us } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_PROXY_DNS_RETRY_INTERVAL_US"}, .ptr = &cfg.proxy.dns_retry_interval_us } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_GUARD_PER_IP_SLOTS"}, .ptr = &cfg.guard.per_ip_slots } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_GUARD_PER_IP_PROBE"}, .ptr = &cfg.guard.per_ip_probe } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_FIREWALL_MAX_ENTRIES"}, .ptr = &cfg.firewall.max_entries } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_H2_MAX_HEADERS"}, .ptr = &cfg.tuning.h2_max_headers } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_H2_MAX_HEADER_BLOCK_BYTES"}, .ptr = &cfg.tuning.h2_max_header_block_bytes } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_H3_MAX_REQUEST_HEADERS"}, .ptr = &cfg.tuning.h3_max_request_headers } },
+        .{ .usize = .{ .names = &.{"ZLWEBSERVER_H3_MAX_RESPONSE_HEADERS"}, .ptr = &cfg.tuning.h3_max_response_headers } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_METRICS_INTERVAL_MS"}, .ptr = &cfg.tuning.metrics_interval_ms } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_MALLOC_TRIM_TICKS"}, .ptr = &cfg.tuning.malloc_trim_every_ticks } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_DRAIN_POLL_INTERVAL_MS"}, .ptr = &cfg.tuning.drain_poll_interval_ms } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS"}, .ptr = &cfg.tuning.tcp_cleanup_interval_ms } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_QUIC_CLEANUP_INTERVAL_MS"}, .ptr = &cfg.tuning.quic_cleanup_interval_ms } },
+        .{ .boolean = .{ .names = &.{"ZLWEBSERVER_ALT_SVC_PERSIST"}, .ptr = &cfg.alt_svc_persist } },
+        .{ .u64 = .{ .names = &.{"ZLWEBSERVER_QUIC_IDLE_TIMEOUT_MS"}, .ptr = &cfg.quic.idle_timeout_ms } },
+        .{ .u64 = .{ .names = &.{"ZLWEBSERVER_QUIC_INITIAL_RTT_MS"}, .ptr = &cfg.quic.initial_rtt_ms } },
+        .{ .u64 = .{ .names = &.{"ZLWEBSERVER_QUIC_MAX_ACK_DELAY_MS"}, .ptr = &cfg.quic.max_ack_delay_ms } },
+        .{ .u32 = .{ .names = &.{"ZLWEBSERVER_QUIC_ACK_FREQUENCY"}, .ptr = &cfg.quic.ack_frequency } },
+        .{ .u16 = .{ .names = &.{"ZLWEBSERVER_QUIC_INITIAL_PTU"}, .ptr = &cfg.quic.initial_ptu } },
+        .{ .u16 = .{ .names = &.{"ZLWEBSERVER_QUIC_MAX_PTU"}, .ptr = &cfg.quic.max_ptu } },
     };
     for (specs) |spec| switch (spec) {
         .u16 => |s| {
@@ -144,6 +172,9 @@ pub fn applyEnvOverrides(cfg: *config.Config) void {
         },
         .u32 => |s| {
             if (lookupEnv(s.names)) |raw| s.ptr.* = std.fmt.parseUnsigned(u32, raw, 10) catch s.ptr.*;
+        },
+        .u64 => |s| {
+            if (lookupEnv(s.names)) |raw| s.ptr.* = std.fmt.parseUnsigned(u64, raw, 10) catch s.ptr.*;
         },
         .usize => |s| {
             if (lookupEnv(s.names)) |raw| s.ptr.* = std.fmt.parseUnsigned(usize, raw, 10) catch s.ptr.*;
@@ -164,10 +195,10 @@ pub fn parseMaxRuntimeNs() i128 {
     return @as(i128, @intCast(secs)) * std.time.ns_per_s;
 }
 
-/// 解析排空超时秒数（默认 5s）。
-pub fn parseDrainTimeoutSecs() u64 {
-    const raw = envValue("ZLWEBSERVER_DRAIN_TIMEOUT_SECS") orelse return 5;
-    return std.fmt.parseUnsigned(u64, raw, 10) catch 5;
+/// 解析排空超时秒数；env `ZLWEBSERVER_DRAIN_TIMEOUT_SECS` 优先于配置值。
+pub fn parseDrainTimeoutSecs(configured_secs: u64) u64 {
+    const raw = envValue("ZLWEBSERVER_DRAIN_TIMEOUT_SECS") orelse return configured_secs;
+    return std.fmt.parseUnsigned(u64, raw, 10) catch configured_secs;
 }
 
 /// 可选启动延迟，用于等待底层驱动就绪。

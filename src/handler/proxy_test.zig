@@ -343,3 +343,67 @@ test "proxy: failed userspace DNS lookup leaves no leaked upstream state" {
     try std.testing.expectEqual(@as(?[16]u8, null), resolveDnsIpv6("missing-upstream-cleanup.invalid", 8080));
     try std.testing.expect(upstreamAt(0) == null);
 }
+
+test "proxy: unhealthy threshold is configurable" {
+    var node = proxy.UpstreamNode{ .host = "upstream.invalid", .port = 1 };
+    for (0..4) |_| node.markUnhealthy(5);
+    try std.testing.expect(node.is_alive.load(.monotonic));
+    node.markUnhealthy(5);
+    try std.testing.expect(!node.is_alive.load(.monotonic));
+
+    node.markHealthy();
+    node.markUnhealthy(1);
+    try std.testing.expect(!node.is_alive.load(.monotonic));
+}
+
+test "proxy: LB strategies (weighted RR, least_conn, ip_hash)" {
+    var a = server_context.ServerContext{};
+    proxy.resetUpstreamsForTestFor(&a);
+    defer proxy.resetUpstreamsForTestFor(&a);
+
+    try std.testing.expect(proxy.addUpstreamWithProtoFor(&a, .tcp, "127.0.0.1", 8080));
+    try std.testing.expect(proxy.addUpstreamWithProtoFor(&a, .tcp, "127.0.0.2", 8080));
+    proxy.upstreamAtFor(&a, 0).?.weight = 3;
+    proxy.upstreamAtFor(&a, 1).?.weight = 1;
+
+    // 加权轮询：8 次抽取（3:1）→ 6/2
+    proxy.setLbStrategyFor(&a, .round_robin);
+    var counts = [_]usize{ 0, 0 };
+    for (0..8) |_| {
+        const idx = proxy.selectStartFor(&a, 0, false);
+        counts[idx] += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 6), counts[0]);
+    try std.testing.expectEqual(@as(usize, 2), counts[1]);
+
+    // least_conn 取活跃连接数最小的存活节点（忽略权重）
+    proxy.setLbStrategyFor(&a, .least_conn);
+    proxy.upstreamAtFor(&a, 0).?.active_conns.store(5, .monotonic);
+    proxy.upstreamAtFor(&a, 1).?.active_conns.store(1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 1), proxy.selectStartFor(&a, 0, false));
+    proxy.upstreamAtFor(&a, 1).?.active_conns.store(9, .monotonic);
+    try std.testing.expectEqual(@as(usize, 0), proxy.selectStartFor(&a, 0, false));
+
+    // least_conn 并列（全 0）时轮转选点，避免恒选 0 号节点
+    proxy.upstreamAtFor(&a, 0).?.active_conns.store(0, .monotonic);
+    proxy.upstreamAtFor(&a, 1).?.active_conns.store(0, .monotonic);
+    var lc_counts = [_]usize{ 0, 0 };
+    for (0..8) |_| {
+        const idx = proxy.selectStartFor(&a, 0, false);
+        lc_counts[idx] += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), lc_counts[0]);
+    try std.testing.expectEqual(@as(usize, 4), lc_counts[1]);
+
+    // ip_hash：同 IP 落点稳定；未知对端退回轮询且在范围内
+    proxy.setLbStrategyFor(&a, .ip_hash);
+    const h1 = proxy.selectStartFor(&a, 0x0a000001, true);
+    const h2 = proxy.selectStartFor(&a, 0x0a000001, true);
+    try std.testing.expectEqual(h1, h2);
+    try std.testing.expect(h1 < 2);
+    try std.testing.expect(proxy.selectStartFor(&a, 0, false) < 2);
+
+    // 从选定起点跳过死亡节点
+    proxy.upstreamAtFor(&a, h1).?.is_alive.store(false, .monotonic);
+    try std.testing.expectEqual(@as(usize, 1 - h1), proxy.selectNodeFor(&a, 0, h1).?);
+}

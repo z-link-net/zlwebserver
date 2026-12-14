@@ -1,6 +1,7 @@
 //! 反向代理 DNS 解析手工验证工具入口。
 const std = @import("std");
 const proxy = @import("handler/proxy.zig");
+const port_defaults = @import("core/port_defaults.zig");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.c_allocator;
@@ -9,7 +10,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var is_ipv6_req = false;
     var target_domain: []const u8 = "upstream.test";
-    var port: u16 = 8080;
+    var port: u16 = port_defaults.default_http_port;
 
     var idx: usize = 1;
     while (idx < args.len) : (idx += 1) {

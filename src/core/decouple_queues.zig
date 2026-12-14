@@ -2,11 +2,15 @@
 // decouple 模块共享的环形缓冲原语与消息类型。
 
 const std = @import("std");
+const build_options = @import("build_options");
 const zabi = @import("zlcore").zabi;
 const socket_traits = @import("zlcore").traits.socket;
 const zlcore = @import("zlcore");
 const swallowed = @import("swallowed.zig");
 const SocketApiAdapter = zlcore.impl.socket;
+
+/// 单连接收发队列容量（-Ddecouple-conn-queue）。
+pub const CONN_QUEUE_CAPACITY: usize = build_options.decouple_conn_queue;
 
 pub const HandoffEvent = struct {
     typ: SocketApiAdapter.EventType,
@@ -193,8 +197,8 @@ pub const OutgoingBuffer = struct {
 
 pub const ConnRoute = struct {
     owner_worker: u16 = 0,
-    incoming_queue: MutexRingBuffer(IncomingData, 1024) = MutexRingBuffer(IncomingData, 1024).init(),
-    outgoing_queue: MutexRingBuffer(OutgoingBuffer, 1024) = MutexRingBuffer(OutgoingBuffer, 1024).init(),
+    incoming_queue: MutexRingBuffer(IncomingData, CONN_QUEUE_CAPACITY) = MutexRingBuffer(IncomingData, CONN_QUEUE_CAPACITY).init(),
+    outgoing_queue: MutexRingBuffer(OutgoingBuffer, CONN_QUEUE_CAPACITY) = MutexRingBuffer(OutgoingBuffer, CONN_QUEUE_CAPACITY).init(),
     leftover: ?[]const u8 = null,
     leftover_send: ?OutgoingBuffer = null,
     closed: bool = false,

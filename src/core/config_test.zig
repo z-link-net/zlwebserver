@@ -13,6 +13,7 @@ const QuicEngineType = config.QuicEngineType;
 const QuicCongestionControl = config.QuicCongestionControl;
 const parseUpstreamNode = config.parseUpstreamNode;
 const detectConfigPath = config.detectConfigPath;
+const LbStrategy = @import("../handler/proxy_types.zig").LbStrategy;
 
 test "config: P3 [proxy] section parses with fail-safe defaults" {
     const tmp: [*:0]const u8 = "zig-test-proxy.toml";
@@ -32,8 +33,11 @@ test "config: P3 [proxy] section parses with fail-safe defaults" {
         \\bridge_idle_timeout_ms = 60000
         \\max_buffered_request = 4096
         \\health_check_interval_ms = 1500
+        \\dns_timeout_ms = 2500
+        \\lb = "least_conn"
         \\[[upstreams]]
         \\node = "10.1.2.3:8080"
+        \\weight = 5
     ;
     const w = std.os.linux.write(sfd, body.ptr, body.len);
     if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
@@ -48,10 +52,13 @@ test "config: P3 [proxy] section parses with fail-safe defaults" {
     try std.testing.expectEqual(@as(u32, 60000), cfg.proxy.bridge_idle_timeout_ms);
     try std.testing.expectEqual(@as(usize, 4096), cfg.proxy.max_buffered_request);
     try std.testing.expectEqual(@as(u32, 1500), cfg.proxy.health_check_interval_ms);
+    try std.testing.expectEqual(@as(u32, 2500), cfg.proxy.dns_timeout_ms);
     try std.testing.expectEqual(@as(u16, 9099), cfg.port);
     try std.testing.expectEqual(@as(usize, 1), cfg.upstreams.items.len);
     try std.testing.expectEqualStrings("10.1.2.3", cfg.upstreams.items[0].host);
     try std.testing.expectEqual(@as(u16, 8080), cfg.upstreams.items[0].port);
+    try std.testing.expectEqual(@as(u16, 5), cfg.upstreams.items[0].weight);
+    try std.testing.expectEqual(LbStrategy.least_conn, cfg.proxy.lb);
 
     // 默认值红线：未配置 [proxy] 时 enabled=false（零影响承诺）
     var dflt = Config.init(std.testing.allocator);
@@ -59,6 +66,8 @@ test "config: P3 [proxy] section parses with fail-safe defaults" {
     try std.testing.expect(!dflt.proxy.enabled);
     try std.testing.expectEqual(@as(u32, 3000), dflt.proxy.connect_timeout_ms);
     try std.testing.expectEqual(@as(u32, 300_000), dflt.proxy.bridge_idle_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 5000), dflt.proxy.dns_timeout_ms);
+    try std.testing.expectEqual(LbStrategy.round_robin, dflt.proxy.lb);
 }
 
 test "config: parseUpstreamNode supports TCP, UDP, and UDS schemes" {
@@ -342,11 +351,11 @@ test "config: unknown section keys do not leak into top-level" {
     cfg.port = 8080;
 
     var sections = Config.SectionState{};
-    try cfg.parseLine("[logging]", &sections);
+    try cfg.parseLine("[unknown_section]", &sections);
     try cfg.parseLine("port = 9999", &sections);
     try std.testing.expectEqual(@as(u16, 8080), cfg.port);
 
-    // 回到顶层段落（空行后的键仍属 [logging] 语义），重新进入顶层需新段落标记；
+    // 回到顶层段落（空行后的键仍属该未知段落语义），重新进入顶层需新段落标记；
     // 这里直接验证已知段落仍可恢复解析。
     try cfg.parseLine("[tls]", &sections);
     try cfg.parseLine("port = 8443", &sections);
@@ -377,6 +386,105 @@ test "config: quic congestion control configuration parsing" {
     try cfg.load("zig-test-quic-cc.toml");
 
     try std.testing.expectEqual(QuicCongestionControl.bbr, cfg.quic_congestion_control);
+}
+
+test "config: transport limits and [quic] section parse with historical defaults" {
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+
+    // 默认值必须与改造前的硬编码完全一致，未配置时行为不变。
+    try std.testing.expectEqual(@as(usize, 16 * 1024), cfg.max_header_bytes);
+    try std.testing.expectEqual(@as(u32, 3600), cfg.static_max_age_secs);
+    try std.testing.expectEqual(@as(u32, 86400), cfg.alt_svc_max_age_secs);
+    try std.testing.expect(cfg.alt_svc_persist);
+    try std.testing.expectEqual(@as(u64, 10_000), cfg.quic.idle_timeout_ms);
+    try std.testing.expectEqual(@as(u64, 2), cfg.quic.initial_rtt_ms);
+    try std.testing.expectEqual(@as(u64, 1), cfg.quic.max_ack_delay_ms);
+    try std.testing.expectEqual(@as(u32, 4), cfg.quic.ack_frequency);
+    try std.testing.expectEqual(@as(u16, 1472), cfg.quic.initial_ptu);
+    try std.testing.expectEqual(@as(u16, 1472), cfg.quic.max_ptu);
+
+    var sections = Config.SectionState{};
+    try cfg.parseLine("max_header_bytes = 32768", &sections);
+    try cfg.parseLine("static_max_age_secs = 600", &sections);
+    try cfg.parseLine("alt_svc_max_age_secs = 120", &sections);
+    try cfg.parseLine("alt_svc_persist = false", &sections);
+    try cfg.parseLine("[quic]", &sections);
+    try cfg.parseLine("idle_timeout_ms = 20000", &sections);
+    try cfg.parseLine("initial_rtt_ms = 5", &sections);
+    try cfg.parseLine("max_ack_delay_ms = 2", &sections);
+    try cfg.parseLine("ack_frequency = 8", &sections);
+    try cfg.parseLine("initial_ptu = 1400", &sections);
+    try cfg.parseLine("max_ptu = 1500", &sections);
+
+    try std.testing.expectEqual(@as(usize, 32768), cfg.max_header_bytes);
+    try std.testing.expectEqual(@as(u32, 600), cfg.static_max_age_secs);
+    try std.testing.expectEqual(@as(u32, 120), cfg.alt_svc_max_age_secs);
+    try std.testing.expect(!cfg.alt_svc_persist);
+    try std.testing.expectEqual(@as(u64, 20000), cfg.quic.idle_timeout_ms);
+    try std.testing.expectEqual(@as(u64, 5), cfg.quic.initial_rtt_ms);
+    try std.testing.expectEqual(@as(u64, 2), cfg.quic.max_ack_delay_ms);
+    try std.testing.expectEqual(@as(u32, 8), cfg.quic.ack_frequency);
+    try std.testing.expectEqual(@as(u16, 1400), cfg.quic.initial_ptu);
+    try std.testing.expectEqual(@as(u16, 1500), cfg.quic.max_ptu);
+    try cfg.validate();
+}
+
+test "config: cleanup intervals parse and validate" {
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(u32, 10), cfg.tuning.tcp_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u32, 1), cfg.tuning.quic_cleanup_interval_ms);
+
+    var sections = Config.SectionState{};
+    try cfg.parseLine("[tuning]", &sections);
+    try cfg.parseLine("tcp_cleanup_interval_ms = 20", &sections);
+    try cfg.parseLine("quic_cleanup_interval_ms = 3", &sections);
+    try std.testing.expectEqual(@as(u32, 20), cfg.tuning.tcp_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u32, 3), cfg.tuning.quic_cleanup_interval_ms);
+    try cfg.validate();
+
+    cfg.tuning.tcp_cleanup_interval_ms = 0;
+    try std.testing.expectError(error.InvalidTcpCleanupInterval, cfg.validate());
+    cfg.tuning.tcp_cleanup_interval_ms = 20;
+    cfg.tuning.quic_cleanup_interval_ms = 0;
+    try std.testing.expectError(error.InvalidQuicCleanupInterval, cfg.validate());
+}
+
+test "config: transport config validation fails closed" {
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+
+    cfg.max_header_bytes = 128;
+    try std.testing.expectError(error.InvalidMaxHeaderBytes, cfg.validate());
+    cfg.max_header_bytes = 16 * 1024;
+
+    cfg.quic.initial_rtt_ms = 0;
+    try std.testing.expectError(error.InvalidQuicInitialRtt, cfg.validate());
+    cfg.quic = .{};
+
+    cfg.quic.ack_frequency = 0;
+    try std.testing.expectError(error.InvalidQuicAckFrequency, cfg.validate());
+    cfg.quic = .{};
+
+    cfg.quic.initial_ptu = 1199;
+    try std.testing.expectError(error.InvalidQuicPtu, cfg.validate());
+    cfg.quic = .{};
+
+    cfg.quic.max_ptu = 1400; // 小于 initial_ptu
+    try std.testing.expectError(error.InvalidQuicPtu, cfg.validate());
+    cfg.quic = .{};
+
+    // 出站槽位固定 1536，initial_ptu 不得越界
+    cfg.quic.initial_ptu = config.max_quic_tx_payload + 1;
+    cfg.quic.max_ptu = cfg.quic.initial_ptu;
+    try std.testing.expectError(error.InvalidQuicPtu, cfg.validate());
+    cfg.quic = .{};
+
+    cfg.proxy.dns_timeout_ms = 0;
+    try std.testing.expectError(error.InvalidDnsTimeout, cfg.validate());
+    cfg.proxy.dns_timeout_ms = 60_001;
+    try std.testing.expectError(error.InvalidDnsTimeout, cfg.validate());
 }
 
 test "config: driver key parses and rejects unknown values" {
@@ -429,4 +537,231 @@ test "config: duplicate string keys take last value without leaking" {
     try std.testing.expectEqualStrings("b.crt", cfg.tls.cert_file);
     try std.testing.expectEqualStrings("/v2", cfg.proxy.path_prefix);
     try std.testing.expectEqualStrings("2.2.2.2", cfg.firewall.blacklist);
+}
+
+test "config: capacity and lifecycle tuning knobs parse" {
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    var sections = Config.SectionState{};
+
+    try cfg.parseLine("[guard]", &sections);
+    try cfg.parseLine("per_ip_slots = 1024", &sections);
+    try cfg.parseLine("per_ip_probe = 24", &sections);
+    try cfg.parseLine("[firewall]", &sections);
+    try cfg.parseLine("max_entries = 512", &sections);
+    try cfg.parseLine("[proxy]", &sections);
+    try cfg.parseLine("max_upstreams = 8", &sections);
+    try cfg.parseLine("unhealthy_after = 5", &sections);
+    try cfg.parseLine("dns_poll_interval_us = 2000", &sections);
+    try cfg.parseLine("dns_retry_interval_us = 750", &sections);
+    try cfg.parseLine("[tuning]", &sections);
+    try cfg.parseLine("h2_max_headers = 96", &sections);
+    try cfg.parseLine("h2_max_header_block_bytes = 32768", &sections);
+    try cfg.parseLine("h3_max_request_headers = 48", &sections);
+    try cfg.parseLine("h3_max_response_headers = 24", &sections);
+    try cfg.parseLine("metrics_interval_ms = 2000", &sections);
+    try cfg.parseLine("malloc_trim_every_ticks = 10", &sections);
+    try cfg.parseLine("drain_poll_interval_ms = 50", &sections);
+    try cfg.parseLine("drain_timeout_secs = 9", &sections);
+    try cfg.validate();
+
+    try std.testing.expectEqual(@as(usize, 1024), cfg.guard.per_ip_slots);
+    try std.testing.expectEqual(@as(usize, 24), cfg.guard.per_ip_probe);
+    try std.testing.expectEqual(@as(usize, 512), cfg.firewall.max_entries);
+    try std.testing.expectEqual(@as(usize, 8), cfg.proxy.max_upstreams);
+    try std.testing.expectEqual(@as(u32, 5), cfg.proxy.unhealthy_after);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.proxy.dns_poll_interval_us);
+    try std.testing.expectEqual(@as(u32, 750), cfg.proxy.dns_retry_interval_us);
+    try std.testing.expectEqual(@as(usize, 96), cfg.tuning.h2_max_headers);
+    try std.testing.expectEqual(@as(usize, 32768), cfg.tuning.h2_max_header_block_bytes);
+    try std.testing.expectEqual(@as(usize, 48), cfg.tuning.h3_max_request_headers);
+    try std.testing.expectEqual(@as(usize, 24), cfg.tuning.h3_max_response_headers);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.tuning.metrics_interval_ms);
+    try std.testing.expectEqual(@as(u32, 10), cfg.tuning.malloc_trim_every_ticks);
+    try std.testing.expectEqual(@as(u32, 50), cfg.tuning.drain_poll_interval_ms);
+    try std.testing.expectEqual(@as(u64, 9), cfg.tuning.drain_timeout_secs);
+
+    // 默认值红线：未配置时保持既有容量与节拍
+    var dflt = Config.init(std.testing.allocator);
+    defer dflt.deinit();
+    try std.testing.expectEqual(@as(usize, 4096), dflt.guard.per_ip_slots);
+    try std.testing.expectEqual(@as(usize, 16), dflt.guard.per_ip_probe);
+    try std.testing.expectEqual(@as(usize, 1024), dflt.firewall.max_entries);
+    try std.testing.expectEqual(@as(usize, 64), dflt.proxy.max_upstreams);
+    try std.testing.expectEqual(@as(u32, 3), dflt.proxy.unhealthy_after);
+    try std.testing.expectEqual(@as(usize, 128), dflt.tuning.h2_max_headers);
+    try std.testing.expectEqual(@as(u32, 1000), dflt.tuning.metrics_interval_ms);
+    try std.testing.expectEqual(@as(u64, 5), dflt.tuning.drain_timeout_secs);
+}
+
+test "config: capacity tuning rejects out-of-range values" {
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+
+    cfg.guard.per_ip_slots = 1000;
+    try std.testing.expectError(error.InvalidGuardPerIpSlots, cfg.validate());
+    cfg.guard.per_ip_slots = 4096;
+
+    cfg.guard.per_ip_probe = 0;
+    try std.testing.expectError(error.InvalidGuardPerIpProbe, cfg.validate());
+    cfg.guard.per_ip_probe = 16;
+
+    cfg.firewall.max_entries = 0;
+    try std.testing.expectError(error.InvalidFirewallMaxEntries, cfg.validate());
+    cfg.firewall.max_entries = 1024;
+
+    cfg.proxy.max_upstreams = 65;
+    try std.testing.expectError(error.InvalidMaxUpstreams, cfg.validate());
+    cfg.proxy.max_upstreams = 64;
+
+    cfg.proxy.unhealthy_after = 0;
+    try std.testing.expectError(error.InvalidUnhealthyAfter, cfg.validate());
+    cfg.proxy.unhealthy_after = 3;
+
+    cfg.proxy.dns_poll_interval_us = 49;
+    try std.testing.expectError(error.InvalidDnsPollInterval, cfg.validate());
+    cfg.proxy.dns_poll_interval_us = 1000;
+
+    cfg.tuning.metrics_interval_ms = 99;
+    try std.testing.expectError(error.InvalidMetricsInterval, cfg.validate());
+    cfg.tuning.metrics_interval_ms = 1000;
+
+    cfg.tuning.drain_timeout_secs = 3601;
+    try std.testing.expectError(error.InvalidDrainTimeout, cfg.validate());
+    cfg.tuning.drain_timeout_secs = 5;
+
+    cfg.tuning.h2_max_headers = 129;
+    try std.testing.expectError(error.InvalidH2MaxHeaders, cfg.validate());
+    cfg.tuning.h2_max_headers = 128;
+
+    cfg.tuning.h3_max_response_headers = 33;
+    try std.testing.expectError(error.InvalidH3ResponseHeaders, cfg.validate());
+    cfg.tuning.h3_max_response_headers = 32;
+
+    try cfg.validate();
+}
+
+test "config: [[redirects]] parses from/to/status and rejects invalid from" {
+    const tmp: [*:0]const u8 = "zig-test-redirects.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[[redirects]]
+        \\from = "/old"
+        \\to = "/new"
+        \\status = 301
+        \\[[redirects]]
+        \\from = "relative"
+        \\to = "/x"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-redirects.toml");
+    try std.testing.expectEqual(@as(usize, 1), cfg.redirects.items.len);
+    try std.testing.expectEqualStrings("/old", cfg.redirects.items[0].from);
+    try std.testing.expectEqualStrings("/new", cfg.redirects.items[0].to);
+    try std.testing.expectEqual(@as(u16, 301), cfg.redirects.items[0].status);
+}
+
+test "config: [[headers]] parses and scopes name/value per table" {
+    const tmp: [*:0]const u8 = "zig-test-headers.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[[headers]]
+        \\match = "/a"
+        \\name = "X-Frame-Options"
+        \\value = "DENY"
+        \\[[headers]]
+        \\match = "bad"
+        \\name = "X-Leak"
+        \\value = "no"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-headers.toml");
+    try std.testing.expectEqual(@as(usize, 1), cfg.headers.items.len);
+    try std.testing.expectEqualStrings("/a", cfg.headers.items[0].match);
+    try std.testing.expectEqualStrings("X-Frame-Options", cfg.headers.items[0].name);
+    try std.testing.expectEqualStrings("DENY", cfg.headers.items[0].value);
+}
+
+test "config: [[rewrites]] parses from/to and rejects non-'/' targets" {
+    const tmp: [*:0]const u8 = "zig-test-rewrites.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[[rewrites]]
+        \\from = "/assets"
+        \\to = "/static"
+        \\[[rewrites]]
+        \\from = "/bad"
+        \\to = "relative"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-rewrites.toml");
+    // 第二个表的 to 非法 → 该 from 保留但 to 为空（wire 阶段跳过），不污染第一个表。
+    try std.testing.expectEqual(@as(usize, 2), cfg.rewrites.items.len);
+    try std.testing.expectEqualStrings("/assets", cfg.rewrites.items[0].from);
+    try std.testing.expectEqualStrings("/static", cfg.rewrites.items[0].to);
+    try std.testing.expectEqualStrings("/bad", cfg.rewrites.items[1].from);
+    try std.testing.expectEqualStrings("", cfg.rewrites.items[1].to);
+}
+
+test "config: [logging] level parses and keeps previous on invalid" {
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    var sections = Config.SectionState{};
+    try cfg.parseLine("[logging]", &sections);
+    try cfg.parseLine("level = \"info\"", &sections);
+    try std.testing.expectEqual(std.log.Level.info, cfg.logging.level);
+    try cfg.parseLine("level = \"bogus\"", &sections);
+    try std.testing.expectEqual(std.log.Level.info, cfg.logging.level);
+}
+
+test "config: [[sites]] parses host/root per table" {
+    const tmp: [*:0]const u8 = "zig-test-sites.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[[sites]]
+        \\host = "a.example"
+        \\root = "/srv/a"
+        \\[[sites]]
+        \\host = "b.example"
+        \\root = "/srv/b"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-sites.toml");
+    try std.testing.expectEqual(@as(usize, 2), cfg.sites.items.len);
+    try std.testing.expectEqualStrings("a.example", cfg.sites.items[0].host);
+    try std.testing.expectEqualStrings("/srv/a", cfg.sites.items[0].root);
+    try std.testing.expectEqualStrings("b.example", cfg.sites.items[1].host);
+    try std.testing.expectEqualStrings("/srv/b", cfg.sites.items[1].root);
 }

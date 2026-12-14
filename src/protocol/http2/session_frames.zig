@@ -64,6 +64,12 @@ fn dispatchHeaderBlock(
         }
     };
 
+    // 运行时头字段上限（[tuning].h2_max_headers，<= 编译期数组容量）。
+    if (n > ctx.server_ctx.h2_header_limit) {
+        resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+        return;
+    }
+
     var req_path: []const u8 = "/";
     var req_method: http_types.Method = .GET;
     for (hp_headers[0..n]) |h| {
@@ -140,7 +146,7 @@ fn respondStream(
     router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
 
     const head_only = method == .HEAD;
-    if (!resp.emitResponseHeaders(ctx, stream_id, res.status, res.body.len > 0 and !head_only)) {
+    if (!resp.emitResponseHeadersEx(ctx, stream_id, res.status, res.headers, res.body.len > 0 and !head_only)) {
         stream.releaseStream(ctx, s); // tx 满：丢弃本响应（与旧行为一致），但必须回收槽位
         return;
     }
@@ -252,7 +258,7 @@ pub fn handleHeadersFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_fl
     } else {
         // 无 END_HEADERS：进入聚合，等待 CONTINUATION（§6.10）。
         // 必须拷贝进 arena：rx_buffer 稍后会被压缩/复用，不能持有其切片。
-        if (hpack_block.len > ctx_mod.h2_max_header_block_bytes) {
+        if (hpack_block.len > ctx.server_ctx.h2_header_block_limit) {
             resp.writeGoaway(ctx, c.ERR_PROTOCOL);
             return error.H2ProtocolError;
         }
@@ -273,7 +279,7 @@ pub fn handleContinuationFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, fra
         resp.writeGoaway(ctx, c.ERR_PROTOCOL); // 无对应 HEADERS / 流号不匹配
         return error.H2ProtocolError;
     }
-    if (ctx.h2_hdr_block.items.len + payload.len > ctx_mod.h2_max_header_block_bytes) {
+    if (ctx.h2_hdr_block.items.len + payload.len > ctx.server_ctx.h2_header_block_limit) {
         resp.writeGoaway(ctx, c.ERR_PROTOCOL); // 无界聚合防护
         return error.H2ProtocolError;
     }

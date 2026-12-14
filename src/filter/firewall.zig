@@ -49,6 +49,8 @@ pub const Firewall = struct {
     /// 黑名单 IPv4（网络序），启动期加载的只读快照
     list: [max_blacklist]u32 = [_]u32{0} ** max_blacklist,
     count: usize = 0,
+    /// 运行时有效容量（<= 编译期容量）
+    capacity: usize = max_blacklist,
     unknown_peer: UnknownPeerPolicy = .allow,
     /// 命中拦截计数（观测）
     blocked: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -79,6 +81,11 @@ pub const Firewall = struct {
         self.readers.store(0, .release);
     }
 
+    /// 配置黑名单运行时容量（[firewall].max_entries）；需在 configure/loadList 前调用。
+    pub fn setMaxEntries(self: *Firewall, entries: usize) void {
+        self.capacity = @min(@max(entries, 1), max_blacklist);
+    }
+
     /// 从逗号分隔字符串加载黑名单；非空有效条目使 enabled=true。
     pub fn loadList(self: *Firewall, csv: []const u8) void {
         self.configure(true, csv, .allow);
@@ -93,11 +100,11 @@ pub const Firewall = struct {
                 const trimmed = std.mem.trim(u8, tok, " \t\r");
                 if (trimmed.len == 0) continue;
                 if (parseIp4(trimmed)) |ip| {
-                    if (parsed_count < max_blacklist) {
+                    if (parsed_count < self.capacity) {
                         parsed[parsed_count] = ip;
                         parsed_count += 1;
                     } else {
-                        std.log.err("[FIREWALL] blacklist capacity {d} exceeded, skip: {s}", .{ max_blacklist, trimmed });
+                        std.log.warn("[FIREWALL] blacklist capacity {d} exceeded, skip: {s}", .{ self.capacity, trimmed });
                     }
                 } else {
                     std.log.warn("[FIREWALL] invalid blacklist IPv4 (skipped): {s}", .{trimmed});
@@ -278,4 +285,19 @@ test "firewall: concurrent policy reload and peer checks complete" {
     for (threads) |thread| thread.join();
     try std.testing.expect(checks.load(.monotonic) > 0);
     try std.testing.expect(fw.allowPeer(0, false));
+}
+
+test "firewall: runtime max entries limits parsed blacklist" {
+    var fw = Firewall{};
+    try std.testing.expectEqual(max_blacklist, fw.capacity);
+    fw.setMaxEntries(2);
+    fw.loadList("10.0.0.1, 10.0.0.2, 10.0.0.3");
+    try std.testing.expectEqual(@as(usize, 2), fw.count);
+    try std.testing.expect(fw.isBlockedIp4(parseIp4("10.0.0.1").?));
+    try std.testing.expect(!fw.isBlockedIp4(parseIp4("10.0.0.3").?));
+
+    fw.setMaxEntries(0);
+    try std.testing.expectEqual(@as(usize, 1), fw.capacity);
+    fw.setMaxEntries(99999);
+    try std.testing.expectEqual(max_blacklist, fw.capacity);
 }

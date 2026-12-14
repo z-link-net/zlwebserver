@@ -23,7 +23,7 @@ fn milliTimestamp() i64 {
     var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
     const rc = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
     if (std.os.linux.errno(rc) == .SUCCESS) {
-        return @intCast(ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000));
+        return @intCast(ts.sec * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms));
     }
     return 0;
 }

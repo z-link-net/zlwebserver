@@ -6,7 +6,7 @@
 > 简版入口：[中文速览](docs/overview.md) ｜ English overview: [docs/overview_en.md](docs/overview_en.md).
 > 状态：CURRENT（2026-12-11 源码核查）。
 
-zlwebserver 通过 zlcore 注入 socket 与 QUIC 类型，业务层（HTTP/TLS/路由）与网络后端解耦。`build.zig.zon` 仅依赖 `zlcore`：2026-12 起不再直接依赖或链接 zlstack、zlquic，源码中无 `@import("zlstack")`、无 `extern fn`。规模为 `src/` 下 114 个 .zig 文件、23,920 行，顶层测试 285 个（283 命名 + 2 匿名）。
+zlwebserver 通过 zlcore 注入 socket 与 QUIC 类型，业务层（HTTP/TLS/路由）与网络后端解耦。`build.zig.zon` 仅依赖 `zlcore`：2026-12 起不再直接依赖或链接 zlstack、zlquic，源码中无 `@import("zlstack")`、无 `extern fn`。规模为 `src/` 下 114 个 .zig 文件、24,766 行，顶层测试 306 个（304 命名 + 2 匿名）。
 
 ## 核心特性
 

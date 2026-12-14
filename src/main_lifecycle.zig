@@ -13,13 +13,24 @@ const decouple_mod = @import("core/decouple.zig");
 const trace = @import("core/trace.zig");
 const health_mod = @import("core/health_check.zig");
 const server_instance = @import("core/server_instance.zig");
+const server_context = @import("core/server_context.zig");
+const runtime_tuning = @import("core/runtime_tuning.zig");
 const guard_mod = @import("filter/guard.zig");
 const firewall_mod = @import("filter/firewall.zig");
-const parser_gen_mod = @import("protocol/http1/parser_gen.zig");
-const router_gen_mod = @import("router/router_gen.zig");
+const access_log_mod = @import("filter/access_log.zig");
+const metrics_mod = @import("filter/metrics.zig");
 const swallowed = @import("core/swallowed.zig");
 const env = @import("main_env.zig");
 const boot = @import("main_boot.zig");
+
+/// 毫秒 → timespec（0 按 1ms 处理，避免忙等）。
+fn msToTimespec(ms: u32) std.os.linux.timespec {
+    const value: u64 = @max(ms, 1);
+    return .{
+        .sec = @intCast(value / std.time.ms_per_s),
+        .nsec = @intCast((value % std.time.ms_per_s) * std.time.ns_per_ms),
+    };
+}
 
 var global_cfg_man: ?*config_man.ConfigManager = null;
 var g_running = std.atomic.Value(bool).init(true);
@@ -120,95 +131,69 @@ fn runtimeExpired(start_ns: i128, max_runtime_ns: i128) bool {
     return false;
 }
 
-/// 后台维护线程：每秒刷新指标并周期性 malloc_trim。
-fn spawnTimerThread() !void {
-    const timer_thread = try std.Thread.spawn(.{}, struct {
+/// 后台维护线程：按 [tuning].metrics_interval_ms 刷新指标并周期性 malloc_trim。
+/// 线程句柄存放在 ServerContext，关停时 join 后再销毁上下文（避免 UAF）。
+fn spawnTimerThread(server_ctx: *server_context.ServerContext) !void {
+    server_ctx.timer_thread = try std.Thread.spawn(.{}, struct {
         extern "c" fn malloc_trim(pad: usize) c_int;
 
-        // #region debug-point timer-stall
-        fn dbgNs() i128 {
-            var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
-            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
-            return @as(i128, ts.sec) * 1_000_000_000 + ts.nsec;
-        }
-
-        fn dbgMark(label: []const u8, t0: i128) void {
-            const dt = dbgNs() - t0;
-            if (dt > 50 * std.time.ns_per_ms) {
-                std.log.warn("[DBG_STALL] {s} {d}ms", .{ label, @divTrunc(dt, std.time.ns_per_ms) });
-            }
-        }
-        // #endregion
-
-        fn run() void {
+        fn run(ctx: *server_context.ServerContext) void {
             var trim_tick: usize = 0;
             while (g_running.load(.acquire)) {
-                _ = std.os.linux.nanosleep(&.{ .sec = 1, .nsec = 0 }, null);
-                // #region debug-point timer-stall
-                var _dbg_t = dbgNs();
-                // #endregion
+                const interval_ts = msToTimespec(ctx.lifecycle_metrics_interval_ms.load(.monotonic));
+                _ = std.os.linux.nanosleep(&interval_ts, null);
                 @import("filter/metrics.zig").MetricsFilter.logReport();
-                // #region debug-point timer-stall
-                dbgMark("logReport", _dbg_t);
-                _dbg_t = dbgNs();
-                // #endregion
                 const path = resolveRunDir();
                 @import("filter/metrics.zig").MetricsFilter.writeProcFile(path) catch {
                     swallowed.note(.write_proc);
                 };
-                // #region debug-point timer-stall
-                dbgMark("metricsProc", _dbg_t);
-                _dbg_t = dbgNs();
-                // #endregion
                 @import("observability/timeout_export.zig").writeProcFile(path) catch {
                     swallowed.note(.write_proc);
                 };
-                // #region debug-point timer-stall
-                dbgMark("timeoutProc", _dbg_t);
-                _dbg_t = dbgNs();
-                // #endregion
                 @import("observability/path_stage_export.zig").writeProcFile(path) catch {
                     swallowed.note(.write_proc);
                 };
-                // #region debug-point timer-stall
-                dbgMark("pathStageProc", _dbg_t);
-                _dbg_t = dbgNs();
-                // #endregion
 
                 trim_tick += 1;
-                if (trim_tick >= 5) {
+                if (trim_tick >= @max(ctx.lifecycle_malloc_trim_ticks.load(.monotonic), 1)) {
                     trim_tick = 0;
                     _ = malloc_trim(0);
-                    // #region debug-point timer-stall
-                    dbgMark("malloc_trim", _dbg_t);
-                    // #endregion
                 }
             }
         }
-    }.run, .{});
-    timer_thread.detach();
+    }.run, .{server_ctx});
+}
+
+/// 停止并等待后台维护线程退出。
+fn stopTimerThread(server_ctx: *server_context.ServerContext) void {
+    g_running.store(false, .release);
+    if (server_ctx.timer_thread) |thread| {
+        thread.join();
+        server_ctx.timer_thread = null;
+    }
 }
 
 /// 执行配置热加载并重放可热更参数快照。
-fn applyHotReload() void {
+fn applyHotReload(server_ctx: *server_context.ServerContext) void {
     if (global_cfg_man) |mgr| {
         if (mgr.reload()) |_| {
             // P2: reload 成功后重放可热更参数快照
             // （upstreams/static_root 仍按 V1 决策需重启生效）
             const nc = mgr.get();
             guard_mod.global.configure(nc.guard.enabled, nc.guard.rate, nc.guard.burst);
+            guard_mod.global.configurePerIpLimits(nc.guard.per_ip_slots, nc.guard.per_ip_probe);
             guard_mod.global.configurePerIp(nc.guard.per_ip_rate, nc.guard.per_ip_burst);
+            firewall_mod.global.setMaxEntries(nc.firewall.max_entries);
             firewall_mod.global.configure(nc.firewall.enabled, nc.firewall.blacklist, nc.firewall.unknown_peer);
             if (nc.firewall.enabled and nc.firewall.unknown_peer == .allow) std.log.warn("firewall: unknown peer identities bypass the IPv4 blacklist", .{});
             if (nc.firewall.enabled and nc.firewall.unknown_peer == .reject) std.log.warn("firewall: rejecting peers without IPv4 identity; zlstack and unsupported IPv6 paths may all receive 403", .{});
             if (nc.guard.per_ip_rate > 0) std.log.warn("guard: per-IP limiting does not protect requests with unknown peer identity", .{});
-            parser_gen_mod.max_body_bytes = nc.max_body_bytes;
-            const reload_quic_port = if (nc.enable_http3) nc.quic_port else 0;
-            router_gen_mod.setAltSvcPort(reload_quic_port);
-            if (build_options.http3) {
-                @import("protocol/http3/adapter.zig").setAltSvcPort(reload_quic_port);
-            }
-            std.log.info("[CONFIG] hot reload applied: guard={s} firewall={s} max_body_bytes={d} http3={s}", .{ if (nc.guard.enabled) "on" else "off", if (nc.firewall.enabled) "on" else "off", nc.max_body_bytes, if (nc.enable_http3) "on" else "off" });
+            runtime_tuning.apply(server_ctx, nc);
+            server_ctx.lifecycle_drain_timeout_secs = env.parseDrainTimeoutSecs(nc.tuning.drain_timeout_secs);
+            access_log_mod.configureFor(server_ctx, nc.access_log.enabled, nc.access_log.path);
+            metrics_mod.configureHttp(nc.metrics.http_enabled, nc.metrics.http_path, nc.metrics.allowlist, nc.metrics.allow_unknown_peer);
+            access_log_mod.configureRotationFor(server_ctx, nc.access_log.max_size_bytes, nc.access_log.keep_files, nc.access_log.max_age_secs);
+            std.log.info("[CONFIG] hot reload applied: guard={s} firewall={s} max_header_bytes={d} max_body_bytes={d} http3={s}", .{ if (nc.guard.enabled) "on" else "off", if (nc.firewall.enabled) "on" else "off", nc.max_header_bytes, nc.max_body_bytes, if (nc.enable_http3) "on" else "off" });
         } else |err| {
             std.log.err("[CONFIG] 热加载失败: {s}", .{@errorName(err)});
         }
@@ -219,7 +204,7 @@ fn applyHotReload() void {
 const DrainStageResult = enum { not_draining, draining, exit };
 
 /// 处理优雅关闭的排空阶段。
-fn handleDrainStage(drain_start_ns: *i128, drain_timeout_secs: u64) DrainStageResult {
+fn handleDrainStage(ctx: *server_context.ServerContext, drain_start_ns: *i128) DrainStageResult {
     if (!g_draining.load(.acquire)) return .not_draining;
     if (drain_start_ns.* == 0) {
         drain_start_ns.* = monotonicNowNs();
@@ -232,7 +217,8 @@ fn handleDrainStage(drain_start_ns: *i128, drain_timeout_secs: u64) DrainStageRe
         return .exit;
     }
 
-    // 检查排空超时
+    // 检查排空超时（热加载可更新）
+    const drain_timeout_secs = ctx.lifecycle_drain_timeout_secs;
     const now_ns = monotonicNowNs();
     const elapsed_secs = @as(u64, @intCast(@divTrunc(now_ns - drain_start_ns.*, std.time.ns_per_s)));
     if (elapsed_secs >= drain_timeout_secs) {
@@ -241,11 +227,13 @@ fn handleDrainStage(drain_start_ns: *i128, drain_timeout_secs: u64) DrainStageRe
     }
 
     // 排空中每秒报告进度
-    if (elapsed_secs > 0 and @mod(now_ns - drain_start_ns.*, std.time.ns_per_s) < 100 * std.time.ns_per_ms) {
+    const drain_log_window_ns = @as(u64, ctx.lifecycle_drain_poll_ms) * std.time.ns_per_ms;
+    if (elapsed_secs > 0 and @mod(now_ns - drain_start_ns.*, std.time.ns_per_s) < drain_log_window_ns) {
         std.log.info("[SHUTDOWN] 排空中... 活跃连接={d} 已等待={d}s/{d}s", .{ active, elapsed_secs, drain_timeout_secs });
     }
 
-    _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 100 * 1000 * 1000 }, null);
+    const poll_ts = msToTimespec(ctx.lifecycle_drain_poll_ms);
+    _ = std.os.linux.nanosleep(&poll_ts, null);
     return .draining;
 }
 
@@ -344,17 +332,24 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
     defer instance.destroy();
 
     // 访问日志开关（默认关闭；修改需重启）
-    instance.configureAccessLog(cfg.access_log.enabled, cfg.access_log.path);
+    instance.configureAccessLog(cfg.access_log.enabled, cfg.access_log.path, cfg.access_log.max_size_bytes, cfg.access_log.keep_files, cfg.access_log.max_age_secs);
+    metrics_mod.configureHttp(cfg.metrics.http_enabled, cfg.metrics.http_path, cfg.metrics.allowlist, cfg.metrics.allow_unknown_peer);
 
     boot.wireStaticServing(&instance.ctx, allocator, cfg);
     boot.wireFilters(&instance.ctx, cfg);
-    boot.wireBodyAndAltSvc(&instance.ctx, cfg);
     boot.wireProxy(&instance.ctx, cfg);
+    boot.wireRedirects(&instance.ctx, cfg);
+    boot.wireResponseHeaders(&instance.ctx, cfg);
+    boot.wireRewrites(&instance.ctx, cfg);
+    boot.wireSites(&instance.ctx, cfg);
+    runtime_tuning.apply(&instance.ctx, cfg);
+    instance.ctx.lifecycle_drain_timeout_secs = env.parseDrainTimeoutSecs(cfg.tuning.drain_timeout_secs);
     boot.wireTuning(Net, cfg);
 
     const max_runtime_ns = env.parseMaxRuntimeNs();
     setConfiguredRunDir(cfg.metrics.proc_dir);
-    try spawnTimerThread();
+    try spawnTimerThread(&instance.ctx);
+    defer stopTimerThread(&instance.ctx);
 
     const worker_count = try boot.resolveWorkerCount(Net, allocator, cfg);
     try boot.ensureNetRuntime(Net);
@@ -369,19 +364,18 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
 
     const start_ns = runtimeStartNs(max_runtime_ns);
     var watchdog = WatchdogState.init();
-    const drain_timeout_secs = env.parseDrainTimeoutSecs();
     var drain_start_ns: i128 = 0;
 
     // 主循环：正常运行 + 排空阶段
     while (g_running.load(.acquire)) {
         // P0-fix: 在主线程安全地执行配置热加载（信号处理器仅置标志）
-        if (g_reload_requested.swap(false, .acq_rel)) applyHotReload();
+        if (g_reload_requested.swap(false, .acq_rel)) applyHotReload(&instance.ctx);
         if (max_runtime_ns > 0 and runtimeExpired(start_ns, max_runtime_ns)) break;
 
         // ============================================================================
         // 排空阶段处理
         // ============================================================================
-        switch (handleDrainStage(&drain_start_ns, drain_timeout_secs)) {
+        switch (handleDrainStage(&instance.ctx, &drain_start_ns)) {
             .exit => break,
             .draining => continue,
             .not_draining => {},
@@ -391,7 +385,8 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
         // 正常运行阶段：watchdog 监控
         // ============================================================================
         watchdog.sample();
-        _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 100 * 1000 * 1000 }, null);
+        const poll_ts = msToTimespec(instance.ctx.lifecycle_drain_poll_ms);
+        _ = std.os.linux.nanosleep(&poll_ts, null);
     }
 
     // P3: 停止健康检查线程（模块级 should_stop 收敛，分片 sleep 保证响应；

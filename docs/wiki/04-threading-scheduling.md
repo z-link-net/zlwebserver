@@ -44,7 +44,7 @@
 5. busy 分支每 `control_busy_poll_interval` 轮调一次非阻塞 wait 驱动控制面 accept（P0-PERF 修复：事件密集时 waitOn 从不执行导致新连接建不了的活锁）。
 6. `serviceProxyConnects(now)`：推进异步建桥 pending 清单（P2 机制）。
 7. `flushSendQueue()`：批量刷新发送队列（1024 容量 scratch 批）。
-8. 定期 `cleanupTimeouts`：由 4 层分级时间轮（`zlcore.timer_wheel.TimerWheel`，256 槽/层）驱动连接超时；热循环内清理调用节拍固定 10ms（`cleanupTcpIfDue`）。历史 `cleanup_interval_ns` 字段已移除，见 §5 注。
+8. 定期 `cleanupTimeouts`：由 4 层分级时间轮（`zlcore.timer_wheel.TimerWheel`，256 槽/层）驱动连接超时；热循环内清理调用节拍由 `[tuning].tcp_cleanup_interval_ms` 决定（默认 10ms，`cleanupTcpIfDue`）。历史 `cleanup_interval_ns` 字段已移除，见 §5 注。
 
 时间戳优化：`now` 每 128 轮才刷新一次（perf 实测 `clock_gettime` 曾占 Worker.run ~19% CPU）。
 
@@ -62,7 +62,7 @@
 | `proxy_slots` / `proxy_pending` | `[proxy_slot_capacity]` 数组 | 外联槽池 + pending 清单，worker 独占无锁 |
 | `local_stats` / `path_diag` | `LocalStats` / `WorkerPathDiag` | 线程本地计数，定期批量汇总到 global_state，降低原子竞争 |
 
-超时默认（[worker_ops_init.zig](../../src/core/worker_ops_init.zig)）：`idle_timeout` 取 `keepalive.idle_timeout_secs`（env `ZLWEBSERVER_IDLE_TIMEOUT_SECS`）、`keepalive_timeout` 同源（env `ZLWEBSERVER_KEEPALIVE_TIMEOUT_SECS`）、`keepalive_max_requests`（env `ZLWEBSERVER_KEEPALIVE_MAX_REQUESTS`）、`max_conns_per_worker` 取配置（env `ZLWEBSERVER_MAX_CONNS_PER_WORKER` 优先）、worker 容量和 `WORKER_BUFFER_POOL_SIZE` 中的最小值。另：历史 env `ZLWEBSERVER_CLEANUP_INTERVAL_SECS` 已无对应字段，设置时仅在启动告警一次；实际超时清理节拍固定 10ms（`cleanupTcpIfDue`，时间轮/到期堆判定）。
+超时默认（[worker_ops_init.zig](../../src/core/worker_ops_init.zig)）：`idle_timeout` 取 `keepalive.idle_timeout_secs`（env `ZLWEBSERVER_IDLE_TIMEOUT_SECS`）、`keepalive_timeout` 同源（env `ZLWEBSERVER_KEEPALIVE_TIMEOUT_SECS`）、`keepalive_max_requests`（env `ZLWEBSERVER_KEEPALIVE_MAX_REQUESTS`）、`max_conns_per_worker` 取配置（env `ZLWEBSERVER_MAX_CONNS_PER_WORKER` 优先）、worker 容量和 `WORKER_BUFFER_POOL_SIZE` 中的最小值。另：历史 env `ZLWEBSERVER_CLEANUP_INTERVAL_SECS` 已废弃，设置时仅在启动告警一次；超时清理节拍由 `[tuning].tcp_cleanup_interval_ms` / `quic_cleanup_interval_ms`（env `ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS` / `ZLWEBSERVER_QUIC_CLEANUP_INTERVAL_MS`）驱动，默认 10ms / 1ms（`cleanupTcpIfDue`，时间轮/到期堆判定）。
 
 ## 6. CPU 亲和性
 

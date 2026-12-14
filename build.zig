@@ -18,6 +18,22 @@ pub fn build(b: *std.Build) void {
     const native_tracked_packets = b.option(usize, "native-tracked-packets", "Native QUIC per-packet-space tracking capacity") orelse 64;
     // HTTP/2 单连接并发流上限（同时决定每连接定长流槽数组；内存随该值线性增长）。
     const h2_max_streams = b.option(usize, "h2-max-streams", "HTTP/2 MAX_CONCURRENT_STREAMS and per-connection stream slots, 1..=128 (default 16)") orelse 16;
+    // 静态文件头缓存布局（编译期容量）：运行时配置无法改变定长数组尺寸。
+    const static_inline_max_bytes = @max(1, b.option(usize, "static-inline-max-bytes", "Static response inline body threshold in bytes (default 4096)") orelse 4096);
+    const static_cache_key_max = @max(1, b.option(usize, "static-cache-key-max", "Static header-cache key length in bytes (default 256)") orelse 256);
+    const static_cache_slots = @max(1, b.option(usize, "static-cache-slots", "Static header-cache ring slots per worker thread (default 4)") orelse 4);
+    // 静态路径拼接缓冲大小（编译期，栈上定长数组；过大将增加栈占用）。
+    const static_path_max = @max(64, b.option(usize, "static-path-max", "Static path buffer size in bytes (default 512)") orelse 512);
+    // Worker 单轮 flush 批量上限（编译期循环上限）。
+    const worker_flush_batch = @max(1, b.option(usize, "worker-flush-batch", "Worker flush batch capacity (default 1024)") orelse 1024);
+    // Worker 队列/池容量（默认与历史常量一致）。
+    const worker_buffer_pool = @max(1, b.option(usize, "worker-buffer-pool", "Worker buffer/send pool capacity (default 8192)") orelse 8192);
+    const worker_task_queue = @max(1, b.option(usize, "worker-task-queue", "Cross-worker task queue capacity (default 65536)") orelse 65536);
+    const worker_udp_queue = @max(1, b.option(usize, "worker-udp-queue", "QUIC UDP event queue capacity (default 8192)") orelse 8192);
+    // decouple 队列容量（定长环形缓冲；默认与历史常量一致）。
+    const decouple_conn_queue = @max(1, b.option(usize, "decouple-conn-queue", "Decouple per-connection queue capacity (default 1024)") orelse 1024);
+    const decouple_listener_queue = @max(1, b.option(usize, "decouple-listener-queue", "Decouple listener queue capacity (default 65536)") orelse 65536);
+    const decouple_event_queue = @max(1, b.option(usize, "decouple-event-queue", "Decouple event queue capacity (default 65536)") orelse 65536);
 
     const options = b.addOptions();
     options.addOption(bool, "enable_zlstack", enable_zlstack);
@@ -25,6 +41,17 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "http2", http2);
     options.addOption(bool, "http3", http3);
     options.addOption(usize, "h2_max_streams", h2_max_streams);
+    options.addOption(usize, "static_inline_max_bytes", static_inline_max_bytes);
+    options.addOption(usize, "static_cache_key_max", static_cache_key_max);
+    options.addOption(usize, "static_cache_slots", static_cache_slots);
+    options.addOption(usize, "static_path_max", static_path_max);
+    options.addOption(usize, "worker_flush_batch", worker_flush_batch);
+    options.addOption(usize, "worker_buffer_pool", worker_buffer_pool);
+    options.addOption(usize, "worker_task_queue", worker_task_queue);
+    options.addOption(usize, "worker_udp_queue", worker_udp_queue);
+    options.addOption(usize, "decouple_conn_queue", decouple_conn_queue);
+    options.addOption(usize, "decouple_listener_queue", decouple_listener_queue);
+    options.addOption(usize, "decouple_event_queue", decouple_event_queue);
 
     const options_witness = b.addModule("build_options_witness", .{
         .root_source_file = b.path("src/build_options_witness.zig"),

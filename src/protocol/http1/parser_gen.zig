@@ -2,11 +2,15 @@
 const std = @import("std");
 const ctx_mod = @import("../../pipeline/context.zig");
 const SimdParser = @import("simd_parser.zig").SimdParser;
+const port_defaults = @import("../../core/port_defaults.zig");
 
-const max_header_bytes = 16 * 1024;
+/// HTTP/1 请求行 + 头部字节上限默认值（配置项 max_header_bytes 的默认值）。
+pub const default_max_header_bytes = port_defaults.default_max_header_bytes;
+/// 请求头字节上限；main 启动/热加载时以 cfg.max_header_bytes 覆盖。
+pub var max_header_bytes: usize = default_max_header_bytes;
 /// 请求体字节上限（P2-config: 此前编译期硬编码；main 启动/热加载时以
-/// cfg.max_body_bytes 覆盖，H2 会话 body 上限共用该值）。默认 1MB 兼容旧行为。
-pub var max_body_bytes: usize = 1024 * 1024;
+/// cfg.max_body_bytes 覆盖，H2 会话 body 上限共用该值）。
+pub var max_body_bytes: usize = port_defaults.default_max_body_bytes;
 
 fn parseContentLength(value: []const u8) !usize {
     const trimmed = std.mem.trim(u8, value, " \t");
@@ -54,6 +58,16 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
             } else {
                 content_length = parsed;
             }
+        } else if (std.ascii.eqlIgnoreCase(name, "if-none-match")) {
+            ctx.if_none_match = std.mem.trim(u8, value, " \t");
+        } else if (std.ascii.eqlIgnoreCase(name, "if-modified-since")) {
+            ctx.if_modified_since = std.mem.trim(u8, value, " \t");
+        } else if (std.ascii.eqlIgnoreCase(name, "range")) {
+            ctx.range = std.mem.trim(u8, value, " \t");
+        } else if (std.ascii.eqlIgnoreCase(name, "accept-encoding")) {
+            ctx.accept_encoding = std.mem.trim(u8, value, " \t");
+        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
+            ctx.host = std.mem.trim(u8, value, " \t");
         }
     }
     if (has_transfer_encoding and content_length != null) return error.AmbiguousRequestFraming;
@@ -62,7 +76,8 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
     const body_len = content_length orelse 0;
     if (body_len > max_body_bytes) return error.RequestTooLarge;
     const request_len = std.math.add(usize, header_len, body_len) catch return error.RequestTooLarge;
-    if (request_len > ctx.rx_buffer.len and !ctx.hasZeroCopyRx()) return error.RequestTooLarge;
+    // 超出 rx_buffer 的请求由 pipeline 的跨 recv 累积缓冲承接（上限由
+    // max_header_bytes + max_body_bytes 约束），此处只等待数据齐备。
     if (request_len > data.len) {
         ctx.req_len = request_len;
         return false;
@@ -431,12 +446,12 @@ test "parser_gen: Transfer-Encoding is rejected and never treated as a following
 }
 
 test "parser_gen: HTTP1 framing bounds headers and bodies and rejects folded framing fields" {
-    var rx: [max_header_bytes + 64]u8 = undefined;
+    var rx: [default_max_header_bytes + 64]u8 = undefined;
     var tx: [64]u8 = undefined;
     var ctx = ctx_mod.RequestContext{ .id = 25, .arena = std.heap.ArenaAllocator.init(std.testing.allocator), .rx_buffer = &rx, .tx_buffer = &tx };
     defer ctx.deinit();
     @memset(&rx, 'x');
-    ctx.rx_len = max_header_bytes;
+    ctx.rx_len = default_max_header_bytes;
     try std.testing.expectError(error.RequestTooLarge, parse(&ctx));
     const too_large = "POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n";
     @memcpy(rx[0..too_large.len], too_large);

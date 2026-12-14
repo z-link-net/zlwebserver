@@ -114,14 +114,14 @@ pub fn init(comptime Net: type, comptime Self: type, allocator: std.mem.Allocato
     self.tcp_pool = try conn_pool.TcpConnPool(ctx_mod.RequestContext).init(allocator, capacity);
     errdefer self.tcp_pool.deinit(allocator);
 
-    self.rx_pool = try buffer_pool.BufferPool(4096, worker_base.WORKER_BUFFER_POOL_SIZE).init();
+    self.rx_pool = try buffer_pool.BufferPool(worker_base.WORKER_IO_BUFFER_SIZE, worker_base.WORKER_BUFFER_POOL_SIZE).init();
     errdefer self.rx_pool.deinit();
-    self.tx_pool = try buffer_pool.BufferPool(4096, worker_base.WORKER_BUFFER_POOL_SIZE).init();
+    self.tx_pool = try buffer_pool.BufferPool(worker_base.WORKER_IO_BUFFER_SIZE, worker_base.WORKER_BUFFER_POOL_SIZE).init();
     errdefer self.tx_pool.deinit();
 
     self.task_queue = try allocator.create(mpsc_queue.MpscQueue(u64));
     errdefer allocator.destroy(self.task_queue);
-    self.task_queue.* = try mpsc_queue.MpscQueue(u64).init(allocator, 65536);
+    self.task_queue.* = try mpsc_queue.MpscQueue(u64).init(allocator, worker_base.WORKER_TASK_QUEUE_CAPACITY);
     errdefer self.task_queue.deinit(allocator);
 
     self.send_queue = try allocator.create(ring.SpscRing(u64, worker_base.WORKER_BUFFER_POOL_SIZE));
@@ -155,13 +155,15 @@ fn initRuntimeDefaults(comptime Net: type, self: anytype, cpu_id: usize, capacit
             cpu_id, requested_conn_limit, self.max_conns_per_worker,
         });
     }
-    // 历史 env 无消费点（清理节拍固定 10ms）；仍设置时告警一次，避免用户误判生效。
+    // 历史 env 已废弃：清理节拍改由 [tuning] 配置驱动。
     if (cpu_id == 0 and std.c.getenv("ZLWEBSERVER_CLEANUP_INTERVAL_SECS") != null) {
-        std.log.warn("ZLWEBSERVER_CLEANUP_INTERVAL_SECS is ignored: TCP timeout cleanup cadence is fixed at 10ms", .{});
+        std.log.warn("ZLWEBSERVER_CLEANUP_INTERVAL_SECS is deprecated; use [tuning].tcp_cleanup_interval_ms or ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS", .{});
     }
     self.idle_timeout_ns = envSeconds("ZLWEBSERVER_IDLE_TIMEOUT_SECS", cfg.keepalive.idle_timeout_secs);
     self.keepalive_max_requests = envU32Override("ZLWEBSERVER_KEEPALIVE_MAX_REQUESTS", cfg.keepalive.max_requests);
     self.keepalive_timeout_ns = envSeconds("ZLWEBSERVER_KEEPALIVE_TIMEOUT_SECS", cfg.keepalive.idle_timeout_secs);
+    self.cleanup_interval_ns = @as(i128, cfg.tuning.tcp_cleanup_interval_ms) * std.time.ns_per_ms;
+    self.quic_cleanup_interval_ns = @as(i128, cfg.tuning.quic_cleanup_interval_ms) * std.time.ns_per_ms;
     self.idle_count = 0;
     self.active_count = std.atomic.Value(usize).init(0);
     self.hot.active_tcp_conns = 0;
@@ -233,15 +235,17 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                 self.quic_hs_provider = hs_provider;
                 errdefer hs_provider.destroy();
 
+                const quic_params = cfg.quic;
                 const quic_cfg = zlcore.quic.config.QuicConfig{
                     .max_streams_bidi = max_concurrent_streams,
                     .max_streams_uni = max_concurrent_streams,
-                    .idle_timeout_ms = 10000,
+                    .idle_timeout_ms = quic_params.idle_timeout_ms,
                     .local_port = quic_port,
-                    .initial_rtt_ms = 2,
-                    .max_ack_delay_ms = 1,
-                    .ack_frequency = 4,
-                    .initial_ptu = 1472,
+                    .initial_rtt_ms = quic_params.initial_rtt_ms,
+                    .max_ack_delay_ms = quic_params.max_ack_delay_ms,
+                    .ack_frequency = @intCast(quic_params.ack_frequency),
+                    .initial_ptu = quic_params.initial_ptu,
+                    .max_ptu = quic_params.max_ptu,
                     .max_connection_id_length = quic_cid_len,
                     .worker_id = @intCast(cpu_id % 256),
                     .congestion_control = quic_cc,
@@ -267,7 +271,7 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
 fn initUdpPeerRing(comptime Net: type, self: anytype, allocator: std.mem.Allocator) void {
     _ = Net;
     if (allocator.create(mpsc_queue.MpscQueue(zlcore.quic.transport.UdpDatagramView))) |pr| {
-        if (mpsc_queue.MpscQueue(zlcore.quic.transport.UdpDatagramView).init(allocator, 8192)) |q| {
+        if (mpsc_queue.MpscQueue(zlcore.quic.transport.UdpDatagramView).init(allocator, worker_base.WORKER_UDP_QUEUE_CAPACITY)) |q| {
             pr.* = q;
             self.udp_peer_ring = pr;
         } else |_| {

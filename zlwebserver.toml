@@ -12,6 +12,22 @@ static_root = "www"
 # 每个 Worker 的连接容量与最大连接上限（8 个 Worker 合计支持 26.2 万连接）
 worker_capacity = 32768
 max_conns_per_worker = 32768
+# HTTP/1 请求行 + 头部字节上限（默认 16384，支持 SIGHUP 热加载）
+# max_header_bytes = 16384
+# H1 静态响应 Cache-Control max-age（秒，默认 3600，SIGHUP 热加载）
+# static_max_age_secs = 3600
+# Alt-Svc 缓存策略（默认 ma=86400、persist=1；HTTP/3 关闭时不下发）
+# alt_svc_max_age_secs = 86400
+# alt_svc_persist = true
+
+# QUIC 传输参数（默认值与历史硬编码一致，修改需重启）
+# [quic]
+# idle_timeout_ms = 10000
+# initial_rtt_ms = 2
+# max_ack_delay_ms = 1
+# ack_frequency = 4
+# initial_ptu = 1472
+# max_ptu = 1472
 
 # 指标/超时快照写入目录（metrics、timeout、app_stage 等 proc 文件）
 [metrics]
@@ -42,6 +58,24 @@ adaptive_spin_count = 256
 shm_magazine_capacity = 512
 # SHM 共享内存 Magazine 批量预充/归还步长（默认 256）
 shm_magazine_batch_refill = 256
+# HTTP/2 单请求头字段数上限（默认 128，范围 [16, 128]）
+# h2_max_headers = 128
+# HTTP/2 头块聚合上限（字节，默认 65536）
+# h2_max_header_block_bytes = 65536
+# HTTP/3 请求/响应头条目上限（默认 64 / 32）
+# h3_max_request_headers = 64
+# h3_max_response_headers = 32
+# 后台指标刷新间隔（毫秒，默认 1000）
+# metrics_interval_ms = 1000
+# 每 N 个指标周期执行一次 malloc_trim（默认 5）
+# malloc_trim_every_ticks = 5
+# 排空阶段日志窗口/轮询粒度（毫秒，默认 100）
+# drain_poll_interval_ms = 100
+# 排空超时（秒，默认 5；env ZLWEBSERVER_DRAIN_TIMEOUT_SECS 优先）
+# drain_timeout_secs = 5
+# TCP/QUIC 连接清理节拍（毫秒，默认 10 / 1）
+# tcp_cleanup_interval_ms = 10
+# quic_cleanup_interval_ms = 1
 
 # [logging] 段当前不被解析器识别（启动会告警并整体忽略）；日志级别由编译期 .warn 固定。
 # 需要访问日志请使用下方 [access_log]。
@@ -49,7 +83,7 @@ shm_magazine_batch_refill = 256
 # level = "debug"
 
 # 访问日志（默认关闭，零配置零影响；开启后固定写入 /tmp/zlwebserver_access.log）
-# 启动时读取，修改需重启；也可用 ZLWEBSERVER_ACCESS_LOG=true 覆盖。
+# 启动与 SIGHUP 时读取；reload 会重开文件，可配合日志轮转。也可用 ZLWEBSERVER_ACCESS_LOG=true 覆盖。
 # [access_log]
 # enabled = true
 
@@ -75,6 +109,16 @@ cipher_suite = "aes_128_gcm"
 # enabled = true
 # blacklist = "192.0.2.10"
 # unknown_peer = "reject" # 默认 allow；reject 会拒绝无法提供 IPv4 身份的来源
+# max_entries = 1024 # 黑名单运行时容量上限（编译期容量 1024）
+
+# [guard]
+# enabled = true
+# rate = 10000
+# burst = 20000
+# per_ip_rate = 100
+# per_ip_burst = 200
+# per_ip_slots = 4096 # 2 的幂，范围 [64, 4096]
+# per_ip_probe = 16
 
 [proxy]
 enabled = true
@@ -83,6 +127,15 @@ connect_timeout_ms = 2000
 bridge_idle_timeout_ms = 60000
 max_buffered_request = 65536
 health_check_interval_ms = 2000
+# 上游域名 DNS 解析超时（毫秒，默认 5000）
+# dns_timeout_ms = 5000
+# 上游节点表运行时上限（默认 64，编译期容量 64）
+# max_upstreams = 64
+# 连续失败 N 次标记节点不健康（默认 3）
+# unhealthy_after = 3
+# 用户态 DNS 轮询/重试间隔（微秒，默认 1000 / 500）
+# dns_poll_interval_us = 1000
+# dns_retry_interval_us = 500
 
 [[upstreams]]
 node = "unix:/var/run/nginx-proxy-test.sock"

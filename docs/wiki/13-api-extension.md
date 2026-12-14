@@ -131,7 +131,7 @@ pub const UnifiedHandlerFn = *const fn (req: *const http_types.HttpRequest, resp
 
 已证实的反例（详见 [15](15-limitations-roadmap.md)）：
 
-- `tuning.cleanup_interval_ns`：定义于 [worker.zig](../../src/core/worker.zig)、赋值于 [worker_ops_init.zig](../../src/core/worker_ops_init.zig)，**无读取方**，环境变量 `ZLWEBSERVER_CLEANUP_INTERVAL_SECS` 实际无效。
+- `tuning.tcp_cleanup_interval_ms` / `quic_cleanup_interval_ms`：于 [worker_ops_init.zig](../../src/core/worker_ops_init.zig) 写入 `cleanup_interval_ns` / `quic_cleanup_interval_ns`，由 [worker_quic.zig](../../src/core/worker_quic.zig) `cleanupTcpIfDue` 读取；历史 env `ZLWEBSERVER_CLEANUP_INTERVAL_SECS` 已废弃，仅在启动时告警一次。
 - `[logging]` 段：TOML 样例存在，config.zig 解析器无该分支；日志级别在 main.zig 编译期固定 `.warn`。
 - `driver` 键：已接入解析，配置优先；未配置时才回退 `ZLWEBSERVER_DRIVER`（[config_parse.zig](../../src/core/config_parse.zig) `setDriver`、[main_env.zig](../../src/main_env.zig) `resolveDriver`）。
 

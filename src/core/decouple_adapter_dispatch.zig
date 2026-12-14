@@ -185,12 +185,12 @@ fn handleIncomingStackEvent(worker_id: u16, ev: socket_traits.SocketEvent) void 
         _ = decouple_state.event_path_diag.accept_ready_events.fetchAdd(1, .monotonic);
         if (ev.listener_id) |listener_id| {
             decouple_state.recordKnownListener(listener_id);
-            decouple_state.burst_reap_rounds.store(64, .release);
+            decouple_state.burst_reap_rounds.store(decouple_state.burst_reap_rounds_target, .release);
             if (!decouple_state.pending_accept_listeners.push(listener_id)) {
                 _ = decouple_state.event_path_diag.accept_ready_queue_drops.fetchAdd(1, .monotonic);
             }
         } else {
-            decouple_state.burst_reap_rounds.store(64, .release);
+            decouple_state.burst_reap_rounds.store(decouple_state.burst_reap_rounds_target, .release);
             const k_count = decouple_state.known_listener_count.load(.acquire);
             for (0..k_count) |k_i| {
                 const l_id = decouple_state.known_listeners[k_i];

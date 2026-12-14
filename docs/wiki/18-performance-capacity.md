@@ -65,7 +65,7 @@ grep -rn "MAX_CONNS_PER_WORKER" src start_webserver.sh
 | 请求字节缓存上限 | **128 KiB**（`max_buffered_request`） | [config.zig](../../src/core/config.zig) |
 | 建连超时 | **3000 ms**（`connect_timeout_ms`，可配） | config.zig |
 | 桥接空闲上限 | **300 s**（`bridge_idle_timeout_ms`，可配） | config.zig |
-| 健康检查间隔 / 判死 | 5 s / 连续 3 次失败 | config.zig、[core/health_check.zig](../../src/core/health_check.zig) |
+| 健康检查间隔 / 判死 | 5 s / 连续 `[proxy].unhealthy_after` 次失败（默认 3） | config.zig、[core/health_check.zig](../../src/core/health_check.zig) |
 
 推导（未压测）：一座桥要占 4 个池缓冲（下游 rx/tx + 上游 rx/tx），池 8192 → 理论 **≈2048 座桥/Worker**；但 `conn_map` 门限同为 8192，代理场景应按 **一半**容量规划下游连接。
 
