@@ -9,6 +9,7 @@ const std = @import("std");
 const config_mod = @import("config.zig");
 const log_level = @import("log_level.zig");
 const Config = config_mod.Config;
+const types = @import("config_types.zig");
 
 /// TOML 段落状态（同一时刻最多一个为 true）。
 pub const SectionState = struct {
@@ -17,6 +18,7 @@ pub const SectionState = struct {
     headers: bool = false,
     rewrites: bool = false,
     sites: bool = false,
+    routes: bool = false,
     logging: bool = false,
     keepalive: bool = false,
     tuning: bool = false,
@@ -45,6 +47,7 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
             .headers = std.mem.eql(u8, section, "headers"),
             .rewrites = std.mem.eql(u8, section, "rewrites"),
             .sites = std.mem.eql(u8, section, "sites"),
+            .routes = std.mem.eql(u8, section, "routes"),
             .logging = std.mem.eql(u8, section, "logging"),
             .keepalive = std.mem.eql(u8, section, "keepalive"),
             .tuning = std.mem.eql(u8, section, "tuning"),
@@ -56,7 +59,7 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
             .access_log = std.mem.eql(u8, section, "access_log"),
             .metrics = std.mem.eql(u8, section, "metrics"),
         };
-        sections.unknown = !(sections.upstream or sections.redirects or sections.headers or sections.rewrites or sections.sites or sections.logging or sections.keepalive or sections.tuning or sections.quic or sections.tls or sections.proxy or sections.guard or sections.firewall or sections.access_log or sections.metrics);
+        sections.unknown = !(sections.upstream or sections.redirects or sections.headers or sections.rewrites or sections.sites or sections.routes or sections.logging or sections.keepalive or sections.tuning or sections.quic or sections.tls or sections.proxy or sections.guard or sections.firewall or sections.access_log or sections.metrics);
         if (sections.unknown) {
             std.log.warn("config: unknown section [{s}] ignored", .{section});
         }
@@ -64,6 +67,7 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
         if (sections.headers) self.header_epoch +%= 1;
         if (sections.rewrites) self.rewrite_epoch +%= 1;
         if (sections.sites) self.site_epoch +%= 1;
+        if (sections.routes) self.route_epoch +%= 1;
         return;
     }
 
@@ -92,6 +96,7 @@ pub fn parseLine(self: *Config, line: []const u8, sections: *SectionState) !void
     if (sections.headers) return parseHeaderKey(self, key, val);
     if (sections.rewrites) return parseRewriteKey(self, key, val);
     if (sections.sites) return parseSiteKey(self, key, val);
+    if (sections.routes) return parseRouteKey(self, key, val);
     if (sections.logging) return parseLoggingSection(self, key, val);
     return parseTopLevelKey(self, key, val);
 }
@@ -279,6 +284,8 @@ fn parseProxySection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"dns_poll_interval_us"}, .field = "dns_poll_interval_us", .kind = .u32 },
         .{ .names = &.{"dns_retry_interval_us"}, .field = "dns_retry_interval_us", .kind = .u32 },
         .{ .names = &.{"lb"}, .custom = setProxyLb },
+        .{ .names = &.{"upstream_verify_tls"}, .field = "upstream_verify_tls", .kind = .boolean },
+        .{ .names = &.{"upstream_ca_file"}, .field = "upstream_ca_file", .kind = .string },
     };
     if (!try applyKey(self, "proxy", &self.proxy, specs, key, val)) warnUnknownKey("proxy", key);
 }
@@ -355,6 +362,7 @@ fn parseUpstreamKey(self: *Config, key: []const u8, val: []const u8) !void {
         .proto = parsed.proto,
         .host = try self.allocator.dupe(u8, parsed.host),
         .port = parsed.port,
+        .tls = parsed.tls,
     });
 }
 
@@ -537,6 +545,56 @@ fn parseSiteKey(self: *Config, key: []const u8, val: []const u8) !void {
         return;
     }
     warnUnknownKey("sites", key);
+}
+
+/// [[routes]] 段：path（表头）→ status / body / content_type。
+fn parseRouteKey(self: *Config, key: []const u8, val: []const u8) !void {
+    if (std.mem.eql(u8, key, "path")) {
+        if (!types.validRoutePath(val)) {
+            std.log.warn("config: routes.path invalid, ignored: {s}", .{val});
+            return;
+        }
+        try self.routes.append(self.allocator, .{
+            .path = try self.allocator.dupe(u8, val),
+            .status = 200,
+            .body = "",
+            .content_type = try self.allocator.dupe(u8, "text/plain"),
+        });
+        self.route_cur_epoch = self.route_epoch;
+        return;
+    }
+    if (self.routes.items.len == 0 or self.route_cur_epoch != self.route_epoch) {
+        warnUnknownKey("routes", key);
+        return;
+    }
+    const last = &self.routes.items[self.routes.items.len - 1];
+    if (std.mem.eql(u8, key, "status")) {
+        const parsed = std.fmt.parseInt(u16, val, 10) catch {
+            std.log.warn("config: routes.status invalid, ignored: {s}", .{val});
+            return;
+        };
+        if (parsed < 100 or parsed > 599) {
+            std.log.warn("config: routes.status out of range, ignored: {d}", .{parsed});
+            return;
+        }
+        last.status = parsed;
+        return;
+    }
+    if (std.mem.eql(u8, key, "body")) {
+        self.allocator.free(last.body);
+        last.body = try self.allocator.dupe(u8, val);
+        return;
+    }
+    if (std.mem.eql(u8, key, "content_type")) {
+        if (val.len == 0 or std.mem.indexOfAny(u8, val, "\r\n") != null) {
+            std.log.warn("config: routes.content_type invalid, ignored", .{});
+            return;
+        }
+        self.allocator.free(last.content_type);
+        last.content_type = try self.allocator.dupe(u8, val);
+        return;
+    }
+    warnUnknownKey("routes", key);
 }
 
 /// 顶层键（无段落或未识别段落时）。

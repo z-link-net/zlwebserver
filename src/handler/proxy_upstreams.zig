@@ -86,6 +86,16 @@ pub fn addUpstreamWithProto(proto: UpstreamProtocol, host: []const u8, port: u16
     return addUpstreamWithProtoFor(&server_context.global, proto, host, port);
 }
 
+/// 注册上游并标记 TLS 回源（`tls://` / `https://`）；仅 TCP 有效。
+pub fn addUpstreamWithProtoTlsFor(server_ctx: *server_context.ServerContext, proto: UpstreamProtocol, host: []const u8, port: u16, tls: bool) bool {
+    const before = state(server_ctx).count;
+    if (!addUpstreamWithProtoFor(server_ctx, proto, host, port)) return false;
+    if (tls and proto == .tcp) {
+        state(server_ctx).nodes[before].tls = true;
+    }
+    return true;
+}
+
 /// 兼容旧版入口：默认注册为 TCP 节点
 pub fn addUpstream(host: []const u8, port: u16) bool {
     return addUpstreamWithProto(.tcp, host, port);

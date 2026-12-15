@@ -371,6 +371,7 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
     boot.wireResponseHeaders(&instance.ctx, cfg);
     boot.wireRewrites(&instance.ctx, cfg);
     boot.wireSites(&instance.ctx, cfg);
+    boot.wireDynamicRoutes(&instance.ctx, allocator, cfg);
     runtime_tuning.apply(&instance.ctx, cfg);
     instance.ctx.lifecycle_drain_timeout_secs = env.parseDrainTimeoutSecs(cfg.tuning.drain_timeout_secs);
     boot.wireTuning(Net, cfg);

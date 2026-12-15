@@ -240,6 +240,14 @@ fn handleBridgedEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.
     // 字节暂存进本 ctx 的 tx_buffer，必须凭 send_ready 冲刷
     // （桥接连接在分发上优先走本分支，handleSendReadyEvent
     // 对已被 peer 绑定的连接不可达）。
+    if (ev.typ == .send_ready and ctx.upstream_tls != null) {
+        worker_bridge.flushTlsOutput(Net, ctx, id) catch |err| {
+            std.log.err("TLS 回源续发失败 conn={}: {s}", .{ id, @errorName(err) });
+            if (self.conn_map.get(id)) |owned_ctx| owned_ctx.close_reason = .bridge_error;
+            self.closeConnection(id);
+            return;
+        };
+    }
     if (ctx.tx_len > 0 and ev.typ == .send_ready) {
         worker_bridge.bridgeForward(Net, ctx, id, &[_]u8{}) catch |err| {
             std.log.err("桥接续发失败 conn={}: {s}", .{ id, @errorName(err) });

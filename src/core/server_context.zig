@@ -11,9 +11,22 @@ pub const ProxyState = struct {
     prefix_buf: [256]u8 = undefined,
     prefix_len: usize = 0,
     params: proxy_types.ProxyParams = .{},
+    upstream_verify_tls: bool = true,
+    ca_buf: [std.fs.max_path_bytes]u8 = undefined,
+    ca_len: usize = 0,
 
     pub fn prefix(self: *const ProxyState) []const u8 {
         return self.prefix_buf[0..self.prefix_len];
+    }
+
+    pub fn caFile(self: *const ProxyState) []const u8 {
+        return self.ca_buf[0..self.ca_len];
+    }
+
+    pub fn setCaFile(self: *ProxyState, value: []const u8) void {
+        const n = @min(value.len, self.ca_buf.len);
+        if (n > 0) @memcpy(self.ca_buf[0..n], value[0..n]);
+        self.ca_len = n;
     }
 
     pub fn setPrefix(self: *ProxyState, value: []const u8) void {
@@ -239,6 +252,9 @@ pub const ServerContext = struct {
     tls_engine: ?*anyopaque = null,
     /// TCP/TLS 与 HTTP/3 共用的证书热加载快照。
     tls_cert_reload: TlsCertReload = .{},
+    /// 运行期动态路由表（router/dynamic_routes.zig）；anyopaque 避免 core→router 依赖。
+    dynamic_routes: ?*anyopaque = null,
+    dynamic_routes_deinit: ?*const fn (?*anyopaque, std.mem.Allocator) void = null,
     /// HTTP/2 运行时 MAX_CONCURRENT_STREAMS（<= 构建期流槽容量）。
     h2_max_streams: u16 = 16,
     /// HTTP/2 单请求头字段上限（<= 编译期数组容量）。

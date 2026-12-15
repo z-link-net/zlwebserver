@@ -17,10 +17,12 @@
 | 其他方法 | 部分实现 | `slowParse` 对首行做通用切分，任意 token 均被接受（测试 `parser_gen: parser falls back to slowParse for unknown methods`）；**无方法白名单校验** |
 | 方法语义 | 部分实现 | 静态资源非 GET/HEAD 回 **405** + `Allow`，`OPTIONS`（含 `OPTIONS *`）回 `Allow`（[static.zig](../../src/handler/static.zig) `handle`、[router_gen.zig](../../src/router/router_gen.zig) `notFoundHandler`）；精确路由仍只看 path：`HEAD /` 返回 body、`CONNECT` 无隧道，属后续项 |
 | 协议版本 | 部分实现 | 请求行版本不校验；响应模板恒为 `HTTP/1.1` |
-| `Host` | 部分实现 | 作为普通头存在，不做必填校验、不参与虚拟主机 |
+| 请求目标形式 | 已实现 | 仅接受 origin-form（`/...`）与 `OPTIONS *`；绝对 URI/authority-form/CONNECT → **400** |
+| 头部字段名 | 已实现 | 按 RFC 9110 tchar 校验；空字段名、名称内含空格/冒号 → **400**（抑制跨中间件解析差异） |
+| `Host` | 部分实现 | 参与 `[[sites]]` 路由（根目录/代理前缀/证书）；重复 Host 或值含空白/控制字符 → **400**；仍不强制 HTTP/1.1 必带 Host |
 | 请求体定界 | 已实现 | `setRequestFraming` 四条走私防护规则见下表 |
 | `Transfer-Encoding: chunked` | **已实现（H1）** | 仅接受精确 `chunked`；解码后交给 handler，原始分帧保留给代理透传；trailer 接受但丢弃；非 chunked/重复 TE → **411** |
-| `Expect: 100-continue` | **未实现** | 全仓 grep 无 `Expect` 处理，客户端会等待至超时或直接发送 |
+| `Expect: 100-continue` | **已实现（H1）** | 请求体未收齐时回 `HTTP/1.1 100 Continue` 再继续收；未知 Expect → **417**；TLS/H1 同样生效 |
 | `Upgrade` / `101` | 部分实现 | 不解析 Upgrade；WebSocket 依赖反向代理裸字节桥透传（[07](07-routing-handlers.md) §5） |
 | Trailers | 部分实现 | chunked 尾部 trailer 可解析并跳过，不暴露给 handler；Content-Length 请求无 trailer |
 | Keep-Alive | 已实现 | `Connection: close` 大小写不敏感、close-wins（`applyConnectionHeader`）；`keepalive.max_requests` 限请求数 |
@@ -151,11 +153,11 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 
 | 协议 | 不支持项 |
 |------|----------|
-| HTTP/1.1 | `Expect: 100-continue`、trailers 透传、`CONNECT` 隧道；精确路由按方法分派（静态已部分实现 405/OPTIONS）；`Date`/`Server`（静态已带，内置路由未带） |
+| HTTP/1.1 | trailers 透传、`CONNECT` 隧道；精确路由按方法分派（静态已部分实现 405/OPTIONS）；`Date`/`Server`（静态已带，内置路由未带） |
 | HTTP/2 | h2c Upgrade、server push、priority 树、trailers、SETTINGS 协商放大 |
 | HTTP/3 | 本仓不实现 QPACK/QUIC 帧；0-RTT/迁移取决于 zlquic |
 | TLS 1.3 | 会话恢复/PSK、0-RTT、mTLS、SNI 分流/多证书；`min_version` 已移除（恒为 TLS 1.3） |
-| 通用 | 运行时插件注册、动态路由（radix 未接线） |
+| 通用 | 运行时插件注册（动态路由已通过 `[[routes]]` 接入） |
 
 ## 7. 合规验证方法
 

@@ -556,6 +556,7 @@ pub fn Worker(comptime Net: type) type {
                 return;
             };
             wrapper.replace(provider);
+            wrapper.reloadSites();
             std.log.info("[Worker {}] QUIC 证书热加载成功", .{self.cpu_id});
         }
 

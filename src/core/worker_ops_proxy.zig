@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const worker_bridge = @import("worker_bridge.zig");
+const upstream_tls = @import("upstream_tls.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const proxy_mod = @import("../handler/proxy.zig");
@@ -81,6 +82,23 @@ pub fn bridgeData(comptime Net: type, self: anytype, from_id: u64, to_id: u64) !
         // 桥接流量不进 HTTP 管线：在此补记入向字节，否则监控恒为 0，
         // 且 no-progress 看门狗会把正常桥接吞吐误判为停滞。
         _ = shared.global_state.rx_bytes.fetchAdd(n, .monotonic);
+        const from_ctx = self.conn_map.get(from_id);
+        if (from_ctx != null and from_ctx.?.upstream_tls != null) {
+            // 上游 TLS：先喂密文并冲刷握手/应用输出，再把明文交给下游。
+            try upstream_tls.feed(from_ctx.?, buf[0..n]);
+            try worker_bridge.flushTlsOutput(Net, from_ctx.?, from_id);
+            const pt = upstream_tls.plaintext(from_ctx.?);
+            if (pt.len > 0) {
+                try worker_bridge.bridgeForward(Net, to_ctx, to_id, pt);
+                upstream_tls.consumePlaintext(from_ctx.?, pt.len);
+            }
+            continue;
+        }
+        if (to_ctx.upstream_tls != null) {
+            try upstream_tls.queue(to_ctx, buf[0..n]);
+            try worker_bridge.flushTlsOutput(Net, to_ctx, to_id);
+            continue;
+        }
         try worker_bridge.bridgeForward(Net, to_ctx, to_id, buf[0..n]);
     }
     // 轮次预算耗尽：socket 可能仍可读，而 ET 不会二次上报 → 主动重新武装。
@@ -233,7 +251,22 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     dctx.state = .Bridged;
     const buf = dctx.proxy_buf;
     dctx.proxy_buf = "";
-    try worker_bridge.bridgeForward(Net, uctx, up_id, buf);
+    const upstream_node: ?*proxy_types.UpstreamNode = if (uctx.proxy_node) |np| @ptrCast(@alignCast(np)) else null;
+    const tls_upstream = if (upstream_node) |node| node.tls else false;
+    if (tls_upstream) {
+        const cfg_proxy = uctx.server_ctx.proxy;
+        try upstream_tls.attach(
+            self.allocator,
+            uctx,
+            upstream_node.?.host,
+            buf,
+            cfg_proxy.upstream_verify_tls,
+            cfg_proxy.caFile(),
+        );
+        try worker_bridge.flushTlsOutput(Net, uctx, up_id);
+    } else {
+        try worker_bridge.bridgeForward(Net, uctx, up_id, buf);
+    }
     std.log.info("[PROXY_BRIDGE] Successfully bridged down_id={} with up_id={} forwarded {} bytes", .{ down_id, up_id, buf.len });
     // ProxyConnecting 窗口内到达的数据（如客户端抢发的下一请求、上游抢发响应）
     // 会让 pipeline 消费事件却不读 socket，ET 边沿丢失。建桥完成后重新武装

@@ -19,6 +19,8 @@ pub const UpstreamConfig = struct {
     port: u16 = 0,
     /// 轮询权重（>=1；round_robin 生效）
     weight: u16 = 1,
+    /// 是否对上游启用 TLS（`tls://` / `https://` 前缀）。
+    tls: bool = false,
 };
 
 /// 静态重定向规则（[[redirects]]）：前缀匹配后 3xx 重定向到 `to`。
@@ -44,6 +46,36 @@ pub const RewriteConfig = struct {
     to: []const u8 = "",
 };
 
+/// 动态路由（[[routes]]）：路径 → 静态响应。路径支持 `:name` 段参数。
+pub const RouteConfig = struct {
+    path: []const u8 = "",
+    status: u16 = 200,
+    body: []const u8 = "",
+    content_type: []const u8 = "",
+};
+
+/// 校验动态路由路径：以 '/' 开头、无空段/./..、无控制符与查询/片段分隔符。
+pub fn validRoutePath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 256 or path[0] != '/') return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    _ = it.next();
+    var saw_segment = false;
+    while (it.next()) |part| {
+        saw_segment = true;
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |c| {
+            if (c <= 0x20 or c == 0x7f or c == '?' or c == '#' or c == '\\') return false;
+        }
+        if (part[0] == ':') {
+            if (part.len < 2) return false;
+            for (part[1..]) |c| {
+                if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+            }
+        }
+    }
+    return saw_segment;
+}
+
 /// 多站点规则（[[sites]]）：Host → 静态根目录 / 站点级代理前缀。
 pub const SiteConfig = struct {
     host: []const u8 = "",
@@ -62,31 +94,39 @@ pub const SiteConfig = struct {
 /// - "udp://host:port"
 /// - "tcp://host:port"
 /// - "host:port"
-pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host: []const u8, port: u16 } {
+pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host: []const u8, port: u16, tls: bool } {
     if (std.mem.startsWith(u8, val, "unix-dgram:")) {
-        return .{ .proto = .unix_dgram, .host = val["unix-dgram:".len..], .port = 0 };
+        return .{ .proto = .unix_dgram, .host = val["unix-dgram:".len..], .port = 0, .tls = false };
     } else if (std.mem.startsWith(u8, val, "unix:")) {
-        return .{ .proto = .unix_stream, .host = val["unix:".len..], .port = 0 };
+        return .{ .proto = .unix_stream, .host = val["unix:".len..], .port = 0, .tls = false };
     } else if (std.mem.startsWith(u8, val, "udp://")) {
         const rest = val["udp://".len..];
         var it = std.mem.splitScalar(u8, rest, ':');
         const host = it.next() orelse "";
         const port_str = it.next() orelse "53";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 53;
-        return .{ .proto = .udp, .host = host, .port = port };
+        return .{ .proto = .udp, .host = host, .port = port, .tls = false };
+    } else if (std.mem.startsWith(u8, val, "tls://") or std.mem.startsWith(u8, val, "https://")) {
+        const scheme_len: usize = if (std.mem.startsWith(u8, val, "tls://")) "tls://".len else "https://".len;
+        const rest = val[scheme_len..];
+        var it = std.mem.splitScalar(u8, rest, ':');
+        const host = it.next() orelse "";
+        const port_str = it.next() orelse "443";
+        const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 443;
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = true };
     } else if (std.mem.startsWith(u8, val, "tcp://")) {
         const rest = val["tcp://".len..];
         var it = std.mem.splitScalar(u8, rest, ':');
         const host = it.next() orelse "";
         const port_str = it.next() orelse "80";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 80;
-        return .{ .proto = .tcp, .host = host, .port = port };
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = false };
     } else {
         var it = std.mem.splitScalar(u8, val, ':');
         const host = it.next() orelse "";
         const port_str = it.next() orelse "80";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 80;
-        return .{ .proto = .tcp, .host = host, .port = port };
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = false };
     }
 }
 
@@ -226,6 +266,10 @@ pub const ProxyConfig = struct {
     dns_retry_interval_us: u32 = proxy_types.default_dns_retry_interval_us,
     /// 负载均衡策略：round_robin（默认）/ least_conn / ip_hash
     lb: proxy_types.LbStrategy = .round_robin,
+    /// TLS 回源是否校验证书链/主机名（默认开启）
+    upstream_verify_tls: bool = true,
+    /// TLS 回源 CA 文件（PEM/DER）；空串使用系统信任库
+    upstream_ca_file: []const u8 = "",
 };
 
 /// 流量守卫配置（[guard] 段）：令牌桶限流。全部 fail-safe 默认，**默认关闭**。

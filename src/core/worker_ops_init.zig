@@ -253,7 +253,7 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                         std.log.err("[WORKER_INIT] Worker {} site cert load failed host={s}: {any}", .{ cpu_id, site.host, err });
                         return err;
                     };
-                    wrapper.addSite(site.host, site_provider) catch |err| {
+                    wrapper.addSite(site.host, site_provider, site.cert_file, site.key_file, site.ocsp_file) catch |err| {
                         site_provider.destroy();
                         return err;
                     };

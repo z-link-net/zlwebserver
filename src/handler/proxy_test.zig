@@ -8,6 +8,7 @@
 const std = @import("std");
 const proxy = @import("proxy.zig");
 const server_context = @import("../core/server_context.zig");
+const sites_mod = @import("sites.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const swallowed = @import("../core/swallowed.zig");
 
@@ -15,9 +16,12 @@ const max_upstreams = proxy.max_upstreams;
 const UpstreamProtocol = proxy.UpstreamProtocol;
 const IpFamily = proxy.IpFamily;
 const resetUpstreamsForTest = proxy.resetUpstreamsForTest;
+const resetUpstreamsForTestFor = proxy.resetUpstreamsForTestFor;
 const addUpstream = proxy.addUpstream;
 const addUpstreamWithProto = proxy.addUpstreamWithProto;
+const addUpstreamWithProtoTlsFor = proxy.addUpstreamWithProtoTlsFor;
 const upstreamAt = proxy.upstreamAt;
+const upstreamAtFor = proxy.upstreamAtFor;
 const upstreamCount = proxy.upstreamCount;
 const selectNode = proxy.selectNode;
 const beginProxy = proxy.beginProxy;
@@ -406,4 +410,79 @@ test "proxy: LB strategies (weighted RR, least_conn, ip_hash)" {
     // 从选定起点跳过死亡节点
     proxy.upstreamAtFor(&a, h1).?.is_alive.store(false, .monotonic);
     try std.testing.expectEqual(@as(usize, 1 - h1), proxy.selectNodeFor(&a, 0, h1).?);
+}
+
+test "proxy: site-prefix capture sanitizes Expect/Proxy-Connection" {
+    resetProxyConfigForTest();
+    defer resetProxyConfigForTest();
+
+    var sc = server_context.ServerContext{};
+    sc.proxy.enabled = true;
+    _ = sites_mod.addFor(&sc, "site.example", "", "/api");
+    defer sites_mod.resetForTestFor(&sc);
+
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = ctx_mod.RequestContext{
+        .id = 41,
+        .arena = arena,
+        .rx_buffer = rx[0..],
+        .tx_buffer = tx[0..],
+        .server_ctx = &sc,
+    };
+    defer ctx.deinit();
+
+    const req = "POST /api/users HTTP/1.1\r\nHost: site.example\r\nExpect: 100-continue\r\nProxy-Connection: keep-alive\r\nConnection: X-Internal, Upgrade\r\nX-Internal: secret\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nUpgrade: websocket\r\nContent-Length: 4\r\n\r\npong";
+    @memcpy(rx[0..req.len], req);
+    ctx.rx_len = req.len;
+    ctx.path = "/api/users";
+    ctx.host = "site.example";
+
+    captureRequestIfProxied(&ctx) catch {
+        swallowed.note(.proxy_capture);
+    };
+    try std.testing.expect(ctx.proxy_buf.len > 0);
+    try std.testing.expect(std.mem.startsWith(u8, ctx.proxy_buf, "POST /api/users HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "Expect:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "Proxy-Connection:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "X-Internal:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "Keep-Alive:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "TE:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "Upgrade: websocket") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "Content-Length: 4") != null);
+    try std.testing.expect(std.mem.endsWith(u8, ctx.proxy_buf, "\r\n\r\npong"));
+}
+
+test "proxy: chunked framing survives hop-by-hop sanitization" {
+    resetProxyConfigForTest();
+    defer resetProxyConfigForTest();
+    configureProxy(true, "/api");
+
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = ctx_mod.RequestContext{ .id = 42, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+
+    const req = "POST /api/up HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    @memcpy(rx[0..req.len], req);
+    ctx.rx_len = req.len;
+    ctx.path = "/api/up";
+
+    captureRequestIfProxied(&ctx) catch {
+        swallowed.note(.proxy_capture);
+    };
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "Transfer-Encoding: chunked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.proxy_buf, "Expect:") == null);
+    try std.testing.expect(std.mem.endsWith(u8, ctx.proxy_buf, "\r\n5\r\nhello\r\n0\r\n\r\n"));
+}
+
+test "proxy: tls upstream flag is snapshotted" {
+    var sc = server_context.ServerContext{};
+    defer resetUpstreamsForTestFor(&sc);
+    try std.testing.expect(addUpstreamWithProtoTlsFor(&sc, .tcp, "origin.example", 443, true));
+    try std.testing.expect(upstreamAtFor(&sc, 0).?.tls);
 }

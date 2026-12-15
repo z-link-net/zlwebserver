@@ -41,6 +41,11 @@ pub const ServerInstance = struct {
         self.ctx.guard_state = null;
         self.ctx.firewall_state = null;
         tls_engine.setEngineFor(&self.ctx, null);
+        if (self.ctx.dynamic_routes_deinit) |deinit_routes| {
+            deinit_routes(self.ctx.dynamic_routes, self.allocator);
+        }
+        self.ctx.dynamic_routes = null;
+        self.ctx.dynamic_routes_deinit = null;
         static_cache.deinitFileCacheFor(&self.ctx);
         const allocator = self.allocator;
         allocator.destroy(self);

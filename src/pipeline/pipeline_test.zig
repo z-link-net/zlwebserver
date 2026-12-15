@@ -120,3 +120,28 @@ test "pipeline: HTTP1 pipeline reads fragmented body before dispatch and preserv
     try std.testing.expectEqualStrings("/next", ctx.path);
     try std.testing.expectEqualStrings("", ctx.body);
 }
+
+test "pipeline: Expect 100-continue sends interim response before body" {
+    MockNet.reset();
+    MockNet.feed("POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n");
+
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_storage: [256]u8 = undefined;
+    var tx_storage: [512]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 27,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+    };
+    defer ctx.deinit();
+
+    try step(MockNet, &ctx);
+    try std.testing.expect(std.mem.indexOf(u8, MockNet.sent[0..MockNet.sent_len], "HTTP/1.1 100 Continue\r\n\r\n") != null);
+    try std.testing.expectEqual(ctx_mod.ConnectionState.ReadRxBuffer, ctx.state);
+
+    MockNet.feed("pong");
+    var i: usize = 0;
+    while (i < 16 and ctx.state != .Close) : (i += 1) try step(MockNet, &ctx);
+    try std.testing.expect(std.mem.indexOf(u8, MockNet.sent[0..MockNet.sent_len], "pong") != null);
+}

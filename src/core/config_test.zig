@@ -778,3 +778,4 @@ test "config: [[sites]] parses host/root per table" {
     try std.testing.expectEqualStrings("certs/server.key", cfg.sites.items[2].key_file);
     try std.testing.expectEqualStrings("certs/ocsp.der", cfg.sites.items[2].ocsp_file);
 }
+

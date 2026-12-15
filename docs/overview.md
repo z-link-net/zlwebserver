@@ -108,7 +108,7 @@ node = "127.0.0.1:9000"
 - 未内置鉴权 / 访问控制层。
 - WebSocket 通过代理桥字节透传；端到端 `wscat` 验证仍归双机联调。
 - gRPC 代理为设计性搁置。
-- `radix_router`、过滤插件与 `task_pool` 为未接线脚手架。
+- `radix_router` 已接入 `[[routes]]` 动态路由；过滤插件与 `task_pool` 仍为未接线脚手架。
 - 内置 TLS 证书为 `TEST-ONLY-INSECURE`，生产必须替换。
 
 完整负面清单与路线图见 [15-限制与路线图](wiki/15-limitations-roadmap.md) 与

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const ctx_mod = @import("../pipeline/context.zig");
+const upstream_tls = @import("upstream_tls.zig");
 const shared = @import("shared_state.zig");
 const proxy_mod = @import("../handler/proxy.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
@@ -38,6 +39,14 @@ pub fn shouldCascadePeer(peer_ctx: *const ctx_mod.RequestContext, closing_id: u6
 /// WouldBlock 时把剩余字节追加暂存进 dest.tx_buffer[0..tx_len)（桥接连接不走
 /// HTTP 输出管线，tx_buffer 借用为暂存区，tx_off 恒为 0）。暂存放不下 →
 /// error.BridgeOverflow，fail-closed，绝不静默丢字节。
+/// 冲刷 TLS 回源客户端待发密文（握手 Finished / 加密后的请求或响应）。
+pub fn flushTlsOutput(comptime Net: type, dest_ctx: *ctx_mod.RequestContext, to_id: u64) !void {
+    const out = upstream_tls.output(dest_ctx);
+    if (out.len == 0) return;
+    try bridgeForward(Net, dest_ctx, to_id, out);
+    upstream_tls.consumeOutput(dest_ctx, out.len);
+}
+
 pub fn bridgeForward(comptime Net: type, dest_ctx: *ctx_mod.RequestContext, to_id: u64, data: []const u8) !void {
     var staged = dest_ctx.tx_len; // 暂存区 = tx_buffer[0..staged)
     while (staged > 0) {

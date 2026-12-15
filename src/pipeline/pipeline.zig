@@ -27,6 +27,8 @@ const preflight = @import("../filter/preflight.zig");
 const ctx_mod = @import("context.zig");
 const http_error = @import("../core/http_error.zig");
 const parser = @import("../protocol/http1/parser_gen.zig");
+const pipeline_parse_error = @import("pipeline_parse_error.zig");
+const pipeline_continue = @import("pipeline_continue.zig");
 const simd_parser = @import("../protocol/http1/simd_parser.zig").SimdParser;
 const router = @import("../router/router_gen.zig");
 const static = @import("../handler/static.zig");
@@ -82,6 +84,7 @@ pub fn step(comptime Net: type, ctx: *ctx_mod.RequestContext) anyerror!void {
             .ParseComptime => try stateParseComptime(Net, has_stats, do_profile, ctx),
             .RouteMatch => stateRouteMatch(ctx),
             .ProcessHandler => try stateProcessHandler(Net, has_stats, do_profile, ctx),
+            .WriteContinue => try pipeline_continue.writeState(Net, has_stats, do_profile, ctx),
             .WriteTxBuffer => try stateWriteTxBuffer(Net, has_stats, do_profile, ctx),
             .Close => stateClose(ctx),
             else => .stop,
@@ -418,29 +421,6 @@ fn handleTlsPayload(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow
 }
 
 /// ParseRequest: HTTP 请求解析（用于 HTTP/2 协议检测和完整解析路径）
-/// 解析硬错误（framing/size）→ 对 H1 明文回明确 4xx 并关闭连接；H2/TLS 二进制路径仅关连接
-/// （其响应帧由 session/adapter 负责，不能把 H1 文本塞进加密/H2 流）。镜像 guard.reject 的成熟范式。
-/// 使 chunked 等被拒请求得到规范状态码，而非旧的静默 TCP 关闭（fail-open→fail-closed 的信息补全）。
-fn rejectParseError(ctx: *ctx_mod.RequestContext, err: anyerror) StateFlow {
-    if (ctx.is_http2 or ctx.is_tls) {
-        ctx.close_reason = .pipeline_error;
-        ctx.state = .Close;
-        return .loop;
-    }
-    const status: u16 = switch (err) {
-        error.UnsupportedTransferEncoding => 411,
-        error.RequestTooLarge => 413,
-        else => 400,
-    };
-    if (http_error.write(ctx, .{ .status = status, .close = true }) > 0) {
-        ctx.state = .WriteTxBuffer;
-    } else {
-        ctx.close_reason = .pipeline_error;
-        ctx.state = .Close;
-    }
-    return .loop;
-}
-
 fn stateParseRequest(
     comptime Net: type,
     comptime has_stats: bool,
@@ -456,7 +436,7 @@ fn stateParseRequest(
     }
 
     const t0 = if (do_profile) stageNowNs() else 0;
-    const parsed = parser.parse(ctx) catch |err| return rejectParseError(ctx, err);
+    const parsed = parser.parse(ctx) catch |err| return pipeline_parse_error.reject(ctx, err);
     if (do_profile) {
         const dt = stageNowNs() - t0;
         path_stage_export.recordParse(dt);
@@ -469,6 +449,7 @@ fn stateParseRequest(
         ctx.state = .RouteMatch;
         return .loop;
     }
+    if (pipeline_continue.begin(ctx)) return .loop;
     // 解析未完成，等待更多数据
     ctx.state = .ReadRxBuffer;
     return .stop;
@@ -492,7 +473,7 @@ fn stateParseComptime(
 /// HTTP/1：执行 comptime 解析器并推进状态。
 inline fn parseAndAdvance(comptime Net: type, comptime has_stats: bool, do_profile: bool, ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
     const t0 = if (do_profile) stageNowNs() else 0;
-    const parsed = parser.parse(ctx) catch |err| return rejectParseError(ctx, err);
+    const parsed = parser.parse(ctx) catch |err| return pipeline_parse_error.reject(ctx, err);
     if (do_profile) recordParseTiming(Net, has_stats, stageNowNs() - t0);
     if (parsed) return onRequestParsed(Net, has_stats, ctx);
     return onRequestIncomplete(ctx);
@@ -516,6 +497,7 @@ fn onRequestParsed(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.R
 
 /// 半包数据：提升到跨 recv 累积缓冲后回到读取态，等待下一次 recv_ready 重入。
 fn onRequestIncomplete(ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
+    if (pipeline_continue.begin(ctx)) return .loop;
     try ctx.promotePendingRx(parser.max_header_bytes);
     // 头部/累积缓冲已满且仍无完整边界：按超限拒绝，避免静默关闭。
     if (ctx.rxWriteSlice().len == 0) {

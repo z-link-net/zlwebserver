@@ -115,7 +115,7 @@ Exact response bytes, status codes and per-protocol differences:
 - WebSocket is byte-transparent pass-through over the proxy bridge; end-to-end
   `wscat` verification still belongs to dual-host integration.
 - gRPC proxying is intentionally shelved.
-- `radix_router`, filter plugins and `task_pool` exist as unwired scaffolding.
+- `radix_router` now backs runtime `[[routes]]`; filter plugins and `task_pool` remain unwired scaffolding.
 - The bundled TLS certificate is `TEST-ONLY-INSECURE` and must be replaced for
   production.
 

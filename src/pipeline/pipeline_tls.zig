@@ -35,6 +35,32 @@ pub fn writeTlsResponse(comptime Net: type, ctx: *ctx_mod.RequestContext) ?State
     return finishTlsKeepAlive(Net, engine, ctx);
 }
 
+/// TLS 连接发送 100 Continue 临时响应；非 TLS 返回 null 由调用方走明文路径。
+pub fn writeContinue(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow {
+    const engine = tls_engine_mod.engineFor(ctx.server_ctx) orelse return null;
+    if (!engine.isTls(ctx.id)) return null;
+    if (ctx.tx_off >= ctx.tx_len) {
+        ctx.tx_len = 0;
+        ctx.tx_off = 0;
+        ctx.state = .ReadRxBuffer;
+        return .loop;
+    }
+    const tx_chunk = ctx.tx_buffer[ctx.tx_off..ctx.tx_len];
+    engine.encryptAndSend(ctx.id, tx_chunk, Net) catch |err| {
+        std.log.err("TLS 100-continue encryptAndSend error conn={}: {any}", .{ ctx.id, err });
+        ctx.close_reason = .pipeline_error;
+        ctx.state = .Close;
+        return .loop;
+    };
+    ctx.tx_len = 0;
+    ctx.tx_off = 0;
+    ctx.state = .ReadRxBuffer;
+    if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
+        Net.flushPendingTxNotify();
+    }
+    return .loop;
+}
+
 /// TLS 加密发送 tx_buffer 中的响应头/响应体。
 fn sendTlsBuffered(comptime Net: type, engine: *tls_engine_mod.TlsEngine, ctx: *ctx_mod.RequestContext) ?StateFlow {
     if (ctx.tx_off >= ctx.tx_len) return null;

@@ -118,6 +118,10 @@ pub const Config = struct {
     /// [[sites]] 表边界计数：host 为表头；root/proxy_prefix 仅作用于本表。
     site_epoch: u32 = 0,
     site_cur_epoch: u32 = 0,
+    /// 运行期动态路由（[[routes]]）
+    routes: std.ArrayListUnmanaged(types.RouteConfig) = .empty,
+    route_epoch: u32 = 0,
+    route_cur_epoch: u32 = 0,
     allocator: std.mem.Allocator,
     /// 是否启用 HTTP/3（QUIC），默认 false（需显式开启，开启时强校验 TLS 1.3）
     enable_http3: bool = false,
@@ -213,6 +217,12 @@ pub const Config = struct {
             self.allocator.free(item.ocsp_file);
         }
         self.sites.deinit(self.allocator);
+        for (self.routes.items) |item| {
+            self.allocator.free(item.path);
+            self.allocator.free(item.body);
+            self.allocator.free(item.content_type);
+        }
+        self.routes.deinit(self.allocator);
         for (self.owned_strings.items) |s| self.allocator.free(s);
         self.owned_strings.deinit(self.allocator);
     }
@@ -374,6 +384,15 @@ pub const Config = struct {
             }
         }
 
+        for (self.routes.items, 0..) |route, i| {
+            if (!types.validRoutePath(route.path)) return error.InvalidRoutePath;
+            if (route.status < 100 or route.status > 599) return error.InvalidRouteStatus;
+            if (route.content_type.len == 0) return error.InvalidRouteContentType;
+            for (self.routes.items[0..i]) |previous| {
+                if (std.mem.eql(u8, previous.path, route.path)) return error.DuplicateRoutePath;
+            }
+        }
+
         if (self.access_log.enabled) {
             const path = self.access_log.path;
             if (path.len == 0 or
@@ -427,6 +446,13 @@ pub const Config = struct {
         if (self.proxy.dns_timeout_ms == 0 or self.proxy.dns_timeout_ms > 60_000) {
             std.log.warn("config: proxy.dns_timeout_ms={d} out of range [1, 60000]", .{self.proxy.dns_timeout_ms});
             return error.InvalidDnsTimeout;
+        }
+        for (self.upstreams.items) |u| {
+            if (u.tls and u.proto != .tcp) return error.InvalidUpstreamTlsProtocol;
+            if (u.tls and u.port == 0) return error.InvalidUpstreamTlsPort;
+        }
+        if (self.proxy.upstream_ca_file.len > 0 and !checkFileReadable(self.proxy.upstream_ca_file)) {
+            return error.UpstreamCaFileNotFound;
         }
         if (self.proxy.max_upstreams == 0 or self.proxy.max_upstreams > 64) {
             std.log.warn("config: proxy.max_upstreams={d} out of range [1, 64]", .{self.proxy.max_upstreams});

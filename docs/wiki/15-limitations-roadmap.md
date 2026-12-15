@@ -11,13 +11,11 @@
 - **P1**：负载均衡 `[proxy].lb`（round_robin 加权 / least_conn / ip_hash）+ `[[upstreams]].weight`；静态预压缩 sidecar 协商（`Accept-Encoding`/`Content-Encoding`/`Vary`）；指令化 `[[redirects]]`/`[[headers]]`/`[[rewrites]]`。
 - **P2**：访问日志轮转（`max_size_bytes`/`keep_files`/`max_age_secs`）；`/metrics` Prometheus 文本（主 H1 监听 + allowlist，默认关闭）；`[logging].level` 运行期过滤（SIGHUP 热加载，编译期上限 info）；`[[sites]]` 按 Host 选静态根目录、站点级代理前缀与站点证书（TCP/TLS 与 HTTP/3 均按 SNI 选择）。
 - **P2 续（证书热加载）**：SIGHUP 同时重载 TCP/TLS 与 HTTP/3 凭据。TCP 侧新握手立即生效，旧凭据按引用计数延迟到在途握手结束后释放；HTTP/3 侧各 Worker 在下一轮事件循环重建 provider，QUIC 引擎与连接状态不变。整引擎不替换，因此无需每连接引擎绑定，也无需 master-worker。
-- **P3 续（chunked 上传）**：HTTP/1.1 精确 `chunked` 解码（支持 chunk 扩展、trailer 解析后跳过），原始分帧保留给代理透传；TE+CL、非 chunked/重复 TE、chunk 语法错误仍显式拒绝。
+- **P3 续（chunked 上传与 100-continue）**：HTTP/1.1 精确 `chunked` 解码（支持 chunk 扩展、trailer 解析后跳过），原始分帧保留给代理透传；`Expect: 100-continue` 在请求体未收齐时回临时响应；TE+CL、非 chunked/重复 TE、chunk 语法错误、未知 Expect 仍显式拒绝。
+- **动态路由（radix）**：`[[routes]]` 运行期注册路径→静态响应，支持 `:name` 段参数；H1/H2/H3 分发一致，优先于 redirects/代理/静态回退。
+- **TLS 回源（H1）**：`[[upstreams]]` 支持 `tls://` / `https://`，纯 Zig 非阻塞 TLS 1.3 客户端接入代理桥；握手期数据排队、证书链/主机名校验可配置。限制：H2/H3 代理仍 502，未支持 mTLS 与上游 ALPN h2；CA 文件在每次新回源握手时读取（未预加载），高并发回源后续需缓存信任库。
 - **P4**：编译期容量 `-Dstatic-path-max` / `-Dworker-flush-batch` / `-Dworker-buffer-pool` / `-Dworker-task-queue` / `-Dworker-udp-queue` / `-Ddecouple-conn-queue` / `-Ddecouple-listener-queue` / `-Ddecouple-event-queue`；`[tuning].idle_sleep_*` 运行期退避阈值（热加载）。
-- **仍待做（均为 L/架构级）**：TLS 回源、H2/gRPC 上游、动态路由（`radix_router` 接线）、P3 协议深度（trailers 透传、mTLS、会话恢复、h2c）、运行期 on-the-fly 压缩。
-
-### 本轮未做：动态路由
-
-- **动态路由（`radix_router`）**：生产路由当前是 comptime 精确 Wyhash 表，[radix_router.zig](../../src/router/radix_router.zig) 仅有测试引用。接线会改变匹配、路径参数捕获及 H1/H2/H3 分发路径，属路由架构重构，需要独立设计与回归，故本轮保持现状。
+- **仍待做（均为 L/架构级）**：H2/gRPC 上游、P3 协议深度（trailers 透传、mTLS、会话恢复、h2c）、运行期 on-the-fly 压缩。
 
 ## 1. 能力边界四象限
 
@@ -25,7 +23,7 @@
 |------|------|----------|
 | ✅ 已接入（默认开） | 生产路径有调用方，测试覆盖 | HTTP/1.1、HTTP/2、静态服务、指标自报告 |
 | ⚙️ 已接入（默认关） | 需显式配置开启，默认零影响 | 反向代理 `[proxy]`、限流 `[guard]`、防火墙 `[firewall]`、TLS/HTTP3、访问日志 `[access_log]` |
-| 🚧 已实现未接线 | 有代码、无生产调用方；作为后续能力脚手架保留 | [io.zig](../../src/core/io.zig)、[logger_thread.zig](../../src/core/logger_thread.zig)、[sm_crypto.zig](../../src/protocol/tls/sm_crypto.zig)、[radix_router.zig](../../src/router/radix_router.zig)、[plugins.zig](../../src/filter/plugins.zig)、[task_pool.zig](../../src/core/task_pool.zig) |
+| 🚧 已实现未接线 | 有代码、无生产调用方；作为后续能力脚手架保留 | [io.zig](../../src/core/io.zig)、[logger_thread.zig](../../src/core/logger_thread.zig)、[sm_crypto.zig](../../src/protocol/tls/sm_crypto.zig)、[plugins.zig](../../src/filter/plugins.zig)、[task_pool.zig](../../src/core/task_pool.zig) |
 | ❌ 未实现 | 无代码路径 | h2c Upgrade、server push、mTLS、TLS 会话恢复、gRPC 代理 |
 
 ## 2. 死配置与无效开关（实测）
@@ -49,7 +47,7 @@
 
 | 模块 | 影响 | 现状 |
 |------|------|------|
-| [radix_router.zig](../../src/router/radix_router.zig) | 无路径参数捕获（`/user/:id`）；新增路由必须改 3 处 switch | 仅测试 import；生产用 comptime Wyhash 表；保留作后续接线脚手架 |
+| [radix_router.zig](../../src/router/radix_router.zig) | 已接线动态路由（`[[routes]]`），支持 `:name` 段参数；内置精确路由仍用编译期 Wyhash 表 | 生产路径：`wireDynamicRoutes` → `matchFor`；H1/H2/H3 一致 |
 | [plugins.zig](../../src/filter/plugins.zig) | 无 Auth / Compression 插件机制 | 演示代码，无调用方；保留作插件机制参考 |
 | [task_pool.zig](../../src/core/task_pool.zig) | 慢路径无法异步剥离 | 骨架，功能单薄；保留作异步任务池基础；已纳入测试编译见证 |
 | [io.zig](../../src/core/io.zig) | 简化 IO Engine 无调用方；Worker/event_loop 已覆盖同类能力 | 未接线（保留）；已纳入测试编译见证 |
@@ -65,8 +63,8 @@
 - **HTTP/1.1 方法语义部分实现**：静态资源非 GET/HEAD 回 405、`OPTIONS`（含 `OPTIONS *`）回 `Allow`；但精确路由仍只看 path（`HEAD /` 返回 body、`CONNECT` 无隧道），属后续项。
 - 静态条件请求 / Range 已三协议接线（`304` 与 `206/416`，含 `Content-Range`），但仅覆盖静态资源；代理/内置路由无 Range 语义。
 - **压缩仅静态预压缩 sidecar**：按 `Accept-Encoding` 选择已存在的 `<file>.gz/.br/.zst` 并回 `Content-Encoding`；运行期不做 on-the-fly 压缩、不支持代理响应压缩，需运维旁路生成变体。
-- **多站点 `[[sites]]` 已支持 Host→静态根目录、站点级代理前缀与站点证书（SNI）**：H1 走异步桥，H2/H3 代理仍回 502；TCP/TLS 与 HTTP/3 均按 SNI 选证，未命中回退默认证书。默认证书可 SIGHUP 热加载；站点证书在启动期装载，变更需重启。
-- **chunked 上传已支持（H1）**；`Expect: 100-continue`、trailers 透传仍不支持，trailer 仅解析后丢弃（[14](14-protocol-compliance.md) §2）。
+- **多站点 `[[sites]]` 已支持 Host→静态根目录、站点级代理前缀与站点证书（SNI）**：H1 走异步桥，H2/H3 代理仍回 502；TCP/TLS 与 HTTP/3 均按 SNI 选证，未命中回退默认证书。默认证书与 TCP/TLS 站点证书可 SIGHUP 热加载；HTTP/3 站点证书仅支持按原路径轮换内容，增删站点需重启。
+- **chunked 上传与 `Expect: 100-continue` 已支持（H1）**；trailers 透传仍不支持，trailer 仅解析后丢弃（[14](14-protocol-compliance.md) §2）。
 - **HTTP/2 明文不支持 h2c Upgrade**，只能用 prior knowledge 或 TLS ALPN。
 - **HTTP/2 流并发默认 16，可运行时下调**：`[tuning].h2_max_streams`（0=沿用编译期容量 `-Dh2-max-streams`，默认 16，上限 128）；一旦调小，高并发多流场景会收到 `REFUSED_STREAM`。
 - **HTTP/2 server push / priority / trailers 未实现**，PUSH_PROMISE 直接判协议错误。
@@ -106,8 +104,8 @@
 | 旧 `01_guide.md`（已移除） FAQ | 「WebSocket 协议编解码库已实现（RFC 6455），尚无服务端处理器」 | 本仓无 RFC 6455 模块；WS 走代理桥裸字节透传 |
 | 旧 `07_tuning.md`（已移除） | 「`worker.max_conns_per_worker` 默认 131072/worker」 | 字段是顶层 `max_conns_per_worker`，配置与 env 均生效，实际门限受 worker 容量和 8192 缓冲池限制（见 [18](18-performance-capacity.md) §2） |
 | 旧 `07_tuning.md`（已移除） | `buffer_size=8192`、`pool_size=4096`、`RxPool = BufferPool(16384, 4096)` | 参数顺序与值均不符：实际 `BufferPool(4096, 8192)` → 4KiB × 8192 = 32 MiB/池，rx+tx 共 **64 MiB/Worker** |
-| 旧 `07_tuning.md`（已移除） | 「路径参数最多 8 个（`params: [8]Param`）」 | 生产路由是 comptime 精确表，**无路径参数捕获**；`params` 属性属未接线的 [radix_router.zig](../../src/router/radix_router.zig) |
-| 旧 `07_tuning.md`（已移除） | 「路由节点无硬限制（`std.StringHashMap`）」 | 生产路由为编译期 Wyhash 表，仅 3 条精确路由；StringHashMap 同样属 radix_router |
+| 旧 `07_tuning.md`（已移除） | 「路径参数最多 8 个（`params: [8]Param`）」 | `[[routes]]` 已支持 `:name` 段参数；参数仅参与匹配，不注入响应（不再有 8 个上限的对外语义） |
+| 旧 `07_tuning.md`（已移除） | 「路由节点无硬限制（`std.StringHashMap`）」 | 内置精确路由仍是 3 条编译期 Wyhash 表；动态路由由 radix 树承载 |
 | 旧 `07_tuning.md`（已移除） | 「请求行受 8192 字节限制」「头部无硬限制」 | 请求行+头部合计上限 **16 KiB**（`max_header_bytes`，[parser_gen.zig](../../src/protocol/http1/parser_gen.zig)），超限 413 |
 
 > 本 Wiki 已按代码事实修正上述内容；旧文档仅作历史参考，冲突时以源码与本 Wiki 为准。逐项迁移写法（旧字段→现状字段/编译选项）见 [19-升级与迁移指南](19-migration-compatibility.md) §2。
@@ -119,7 +117,7 @@
 | 双机权威性能联调 | [README.md](../../README.md) 代理行、`zlstack/docs/dual-host-benchmark.md` | 验证缺口，非功能开发 |
 | WebSocket `wscat` 端到端验证 | [README.md](../../README.md) WS 行 | 验证缺口 |
 | gRPC 代理（H2 连接级隧道） | [docs/08](../08_proxy_wiring_design.md) §6「远期若需要……属独立立项」 | 设计性搁置，未排期 |
-| radix 路由器接线 / 插件机制 / 任务池 | 无计划文档 | **无既定计划**，勿假设 |
+| 插件机制 / 任务池 | 无计划文档 | **无既定计划**，勿假设 |
 
 本 Wiki 不虚构路线图：仓库中不存在 TODO 列表或里程碑文件，上表之外的「计划」均无依据。
 
@@ -131,9 +129,9 @@
 | 需要反向代理（HTTP/1.1 上游） | 可上线，但需按 2 倍资源核算连接容量，并跑 `scripts/proxy_e2e_check.sh` |
 | WebSocket | 可用代理桥透传；上线前补双机 `wscat` 验证 |
 | 需要 mTLS / 会话恢复 / 0-RTT | **不满足**，需在 zlcore TLS 层扩展或前置网关 |
-| 需要自定义 TLS 证书 / 私网 CA | 配置 `[tls].cert_file/key_file`；TCP/TLS 换证可 SIGHUP 热加载（HTTP/3 需重启）；EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链 + `ocsp_file` staple；不支持真实/公共 CA 生态）；未配置或不可读时 `validate()` 阻断启动 |
+| 需要自定义 TLS 证书 / 私网 CA | 配置 `[tls].cert_file/key_file`；默认证书可 SIGHUP 热加载（TCP/TLS 与 HTTP/3），站点证书变更需重启；EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链 + `ocsp_file` staple；不支持真实/公共 CA 生态）；未配置或不可读时 `validate()` 阻断启动 |
 | 需要 gRPC | **不满足**（设计性搁置） |
-| 需要路径参数路由 | 需先接线 radix_router，或自行在 handler 内解析 |
+| 需要路径参数路由 | 配置 `[[routes]]`（支持 `:name`）；仅返回静态状态/正文，不含自定义 handler |
 | 安全敏感（IP 封禁/限流） | 必须使用 posix 后端；zlstack 后端拿不到对端 IP |
 
 ## 相关页面

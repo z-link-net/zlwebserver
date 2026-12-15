@@ -93,7 +93,8 @@ Connection: keep-alive | close
 | 429 | `HTTP/1.1 429 Too Many Requests` / `Content-Length: 12` / `Connection: close` / body `rate limited` | `[guard]` 令牌桶耗尽 |
 | 413 | `HTTP/1.1 413 Payload Too Large` / `Content-Length: 0` / `Connection: close` | 头部 > 16KB 或请求体 > `max_body_bytes`（1MB） |
 | 411 | `HTTP/1.1 411 Length Required` / `Content-Length: 0` / `Connection: close` | 出现非 chunked 或重复 `Transfer-Encoding`（精确 chunked 已支持） |
-| 400 | `HTTP/1.1 400 Bad Request` / `Content-Length: 0` / `Connection: close` | 其他解析错误：obs-fold 折行头、多 `Content-Length` 值不一致、TE+CL 并存、方法/路径含控制字符 |
+| 417 | `HTTP/1.1 417 Expectation Failed` / `Content-Length: 0` / `Connection: close` | `Expect` 值不是 `100-continue` |
+| 400 | `HTTP/1.1 400 Bad Request` / `Content-Length: 0` / `Connection: close` | 其他解析错误：obs-fold 折行头、多 `Content-Length` 值不一致、TE+CL 并存、重复/非法 `Host`、非法字段名、绝对 URI 目标、方法/路径含控制字符 |
 | 502 | `HTTP/1.1 502 Bad Gateway` / `Content-Type: text/plain` / `Content-Length: 11` / `Connection: close` / body `Bad Gateway` | 代理全节点失败、连接超时、请求缓存超限、H2/H3 命中代理前缀 |
 
 H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forbidden` / 429 `rate limited`），无 `Connection` 头概念。
@@ -108,6 +109,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 | 403 | ✅ | 防火墙（需 posix 后端或 H3 透传身份） |
 | 404 | ✅ | 未命中 |
 | 413 | ✅ | 超限 |
+| 417 | ✅ | 未知 `Expect`（仅支持 `100-continue`） |
 | 429 | ✅ | 限流 |
 | 502 | ✅ | 代理失败 / H2·H3 代理前缀 |
 | 500 / 503 / 304 / 101（主动） | ❌ | 代码中无生成路径；101 仅在代理透传上游响应时出现 |

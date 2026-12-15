@@ -20,16 +20,17 @@
 
 ```
 精确路由命中 → notFoundHandler:
-    0. redirects.match(path)  —— [[redirects]] 最长前缀命中（段边界）
+    0. dynamic_routes.match(path) —— [[routes]] radix 命中（精确优先、:name 参数兜底）
+    1. redirects.match(path)  —— [[redirects]] 最长前缀命中（段边界）
        → 3xx + Location（H1 与 H2/H3 一致；优先于代理/静态）
-    1. 代理前缀命中 —— [proxy] 启用，且站点级 [[sites]].proxy_prefix
+    2. 代理前缀命中 —— [proxy] 启用，且站点级 [[sites]].proxy_prefix
        或全局 [proxy].path_prefix 命中（均含段边界检查）
        → beginProxy(ctx)：置 ConnectionState.ProxyConnecting，Worker 异步建桥
-    2. staticRoot() 非空且 path 以 '/' 开头
+    3. staticRoot() 非空且 path 以 '/' 开头
        → 以 [[sites]] 按 Host 选择根目录（未命中或站点仅配 proxy_prefix
          回退 static_root），再应用 [[rewrites]]（前缀替换）后 StaticHandler.handle
        （文件命中 200 / 未命中 404）
-    3. 旧式 404（含 Alt-Svc 头）
+    4. 旧式 404（含 Alt-Svc 头）
 ```
 
 三条红线（均由测试断言）：
@@ -69,15 +70,17 @@
 - **上游表**：编译期容量 64（`[proxy].max_upstreams` 可下调），host 静态池 4096B；启动期从 `[[upstreams]]` 快照拷贝（config reload 悬垂消除）；V1 决策 upstreams 变更需重启。
 - **负载均衡**：Round-Robin —— `g_rr_cursor.fetchAdd(1) % count` 定起点，`selectNode(tried, start)` 跳过 `is_alive=false` 节点，全部试完返回 null → 502。
 - **异步建桥**：`beginProxy` 只置状态，不阻塞数据面；Worker 每轮 `serviceProxyConnects` 推进，connect 超时 `connect_timeout_ms`（默认 3000ms）换下一节点。
+- **TLS 回源**：`[[upstreams]].node` 以 `tls://`/`https://` 前缀启用 TLS 1.3 上游；Worker 在桥接态对下游字节加密、对上游密文解密，握手期数据排队。当前仅 H1 代理路径，证书校验由 `upstream_verify_tls` / `upstream_ca_file` 控制。
+- **请求捕获与清理**：站点级代理前缀或全局 `[proxy].path_prefix` 命中即捕获完整原始字节；转发前按 RFC 7230 剥离逐跳头（`Expect`/`Proxy-Connection`/`Proxy-Authorization`/`Keep-Alive`/`TE`/`Trailer` 及 `Connection` 点名的头），但保留 `Upgrade` 与 chunked 分帧以支持 WebSocket/上传；其余头部与管线化尾包原样透传。
 - **请求缓冲上限**：`max_buffered_request` 默认 131072B，超限 fail-closed（413/502）。
 - **桥空闲窗口**：`bridge_idle_timeout_ms` 默认 300000ms（WS 友好）；已建桥下游超时窗口取 max(idle, bridge_idle)。
 - **健康检查**：`health_check_interval_ms` 默认 5000ms；探测失败累加 `fail_count`、原子 `is_alive` 翻转，Proxy 选点即时生效（自愈场景见 e2e 脚本）。
 - **WebSocket**：设计性零特判 —— 101 切换后同一桥透传裸帧；HTTP 回源本地已验证，WS 端到端 wscat 归双机联调。
 - **默认关闭**：`proxy.enabled=false` 时路由不挂载、健康检查不启动，零配置零影响。
 
-## 5. Radix 路由器（未接线）
+## 5. Radix 动态路由
 
-[router/radix_router.zig](../../src/router/radix_router.zig)（215 行）实现了支持路径参数捕获、子节点 HashMap O(1) 查找的 Radix Tree，`zig build test` 会编译其测试；但生产数据面没有调用方（main.zig 测试块 `_ = @import(...)`）。保留作为后续路径参数路由的接线脚手架；当前注册自定义路由仍需修改 `route_table` 重编译。
+[router/radix_router.zig](../../src/router/radix_router.zig) 提供 Radix Tree（子节点 HashMap O(1) 查找、`:name` 段参数）；[router/dynamic_routes.zig](../../src/router/dynamic_routes.zig) 将其接入生产路径：启动期从 `[[routes]]` 装配，`matchFor` 返回配置的静态响应，H1 与 H2/H3 分发一致。内置 `/`、`/api/status`、`/echo` 仍是编译期 Wyhash 表并优先命中；动态路由只补充“运行期注册”，不替代内置路由。
 
 ## 相关页面
 

@@ -8,7 +8,7 @@
 
 ## 1. 全量源码地图（114 文件 / 24,766 行）
 
-> 注：本页行数为当前源码全量重测（2026-12-05）。为打破循环依赖新增 `core/worker_base.zig` 与 `core/worker_ops_test.zig`；为控制文件规模将配置测试拆到 `core/config_test.zig`；为收敛 H1/H2/H3 重复预检新增 `filter/preflight.zig`；入口层 `main.zig` 拆为 `main_env.zig`（环境/配置）、`main_boot.zig`（启动装配）、`main_lifecycle.zig`（信号/主循环/关停）、`main_test.zig`（测试）；`pipeline.zig` 的采样/阶段时钟等冷辅助外提为 `pipeline_stats.zig`，测试外提为 `pipeline_test.zig`（热路径状态机不跨文件）。`io.zig`、`logger_thread.zig`、`sm_crypto.zig`、`radix_router.zig`、`plugins.zig`、`task_pool.zig` **保留为未接线模块**（无生产调用方；已纳入 `main.zig` 测试聚合的编译见证，见 §1.1 说明）。原 `comptime/dummy_zlquic.zig` 桩与未使用的 `build_options_witness.zig` 已删除，QUIC 凭证加载在 `core/quic_credentials.zig`。P3 进一步拆分：`config.zig` 的值类型外提为 `core/config_types.zig`；`tls_engine.zig` 的握手/记录层/测试分别外提为 `tls_engine_handshake.zig`、`tls_engine_io.zig`、`tls_engine_test.zig`；`pipeline_test.zig` 与 `worker_test.zig` 共用 `core/test_mock_net.zig`。随后 P0/P1 继续拆分：解耦 accept/出站、UDP 路由、HTTP/2 session（constants/stream/response/frames）与 pipeline 的 TLS/H2 冷分支外提。
+> 注：本页行数为当前源码全量重测（2026-12-05）。为打破循环依赖新增 `core/worker_base.zig` 与 `core/worker_ops_test.zig`；为控制文件规模将配置测试拆到 `core/config_test.zig`；为收敛 H1/H2/H3 重复预检新增 `filter/preflight.zig`；入口层 `main.zig` 拆为 `main_env.zig`（环境/配置）、`main_boot.zig`（启动装配）、`main_lifecycle.zig`（信号/主循环/关停）、`main_test.zig`（测试）；`pipeline.zig` 的采样/阶段时钟等冷辅助外提为 `pipeline_stats.zig`，测试外提为 `pipeline_test.zig`（热路径状态机不跨文件）。`io.zig`、`logger_thread.zig`、`sm_crypto.zig`、`plugins.zig`、`task_pool.zig` **保留为未接线模块**（无生产调用方；已纳入 `main.zig` 测试聚合的编译见证，见 §1.1 说明）。原 `comptime/dummy_zlquic.zig` 桩与未使用的 `build_options_witness.zig` 已删除，QUIC 凭证加载在 `core/quic_credentials.zig`。P3 进一步拆分：`config.zig` 的值类型外提为 `core/config_types.zig`；`tls_engine.zig` 的握手/记录层/测试分别外提为 `tls_engine_handshake.zig`、`tls_engine_io.zig`、`tls_engine_test.zig`；`pipeline_test.zig` 与 `worker_test.zig` 共用 `core/test_mock_net.zig`。随后 P0/P1 继续拆分：解耦 accept/出站、UDP 路由、HTTP/2 session（constants/stream/response/frames）与 pipeline 的 TLS/H2 冷分支外提。
 
 ### 1.1 src 根与编译期门面（6 文件 / 1,240 行）
 
@@ -91,7 +91,7 @@
 | [pipeline/context.zig](../../src/pipeline/context.zig) | 693 | 生产 | RequestContext（零拷贝/跨 recv 累积缓冲/KA/H2 流槽 h2_max_streams=16） |
 | [pipeline/state.zig](../../src/pipeline/state.zig) | 39 | 生产 | ConnectionState 14 态唯一定义源（叶子模块） |
 | [router/router_gen.zig](../../src/router/router_gen.zig) | 406 | 生产 | Wyhash 编译期路由表 3 条 + notFound 分发契约 + dispatchUnified |
-| [router/radix_router.zig](../../src/router/radix_router.zig) | 215 | **未接线（保留）** | Radix Tree + 参数捕获（仅测试 import，无生产调用方） |
+| [router/radix_router.zig](../../src/router/radix_router.zig) | — | **已接线** | Radix Tree + 参数捕获（`[[routes]]` → dynamic_routes） |
 
 ### 1.4 protocol/（18 文件 / 4,398 行）
 
@@ -175,7 +175,7 @@
 | **Bridge / 建桥** | 代理场景下游↔上游裸字节透传通道；`ProxyConnecting`→`Bridged` 两态 |
 | **Fail-safe 默认** | 新能力段默认 `enabled=false`，零配置零行为变化的接线纪律 |
 | **延迟一代回收** | ConfigManager reload 后旧配置保留至下次 reload 才释放，规避并发读 UAF |
-| **TARGET / 未接线** | 已实现但生产数据面无调用方的能力（`radix_router`、`plugins`、`task_pool` 等），保留作后续脚手架，严禁在文档中宣称可用；清单与风险见 [15-限制与路线图](15-limitations-roadmap.md) |
+| **TARGET / 未接线** | 已实现但生产数据面无调用方的能力（`plugins`、`task_pool` 等），保留作后续脚手架，严禁在文档中宣称可用；清单与风险见 [15-限制与路线图](15-limitations-roadmap.md) |
 | **Alt-Svc** | H3 通告响应头（`h3=":port"`），随 `quic_port` 配置重渲染 |
 | **P0/P1/P2-fix 标记** | 源码注释中的缺陷等级与修复溯源标记（性能/正确性/工程性分级） |
 

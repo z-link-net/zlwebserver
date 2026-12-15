@@ -18,6 +18,7 @@ const redirects_mod = @import("handler/redirects.zig");
 const response_headers_mod = @import("handler/response_headers.zig");
 const rewrites_mod = @import("handler/rewrites.zig");
 const sites_mod = @import("handler/sites.zig");
+const dynamic_routes_mod = @import("router/dynamic_routes.zig");
 const health_mod = @import("core/health_check.zig");
 const guard_mod = @import("filter/guard.zig");
 const firewall_mod = @import("filter/firewall.zig");
@@ -186,17 +187,34 @@ pub fn wireSites(server_ctx: *server_context.ServerContext, cfg: *const config.C
     if (loaded > 0) std.log.info("sites: 已装载 {d} 个站点", .{loaded});
 }
 
+/// 动态路由接线（[[routes]]）：装配 radix 表；空配置零影响。
+pub fn wireDynamicRoutes(server_ctx: *server_context.ServerContext, allocator: std.mem.Allocator, cfg: *const config.Config) void {
+    if (cfg.routes.items.len == 0) return;
+    const table = dynamic_routes_mod.Table.init(allocator) catch |err| {
+        std.log.err("routes: 初始化失败: {s}", .{@errorName(err)});
+        return;
+    };
+    for (cfg.routes.items) |route| {
+        table.add(route.path, route.status, route.body, route.content_type) catch |err| {
+            std.log.warn("routes: 跳过 {s}: {s}", .{ route.path, @errorName(err) });
+        };
+    }
+    dynamic_routes_mod.setFor(server_ctx, table);
+    std.log.info("routes: 已装载 {d} 条动态路由", .{table.routes.items.len});
+}
+
 /// 反向代理接线：路由开关/前缀与运行参数快照进 proxy 全局表。
 pub fn wireProxy(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
     // 接线反向代理（P3，docs/08 §4）：路由开关/前缀与运行参数快照进 proxy 全局表。
     // upstreams 与 path_prefix 均拷贝进静态池，不持有 config allocator 切片 →
     // config reload 悬垂消除；V1 决策 upstreams 不参与热加载（变更需重启）。
     proxy_mod.configureProxyFor(server_ctx, cfg.proxy.enabled, cfg.proxy.path_prefix);
+    proxy_mod.configureUpstreamTlsFor(server_ctx, cfg.proxy.upstream_verify_tls, cfg.proxy.upstream_ca_file);
     proxy_mod.setMaxUpstreamsFor(server_ctx, cfg.proxy.max_upstreams);
     proxy_mod.setLbStrategyFor(server_ctx, cfg.proxy.lb);
     if (cfg.proxy.enabled) {
         for (cfg.upstreams.items) |u| {
-            if (!proxy_mod.addUpstreamWithProtoFor(server_ctx, u.proto, u.host, u.port)) {
+            if (!proxy_mod.addUpstreamWithProtoTlsFor(server_ctx, u.proto, u.host, u.port, u.tls)) {
                 std.log.warn("proxy: 上游节点快照失败(表满/host空): proto={} {s}:{d}", .{ u.proto, u.host, u.port });
             } else if (proxy_mod.upstreamAtFor(server_ctx, proxy_mod.upstreamCountFor(server_ctx) - 1)) |node| {
                 node.weight = @max(u.weight, 1);

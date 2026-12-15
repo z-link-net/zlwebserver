@@ -37,7 +37,7 @@ zlwebserver 是基于 **zlcore** 抽象层构建的 Web 服务器：网络后端
 
 - ✅ 已接入：HTTP/1.1、HTTP/2、HTTP/3/QUIC、TLS 1.3、三条精确路由、静态文件回退、反向代理 P1–P4（默认 `proxy.enabled=false`）
 - 🚧 部分接入：WebSocket = 字节透明透传桥（与 HTTP 同一条桥，101 后裸帧天然通过，端到端 wscat 验证归双机联调）；主动健康检查已接线（P3）；gRPC 设计性搁置（见 [../08_proxy_wiring_design.md](../08_proxy_wiring_design.md) §6）
-- 📌 已实现未接线（保留作后续能力脚手架）：[router/radix_router.zig](../../src/router/radix_router.zig)（路径参数路由）、[filter/plugins.zig](../../src/filter/plugins.zig)（Auth/Compression 演示）、[core/task_pool.zig](../../src/core/task_pool.zig)（异步任务池骨架）。完整负面清单（死配置、协议边界、文档漂移）见 [15-限制与路线图](15-limitations-roadmap.md)
+- 📌 已实现未接线（保留作后续能力脚手架）：[filter/plugins.zig](../../src/filter/plugins.zig)（Auth/Compression 演示）、[core/task_pool.zig](../../src/core/task_pool.zig)（异步任务池骨架）。路径参数路由已通过 `[[routes]]` 接入（见 [07](07-routing-handlers.md) §5）。完整负面清单（死配置、协议边界、文档漂移）见 [15-限制与路线图](15-limitations-roadmap.md)
 
 ## 4. 快速开始
 

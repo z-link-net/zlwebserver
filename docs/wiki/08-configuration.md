@@ -108,8 +108,10 @@
 | `dns_poll_interval_us` | 1000 | 用户态 DNS 轮询间隔（微秒），取值 `[50, 1000000]` |
 | `dns_retry_interval_us` | 500 | 用户态 DNS 无结果重试间隔（微秒），取值 `[50, 1000000]` |
 | `lb` | `round_robin` | 负载均衡策略：`round_robin`（按节点 `weight` 加权轮询）/ `least_conn`（最少活跃桥接，计数建桥 +1、关闭 -1）/ `ip_hash`（同客户端 IP 固定落点，未知对端退回轮询） |
+| `upstream_verify_tls` | true | TLS 回源是否校验证书链/主机名；关闭仅用于受控内网调试 |
+| `upstream_ca_file` | `""` | TLS 回源 CA 文件（PEM/DER）；空串使用系统信任库 |
 
-`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80），可选 `weight = N`（≥1，须写在对应 `node` 之后，`round_robin` 时生效）；运行时上限由 `max_upstreams` 控制（编译期容量 64）；**热加载不支持，变更需重启**（V1 决策）。
+`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80；`tls://` / `https://` 前缀启用 TLS 回源，port 缺省 443），可选 `weight = N`（≥1，须写在对应 `node` 之后，`round_robin` 时生效）；运行时上限由 `max_upstreams` 控制（编译期容量 64）。TLS 回源使用纯 Zig TLS 1.3 客户端，认证遵循 `upstream_verify_tls` / `upstream_ca_file`；当前仅 H1 代理桥支持（H2/H3 命中代理前缀仍回 502），未支持 mTLS 与上游 ALPN h2。**热加载不支持，变更需重启**（V1 决策）。
 
 ### 6.1 `[[redirects]]`（静态重定向，P1 指令化）
 
@@ -145,7 +147,7 @@ to = "/static"
 
 ### 6.4 `[[sites]]`（多站点，P2）
 
-按请求 Host（H1 `Host`，H2/H3 `:authority`）选择静态根目录和站点级代理前缀，未命中回退顶层 `static_root`。键：`host`（须先出现；匹配忽略大小写并剥离端口，IPv6 保留方括号）、`root`、`proxy_prefix`（可选，须以 `/` 开头，尾部 `/` 会被归一化）、`cert_file`/`key_file`/`ocsp_file`（可选，三者成组）。站点代理前缀仅在 `[proxy].enabled=true` 时生效，且与全局 `[proxy].path_prefix` 取并集；H1 走异步桥，H2/H3 仍按既有代理限制回 502。`root` 与 `proxy_prefix` 至少配置一个。配置站点证书后，TCP/TLS 与 HTTP/3 均按 ClientHello SNI 选择对应凭据（未命中/无 SNI 回退 `[tls]` 默认证书）。`[tls]` 默认证书可 SIGHUP 热加载；站点证书集合在启动期装载，增删、换路径或轮换文件内容均需重启。**重启生效**。
+按请求 Host（H1 `Host`，H2/H3 `:authority`）选择静态根目录和站点级代理前缀，未命中回退顶层 `static_root`。键：`host`（须先出现；匹配忽略大小写并剥离端口，IPv6 保留方括号）、`root`、`proxy_prefix`（可选，须以 `/` 开头，尾部 `/` 会被归一化）、`cert_file`/`key_file`/`ocsp_file`（可选，三者成组）。站点代理前缀仅在 `[proxy].enabled=true` 时生效，且与全局 `[proxy].path_prefix` 取并集；H1 走异步桥，H2/H3 仍按既有代理限制回 502。`root` 与 `proxy_prefix` 至少配置一个。配置站点证书后，TCP/TLS 与 HTTP/3 均按 ClientHello SNI 选择对应凭据（未命中/无 SNI 回退 `[tls]` 默认证书）。`[tls]` 默认证书与 TCP/TLS 站点证书可 SIGHUP 热加载（站点增删随配置重放）；HTTP/3 站点证书集合在启动期确定，SIGHUP 仅按原路径轮换内容，增删站点/改路径需重启。**重启生效**。
 
 ```toml
 [[sites]]
@@ -161,6 +163,22 @@ host = "b.example"
 root = "/srv/site-b"
 cert_file = "certs/site-b.crt"
 key_file = "certs/site-b.key"
+```
+
+### 6.5 `[[routes]]`（运行期动态路由，P3）
+
+不重新编译即可注册“路径 → 静态响应”，匹配由 radix 树完成，支持 `:name` 段参数（参数仅参与匹配，不注入正文）。键：`path`（表头，须 `/` 开头，禁止空段/`.`/`..`，支持 `:name`）、`status`（默认 200，范围 100–599）、`body`（默认空）、`content_type`（默认 `text/plain`）。重复 `path` 会被 `validate()` 拒绝。分发顺序：内置精确路由 → 动态路由 → `[[redirects]]` → 代理 → 静态回退。**重启生效**。
+
+```toml
+[[routes]]
+path = "/healthz"
+body = "ok"
+
+[[routes]]
+path = "/users/:id"
+status = 201
+content_type = "application/json"
+body = "{\"created\":true}"
 ```
 
 ## 7. `[guard]`（令牌桶限流，默认关）
@@ -251,6 +269,7 @@ allow_unknown_peer = false
 | `static_max_age_secs` / `alt_svc_*` | ✅ | `runtime_tuning.apply` 重写 `ServerContext` 与 Alt-Svc 模板，后续响应生效 |
 | `[tuning]` 的 `h2_max_headers` / `h2_max_header_block_bytes` / `h3_max_*` / `h2_max_streams` | ✅ | 同上；`h2_max_streams` 只影响新连接 SETTINGS |
 | `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、DNS 超时与轮询间隔 | ✅ | `runtime_tuning.apply` 更新 `ProxyParams` 与 DNS 运行参数 |
+| `[proxy].upstream_verify_tls` / `upstream_ca_file` | ❌ | 启动期快照进 `ProxyState`，变更需重启 |
 | `[quic]` 传输参数 | ❌ 需重启 | Worker 初始化时注入 QUIC 引擎 |
 | `[tuning]` 的 metrics/trim/drain 节拍、`drain_timeout_secs`、`idle_sleep_*` 退避阈值 | ✅ | 维护线程每轮读取原子字段；drain 节拍/超时读取 `ServerContext`；退避阈值经 `worker_wait` 原子热更新 |
 | `[access_log]` | ✅ | `access_log.configureFor` 关闭并重开文件（支持轮转） |

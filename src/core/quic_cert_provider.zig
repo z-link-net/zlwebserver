@@ -17,6 +17,9 @@ const QuicTlsHandshakeProvider = zlcore.quic.tls_handshake_provider.QuicTlsHands
 
 const SiteProvider = struct {
     host: []u8,
+    cert_path: []u8,
+    key_path: []u8,
+    ocsp_path: []u8,
     provider: *QuicTlsHandshakeProvider,
 };
 
@@ -35,17 +38,61 @@ pub const SwappableProvider = struct {
         self.inner = null;
         for (self.sites[0..self.site_count]) |site| {
             self.allocator.free(site.host);
+            self.allocator.free(site.cert_path);
+            self.allocator.free(site.key_path);
+            self.allocator.free(site.ocsp_path);
             site.provider.destroy();
         }
         self.site_count = 0;
     }
 
-    /// 追加站点证书（启动期装载）；host 由外壳持有。
-    pub fn addSite(self: *SwappableProvider, host: []const u8, next: *QuicTlsHandshakeProvider) !void {
+    /// 追加站点证书（启动期装载）；host 与路径由外壳持有，供 SIGHUP 重建。
+    pub fn addSite(
+        self: *SwappableProvider,
+        host: []const u8,
+        next: *QuicTlsHandshakeProvider,
+        cert_path: []const u8,
+        key_path: []const u8,
+        ocsp_path: []const u8,
+    ) !void {
         if (self.site_count >= self.sites.len) return error.SiteTableFull;
-        const owned = try self.allocator.dupe(u8, host);
-        self.sites[self.site_count] = .{ .host = owned, .provider = next };
+        const owned_host = try self.allocator.dupe(u8, host);
+        errdefer self.allocator.free(owned_host);
+        const owned_cert = try self.allocator.dupe(u8, cert_path);
+        errdefer self.allocator.free(owned_cert);
+        const owned_key = try self.allocator.dupe(u8, key_path);
+        errdefer self.allocator.free(owned_key);
+        const owned_ocsp = try self.allocator.dupe(u8, ocsp_path);
+        errdefer self.allocator.free(owned_ocsp);
+        self.sites[self.site_count] = .{
+            .host = owned_host,
+            .cert_path = owned_cert,
+            .key_path = owned_key,
+            .ocsp_path = owned_ocsp,
+            .provider = next,
+        };
         self.site_count += 1;
+    }
+
+    /// SIGHUP：按启动期记录的路径重建站点 provider；失败保留旧集合。
+    pub fn reloadSites(self: *SwappableProvider) void {
+        var rebuilt: [server_context.max_sites]*QuicTlsHandshakeProvider = undefined;
+        var rebuilt_count: usize = 0;
+        for (self.sites[0..self.site_count]) |site| {
+            const ocsp: ?[]const u8 = if (site.ocsp_path.len > 0) site.ocsp_path else null;
+            const next = @import("quic_credentials.zig").createWithOcsp(self.allocator, site.cert_path, site.key_path, ocsp) catch |err| {
+                std.log.err("QUIC 站点证书热加载失败 host={s}: {s}，继续使用旧集合", .{ site.host, @errorName(err) });
+                for (rebuilt[0..rebuilt_count]) |p| p.destroy();
+                return;
+            };
+            rebuilt[rebuilt_count] = next;
+            rebuilt_count += 1;
+        }
+        for (self.sites[0..self.site_count], 0..) |site, i| {
+            site.provider.destroy();
+            self.sites[i].provider = rebuilt[i];
+        }
+        std.log.info("QUIC 站点证书已热加载 {d} 条", .{rebuilt_count});
     }
 
     /// 替换默认凭据提供者并销毁旧的。调用方保证当前没有握手回调在栈上。
@@ -116,7 +163,7 @@ test "quic_cert_provider: replace swaps default and SNI selects site" {
     defer wrapper.deinit();
 
     const site = try QuicTlsHandshakeProvider.create(alloc);
-    try wrapper.addSite("a.example", site);
+    try wrapper.addSite("a.example", site, "", "", "");
     try std.testing.expectEqual(site, wrapper.select("A.EXAMPLE").?);
     try std.testing.expectEqual(first, wrapper.select("other.example").?);
     try std.testing.expectEqual(first, wrapper.select(null).?);

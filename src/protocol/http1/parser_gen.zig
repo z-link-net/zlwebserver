@@ -130,16 +130,29 @@ fn validRequestTarget(s: []const u8) bool {
     return true;
 }
 
+/// RFC 9110 tchar：field-name 只允许可见 token 字符（禁止空格/冒号），
+/// 防止 `Content-Length : 5` 一类跨中间件解析差异。
+fn isTchar(c: u8) bool {
+    return switch (c) {
+        '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => std.ascii.isAlphanumeric(c),
+    };
+}
+
 /// 设置精确的请求边界。不支持的传输编码会被拒绝，
 /// 而不是让其编码字节被解释为另一个请求。
 fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end: usize) !bool {
     if (!validRequestTarget(ctx.method) or !validRequestTarget(ctx.path)) return error.InvalidRequest;
+    if (ctx.path.len == 0) return error.InvalidRequest;
+    const asterisk_ok = ctx.path.len == 1 and ctx.path[0] == '*' and std.mem.eql(u8, ctx.method, "OPTIONS");
+    if (ctx.path[0] != '/' and !asterisk_ok) return error.InvalidRequest;
     const header_len = std.math.add(usize, header_end, 4) catch return error.InvalidRequest;
     if (header_len > max_header_bytes) return error.RequestTooLarge;
 
     var content_length: ?usize = null;
     var has_transfer_encoding = false;
     var chunked = false;
+    var host_seen = false;
     var lines = std.mem.splitSequence(u8, data[0..header_end], "\r\n");
     _ = lines.next(); // request line
     while (lines.next()) |line| {
@@ -147,7 +160,11 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
         // 过时的折叠字段可能向中间层隐藏分帧头部。
         if (line[0] == ' ' or line[0] == '\t') return error.InvalidRequest;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidRequest;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const name = line[0..colon];
+        if (name.len == 0) return error.InvalidRequest;
+        for (name) |c| {
+            if (!isTchar(c)) return error.InvalidRequest;
+        }
         const value = line[colon + 1 ..];
         if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
             if (has_transfer_encoding or !isChunkedToken(value)) return error.UnsupportedTransferEncoding;
@@ -169,7 +186,17 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
         } else if (std.ascii.eqlIgnoreCase(name, "accept-encoding")) {
             ctx.accept_encoding = std.mem.trim(u8, value, " \t");
         } else if (std.ascii.eqlIgnoreCase(name, "host")) {
-            ctx.host = std.mem.trim(u8, value, " \t");
+            if (host_seen) return error.DuplicateHost;
+            host_seen = true;
+            const host = std.mem.trim(u8, value, " \t");
+            if (host.len == 0) return error.InvalidHost;
+            for (host) |c| {
+                if (c <= 0x20 or c == 0x7f) return error.InvalidHost;
+            }
+            ctx.host = host;
+        } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "100-continue")) return error.UnsupportedExpectation;
+            ctx.expect_continue = true;
         }
     }
     if (chunked and content_length != null) return error.AmbiguousRequestFraming;
@@ -640,4 +667,82 @@ test "parser_gen: parser accepts clean request path" {
     @memcpy(rx[0..req.len], req);
     ctx.rx_len = req.len;
     try std.testing.expect(try parse(&ctx));
+}
+
+test "parser_gen: Expect 100-continue sets flag and unknown expectation is rejected" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 26, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+    defer ctx.arena.deinit();
+
+    const req = "POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n";
+    @memcpy(rx[0..req.len], req);
+    ctx.rx_len = req.len;
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expect(ctx.expect_continue);
+
+    ctx.resetForNextRequest();
+    const bad = "POST / HTTP/1.1\r\nExpect: something-else\r\nContent-Length: 0\r\n\r\n";
+    @memcpy(rx[0..bad.len], bad);
+    ctx.rx_len = bad.len;
+    try std.testing.expectError(error.UnsupportedExpectation, parse(&ctx));
+}
+
+test "parser_gen: duplicate or malformed Host is rejected" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 28, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+    defer ctx.arena.deinit();
+
+    const dup = "GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n";
+    @memcpy(rx[0..dup.len], dup);
+    ctx.rx_len = dup.len;
+    try std.testing.expectError(error.DuplicateHost, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const bad = "GET / HTTP/1.1\r\nHost: a b\r\n\r\n";
+    @memcpy(rx[0..bad.len], bad);
+    ctx.rx_len = bad.len;
+    try std.testing.expectError(error.InvalidHost, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const ok = "GET / HTTP/1.1\r\nHost: a.example:8080\r\n\r\n";
+    @memcpy(rx[0..ok.len], ok);
+    ctx.rx_len = ok.len;
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("a.example:8080", ctx.host);
+}
+
+test "parser_gen: header names and request-target form are strict" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [256]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 29, .arena = arena, .rx_buffer = &rx, .tx_buffer = &tx };
+    defer ctx.arena.deinit();
+
+    const spaced_name = "GET / HTTP/1.1\r\nHost : x\r\n\r\n";
+    @memcpy(rx[0..spaced_name.len], spaced_name);
+    ctx.rx_len = spaced_name.len;
+    try std.testing.expectError(error.InvalidRequest, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const empty_name = "GET / HTTP/1.1\r\n: x\r\n\r\n";
+    @memcpy(rx[0..empty_name.len], empty_name);
+    ctx.rx_len = empty_name.len;
+    try std.testing.expectError(error.InvalidRequest, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const absolute = "GET http://example/ HTTP/1.1\r\nHost: example\r\n\r\n";
+    @memcpy(rx[0..absolute.len], absolute);
+    ctx.rx_len = absolute.len;
+    try std.testing.expectError(error.InvalidRequest, parse(&ctx));
+
+    ctx.resetForNextRequest();
+    const asterisk = "OPTIONS * HTTP/1.1\r\nHost: example\r\n\r\n";
+    @memcpy(rx[0..asterisk.len], asterisk);
+    ctx.rx_len = asterisk.len;
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("*", ctx.path);
 }

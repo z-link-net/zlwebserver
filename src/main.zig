@@ -93,6 +93,7 @@ test {
     _ = @import("core/config_manager.zig");
     _ = @import("core/runtime_tuning.zig");
     _ = @import("core/config_test.zig");
+    _ = @import("core/routes_config_test.zig");
     _ = @import("core/server_instance.zig");
     _ = @import("observability/path_stage_export.zig");
     _ = @import("observability/timeout_export.zig");

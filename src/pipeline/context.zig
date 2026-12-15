@@ -171,6 +171,9 @@ pub const RequestContext = struct {
     rx_len: usize = 0,
     /// 当前请求消耗的字节数（用于 HTTP Pipelining 时区分多个请求的边界）
     req_len: usize = 0,
+    /// 客户端请求 `Expect: 100-continue`；continue_sent 防止重复发送。
+    expect_continue: bool = false,
+    continue_sent: bool = false,
     /// 零拷贝接收数据引用（直接从内核缓冲区映射，避免拷贝）
     rx_zc_data: []const u8 = &.{},
     /// 零拷贝缓冲区句柄，用于释放内核缓冲区
@@ -243,6 +246,9 @@ pub const RequestContext = struct {
     // ============================================================================
     /// 对端绑定 ID（用于反向代理时记录上游连接 ID）
     peer_id: ?u64 = null,
+    /// TLS 回源客户端（worker/upstream_tls.zig）；仅上游桥接连接持有。
+    upstream_tls: ?*anyopaque = null,
+    upstream_tls_deinit: ?*const fn (?*anyopaque, std.mem.Allocator) void = null,
     /// 连接角色（见顶层 ConnRole 注释）：外联端豁免 idle 超时扫描，
     /// 生命周期跟随其桥接的下游连接（P1 桥加固，docs/08 §3.4）。
     role: ConnRole = .downstream,
@@ -535,6 +541,8 @@ pub const RequestContext = struct {
         self.method = "";
         self.path = "";
         self.body = "";
+        self.expect_continue = false;
+        self.continue_sent = false;
         self.if_none_match = "";
         self.if_modified_since = "";
         self.range = "";
@@ -611,6 +619,9 @@ pub const RequestContext = struct {
             s.reset(self.conn_gpa);
         }
         self.h2_hdr_block.deinit(self.conn_gpa);
+        if (self.upstream_tls_deinit) |deinit_tls| deinit_tls(self.upstream_tls, self.conn_gpa);
+        self.upstream_tls = null;
+        self.upstream_tls_deinit = null;
         self.arena.deinit();
     }
 };

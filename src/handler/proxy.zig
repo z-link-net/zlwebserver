@@ -18,6 +18,7 @@ const ctx_mod = @import("../pipeline/context.zig");
 const http_error = @import("../core/http_error.zig");
 const types = @import("proxy_types.zig");
 const dns = @import("proxy_dns.zig");
+const sites_mod = @import("sites.zig");
 const upstreams = @import("proxy_upstreams.zig");
 const server_context = @import("../core/server_context.zig");
 
@@ -43,6 +44,7 @@ pub const configureDnsPacing = dns.configureDnsPacing;
 pub const addUpstreamWithProtoAndFamily = upstreams.addUpstreamWithProtoAndFamily;
 pub const addUpstreamWithProtoAndFamilyFor = upstreams.addUpstreamWithProtoAndFamilyFor;
 pub const addUpstreamWithProto = upstreams.addUpstreamWithProto;
+pub const addUpstreamWithProtoTlsFor = upstreams.addUpstreamWithProtoTlsFor;
 pub const addUpstreamWithProtoFor = upstreams.addUpstreamWithProtoFor;
 pub const addUpstream = upstreams.addUpstream;
 pub const setMaxUpstreamsFor = upstreams.setMaxUpstreamsFor;
@@ -84,6 +86,12 @@ pub fn params() ProxyParams {
 pub fn configureProxyFor(server_ctx: *server_context.ServerContext, enabled: bool, prefix: []const u8) void {
     server_ctx.proxy.enabled = enabled;
     server_ctx.proxy.setPrefix(prefix);
+}
+
+/// TLS 回源参数快照（verify 默认开启；CA 为空则用系统信任库）。
+pub fn configureUpstreamTlsFor(server_ctx: *server_context.ServerContext, verify: bool, ca_file: []const u8) void {
+    server_ctx.proxy.upstream_verify_tls = verify;
+    server_ctx.proxy.setCaFile(ca_file);
 }
 pub fn configureProxy(enabled: bool, prefix: []const u8) void {
     configureProxyFor(&server_context.global, enabled, prefix);
@@ -132,11 +140,109 @@ pub fn resetProxyConfigForTest() void {
 pub fn captureRequestIfProxied(ctx: *ctx_mod.RequestContext) !void {
     const s = &ctx.server_ctx.proxy;
     if (!s.enabled) return;
-    if (!routeMatchFor(ctx.server_ctx, ctx.path)) return;
+    // 与 router_gen 的代理判定保持一致：站点级前缀或全局前缀命中。
+    if (!sites_mod.proxyMatchFor(ctx.server_ctx, ctx.host, ctx.path) and !routeMatchFor(ctx.server_ctx, ctx.path)) return;
     // 转发"当前已收到的全部字节"（含管线化尾包）：detach 后 rx_buffer 残留不会再
     // 被本连接处理，故不存在重复发送；而截断到 req_len 会把已缓冲的后续请求丢弃，
     // 导致客户端在该连接上挂起。上游按序处理，HTTP/1.1 天然支持。
-    ctx.proxy_buf = try ctx.arena.allocator().dupe(u8, ctx.requestBytes());
+    ctx.proxy_buf = try sanitizeProxyRequest(ctx);
+}
+
+const max_conn_tokens = 8;
+const ConnTokens = struct {
+    buf: [max_conn_tokens][32]u8 = undefined,
+    len: [max_conn_tokens]usize = [_]usize{0} ** max_conn_tokens,
+    count: usize = 0,
+
+    fn add(self: *ConnTokens, token: []const u8) void {
+        if (self.count >= max_conn_tokens or token.len == 0 or token.len > self.buf[0].len) return;
+        @memcpy(self.buf[self.count][0..token.len], token);
+        self.len[self.count] = token.len;
+        self.count += 1;
+    }
+
+    fn contains(self: *const ConnTokens, name: []const u8) bool {
+        for (self.buf[0..self.count], self.len[0..self.count]) |buf, n| {
+            if (std.ascii.eqlIgnoreCase(buf[0..n], name)) return true;
+        }
+        return false;
+    }
+};
+
+fn collectConnTokens(raw_head: []const u8) ConnTokens {
+    var tokens = ConnTokens{};
+    var lines = std.mem.splitSequence(u8, raw_head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "connection")) continue;
+        var value_it = std.mem.tokenizeScalar(u8, line[colon + 1 ..], ',');
+        while (value_it.next()) |token| tokens.add(std.mem.trim(u8, token, " \t"));
+    }
+    return tokens;
+}
+
+fn isHopHeader(name: []const u8, tokens: *const ConnTokens) bool {
+    const standard = [_][]const u8{
+        "expect",            "proxy-connection", "proxy-authenticate", "proxy-authorization",
+        "keep-alive",        "te",               "trailer",
+    };
+    for (standard) |hop| {
+        if (std.ascii.eqlIgnoreCase(name, hop)) return true;
+    }
+    // Connection 里点名的逐跳头，但保留 Upgrade（WebSocket 透传）与分帧相关头。
+    if (std.ascii.eqlIgnoreCase(name, "connection") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return false;
+    // WebSocket：保留 Upgrade 头与其 Connection 令牌。
+    if (std.ascii.eqlIgnoreCase(name, "upgrade")) return false;
+    return tokens.contains(name);
+}
+
+/// 逐跳头清理：本机已回 100 Continue，转发 `Expect` 会让上游再发一次临时响应；
+/// `Connection` 点名的头、代理认证/保活/TE/Upgrade 等按 RFC 7230 剥离，
+/// 但保留 `Connection: Upgrade` 的 WebSocket 语义与 chunked 分帧。
+fn sanitizeProxyRequest(ctx: *ctx_mod.RequestContext) ![]const u8 {
+    const allocator = ctx.arena.allocator();
+    const raw = ctx.requestBytes();
+    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return allocator.dupe(u8, raw);
+    const tokens = collectConnTokens(raw[0..header_end]);
+    const needs_sanitize = blk: {
+        var lines = std.mem.splitSequence(u8, raw[0..header_end], "\r\n");
+        _ = lines.next();
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (isHopHeader(std.mem.trim(u8, line[0..colon], " \t"), &tokens)) break :blk true;
+        }
+        break :blk false;
+    };
+    if (!needs_sanitize) return allocator.dupe(u8, raw);
+
+    var out = try allocator.alloc(u8, raw.len);
+    var w: usize = 0;
+    var lines = std.mem.splitSequence(u8, raw[0..header_end], "\r\n");
+    const first = lines.next() orelse return allocator.dupe(u8, raw);
+    @memcpy(out[0..first.len], first);
+    w = first.len;
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
+            out[w..][0..2].* = .{ '\r', '\n' };
+            w += 2;
+            @memcpy(out[w..][0..line.len], line);
+            w += line.len;
+            continue;
+        };
+        if (isHopHeader(std.mem.trim(u8, line[0..colon], " \t"), &tokens)) continue;
+        out[w..][0..2].* = .{ '\r', '\n' };
+        w += 2;
+        @memcpy(out[w..][0..line.len], line);
+        w += line.len;
+    }
+    out[w..][0..4].* = .{ '\r', '\n', '\r', '\n' };
+    w += 4;
+    const rest = raw[header_end + 4 ..];
+    @memcpy(out[w..][0..rest.len], rest);
+    w += rest.len;
+    return out[0..w];
 }
 
 /// 构建 502 Bad Gateway 响应并写入 ctx.tx_buffer。

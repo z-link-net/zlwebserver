@@ -9,6 +9,7 @@ const response_headers = @import("../handler/response_headers.zig");
 const rewrites_mod = @import("../handler/rewrites.zig");
 const metrics_mod = @import("../filter/metrics.zig");
 const sites_mod = @import("../handler/sites.zig");
+const dynamic_routes_mod = @import("dynamic_routes.zig");
 const proxy_mod = @import("../handler/proxy.zig");
 const http_error = @import("../core/http_error.zig");
 const server_context = @import("../core/server_context.zig");
@@ -113,6 +114,10 @@ fn echoHandler(ctx: *ctx_mod.RequestContext) void {
 fn notFoundHandler(ctx: *ctx_mod.RequestContext) void {
     // P2 观测：Prometheus 端点（默认关闭，命中即写出并返回）。
     if (metrics_mod.handleHttp(ctx)) return;
+    if (dynamic_routes_mod.matchFor(ctx.server_ctx, ctx.path)) |route| {
+        dynamic_routes_mod.dispatchH1(ctx, route);
+        return;
+    }
     // 仅对非空、以 '/' 开始的请求路径回退静态服务；空/畸形路径走旧式 404。
     // 防止把 "" 归一成 index.html 误发首页（曾触发 tx 越界 panic）。
     // P3 分发顺序（docs/08 §4）：精确路由 → [proxy] 前缀 → 静态回退 → 404。
@@ -378,6 +383,10 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
             resp.body = if (req.body.len > 0) req.body else "echo";
         },
         else => {
+            if (dynamic_routes_mod.matchFor(server_ctx, p)) |route| {
+                dynamic_routes_mod.dispatchUnified(route, resp);
+                return;
+            }
             // P1 指令化：静态重定向优先于代理/静态回退。
             if (redirects_mod.matchFor(server_ctx, p)) |m| {
                 const suffix = if (p.len > m.prefix_len) p[m.prefix_len..] else "";
