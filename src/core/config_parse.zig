@@ -265,8 +265,20 @@ fn parseTlsSection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"key_file"}, .field = "key_file", .kind = .string },
         .{ .names = &.{"ocsp_file"}, .field = "ocsp_file", .kind = .string },
         .{ .names = &.{"cipher_suite"}, .field = "cipher_suite", .kind = .string },
+        .{ .names = &.{"client_ca_file"}, .field = "client_ca_file", .kind = .string },
+        .{ .names = &.{"client_auth"}, .custom = setClientAuth },
     };
     if (!try applyKey(self, "tls", &self.tls, specs, key, val)) warnUnknownKey("tls", key);
+}
+
+fn setClientAuth(self: *Config, val: []const u8) !void {
+    if (std.ascii.eqlIgnoreCase(val, "require") or std.ascii.eqlIgnoreCase(val, "required")) {
+        self.tls.client_auth_required = true;
+    } else if (std.ascii.eqlIgnoreCase(val, "off") or std.ascii.eqlIgnoreCase(val, "none")) {
+        self.tls.client_auth_required = false;
+    } else {
+        std.log.warn("config: tls.client_auth={s} invalid (off|require)", .{val});
+    }
 }
 
 /// [proxy] 段。
@@ -286,6 +298,8 @@ fn parseProxySection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"lb"}, .custom = setProxyLb },
         .{ .names = &.{"upstream_verify_tls"}, .field = "upstream_verify_tls", .kind = .boolean },
         .{ .names = &.{"upstream_ca_file"}, .field = "upstream_ca_file", .kind = .string },
+        .{ .names = &.{"upstream_client_cert_file"}, .field = "upstream_client_cert_file", .kind = .string },
+        .{ .names = &.{"upstream_client_key_file"}, .field = "upstream_client_key_file", .kind = .string },
     };
     if (!try applyKey(self, "proxy", &self.proxy, specs, key, val)) warnUnknownKey("proxy", key);
 }
@@ -363,6 +377,7 @@ fn parseUpstreamKey(self: *Config, key: []const u8, val: []const u8) !void {
         .host = try self.allocator.dupe(u8, parsed.host),
         .port = parsed.port,
         .tls = parsed.tls,
+        .h2 = parsed.h2,
     });
 }
 

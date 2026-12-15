@@ -133,6 +133,8 @@ pub const HttpResponse = struct {
     file_payload: ?FilePayload = null,
     /// body 指向稳定生命周期内存（静态 mmap）：H2 窗口不足时可直接借用，避免整段拷贝
     body_stable: bool = false,
+    /// 响应尾随头（trailers）。H2 以 trailing HEADERS(END_STREAM) 发送；H1 暂不支持。
+    trailers: []const HeaderEntry = &.{},
 
     pub fn statusText(self: HttpResponse) []const u8 {
         return switch (self.status) {

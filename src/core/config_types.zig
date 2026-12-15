@@ -19,8 +19,10 @@ pub const UpstreamConfig = struct {
     port: u16 = 0,
     /// 轮询权重（>=1；round_robin 生效）
     weight: u16 = 1,
-    /// 是否对上游启用 TLS（`tls://` / `https://` 前缀）。
+    /// 是否对上游启用 TLS（`tls://` / `https://` / `h2://` / `grpcs://` 前缀）。
     tls: bool = false,
+    /// 是否使用 HTTP/2 上游（`h2://` / `h2c://` / `grpc://` / `grpcs://`）。
+    h2: bool = false,
 };
 
 /// 静态重定向规则（[[redirects]]）：前缀匹配后 3xx 重定向到 `to`。
@@ -93,19 +95,22 @@ pub const SiteConfig = struct {
 /// - "unix-dgram:/path.sock"
 /// - "udp://host:port"
 /// - "tcp://host:port"
+/// - "tls://host:port" / "https://host:port"（TLS + HTTP/1.1 ALPN）
+/// - "h2://host:port" / "grpcs://host:port"（TLS + h2 ALPN）
+/// - "h2c://host:port" / "grpc://host:port"（明文 HTTP/2）
 /// - "host:port"
-pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host: []const u8, port: u16, tls: bool } {
+pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host: []const u8, port: u16, tls: bool, h2: bool } {
     if (std.mem.startsWith(u8, val, "unix-dgram:")) {
-        return .{ .proto = .unix_dgram, .host = val["unix-dgram:".len..], .port = 0, .tls = false };
+        return .{ .proto = .unix_dgram, .host = val["unix-dgram:".len..], .port = 0, .tls = false, .h2 = false };
     } else if (std.mem.startsWith(u8, val, "unix:")) {
-        return .{ .proto = .unix_stream, .host = val["unix:".len..], .port = 0, .tls = false };
+        return .{ .proto = .unix_stream, .host = val["unix:".len..], .port = 0, .tls = false, .h2 = false };
     } else if (std.mem.startsWith(u8, val, "udp://")) {
         const rest = val["udp://".len..];
         var it = std.mem.splitScalar(u8, rest, ':');
         const host = it.next() orelse "";
         const port_str = it.next() orelse "53";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 53;
-        return .{ .proto = .udp, .host = host, .port = port, .tls = false };
+        return .{ .proto = .udp, .host = host, .port = port, .tls = false, .h2 = false };
     } else if (std.mem.startsWith(u8, val, "tls://") or std.mem.startsWith(u8, val, "https://")) {
         const scheme_len: usize = if (std.mem.startsWith(u8, val, "tls://")) "tls://".len else "https://".len;
         const rest = val[scheme_len..];
@@ -113,20 +118,36 @@ pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host
         const host = it.next() orelse "";
         const port_str = it.next() orelse "443";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 443;
-        return .{ .proto = .tcp, .host = host, .port = port, .tls = true };
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = true, .h2 = false };
     } else if (std.mem.startsWith(u8, val, "tcp://")) {
         const rest = val["tcp://".len..];
         var it = std.mem.splitScalar(u8, rest, ':');
         const host = it.next() orelse "";
         const port_str = it.next() orelse "80";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 80;
-        return .{ .proto = .tcp, .host = host, .port = port, .tls = false };
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = false, .h2 = false };
+    } else if (std.mem.startsWith(u8, val, "h2://") or std.mem.startsWith(u8, val, "grpcs://")) {
+        const scheme_len: usize = if (std.mem.startsWith(u8, val, "h2://")) "h2://".len else "grpcs://".len;
+        const rest = val[scheme_len..];
+        var it = std.mem.splitScalar(u8, rest, ':');
+        const host = it.next() orelse "";
+        const port_str = it.next() orelse "443";
+        const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 443;
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = true, .h2 = true };
+    } else if (std.mem.startsWith(u8, val, "h2c://") or std.mem.startsWith(u8, val, "grpc://")) {
+        const scheme_len: usize = if (std.mem.startsWith(u8, val, "h2c://")) "h2c://".len else "grpc://".len;
+        const rest = val[scheme_len..];
+        var it = std.mem.splitScalar(u8, rest, ':');
+        const host = it.next() orelse "";
+        const port_str = it.next() orelse "80";
+        const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 80;
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = false, .h2 = true };
     } else {
         var it = std.mem.splitScalar(u8, val, ':');
         const host = it.next() orelse "";
         const port_str = it.next() orelse "80";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 80;
-        return .{ .proto = .tcp, .host = host, .port = port, .tls = false };
+        return .{ .proto = .tcp, .host = host, .port = port, .tls = false, .h2 = false };
     }
 }
 
@@ -169,6 +190,10 @@ pub const TlsConfig = struct {
     ocsp_file: []const u8 = "",
     /// 加密算法套件：aes_128_gcm, aes_256_gcm, chacha20_poly1305, sm4_gcm, mlkem768_x25519
     cipher_suite: []const u8 = "aes_128_gcm",
+    /// mTLS：要求客户端证书（`client_auth = "require"`）
+    client_auth_required: bool = false,
+    /// 客户端证书 CA 文件（PEM/DER）；mTLS 必填
+    client_ca_file: []const u8 = "",
 };
 
 /// 性能调优参数配置 (可由 zlwebserver.toml [tuning] 灵活调优，改配置重启即生效)
@@ -270,6 +295,9 @@ pub const ProxyConfig = struct {
     upstream_verify_tls: bool = true,
     /// TLS 回源 CA 文件（PEM/DER）；空串使用系统信任库
     upstream_ca_file: []const u8 = "",
+    /// 回源 mTLS 客户端证书/私钥文件（PEM）；两者需同时配置，仅对 TLS/H2 上游生效
+    upstream_client_cert_file: []const u8 = "",
+    upstream_client_key_file: []const u8 = "",
 };
 
 /// 流量守卫配置（[guard] 段）：令牌桶限流。全部 fail-safe 默认，**默认关闭**。

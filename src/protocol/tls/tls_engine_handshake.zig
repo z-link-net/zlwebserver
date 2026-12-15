@@ -14,6 +14,7 @@ const MAX_RECORD_WIRE = engine_mod.MAX_RECORD_WIRE;
 const record = @import("tls_record.zig");
 const handshake = @import("tls_handshake.zig");
 const ContentType = handshake.ContentType;
+const tls_client_auth = @import("zlcore").impl.tls_client_auth;
 
 /// 校验单条 TLS record 能承载的证书链上限（初始化与热加载共用）。
 pub fn validateProvider(provider: *@import("zlcore").quic.tls_handshake_provider.QuicTlsHandshakeProvider) !void {
@@ -57,7 +58,7 @@ pub fn handleHandshake(engine: *TlsEngine, conn_id: u64, raw_input: []const u8, 
 
     switch (conn.state) {
         .initial => return handleInitialState(engine, conn, conn_id, Net),
-        .wait_client_finished => return handleWaitClientFinished(conn, conn_id),
+        .wait_client_finished => return handleWaitClientFinished(engine, conn, conn_id),
         .established => return true,
         .closed => return error.ConnectionClosed,
         else => return false,
@@ -82,6 +83,7 @@ fn handleInitialState(engine: *TlsEngine, conn: *TlsConn, conn_id: u64, Net: any
     // 解析 ClientHello 并执行密钥交换
     const record_data = buf[5 .. 5 + record_len];
     try handshake.processClientHello(&conn.keys, record_data);
+    conn.keys.client_auth_required = engine.clientAuthRequired();
     const entry = engine.acquireCredentialsForHost(conn.keys.sni) orelse return error.TlsCredentialsRequired;
     defer engine.releaseCredentials(entry);
     const credentials = entry.provider;
@@ -109,7 +111,7 @@ fn handleInitialState(engine: *TlsEngine, conn: *TlsConn, conn_id: u64, Net: any
 
     // 若缓冲中已携带 Client Finished (例如 pipelined)，立即验证
     if (conn.rx_buffer.items.len >= 5) {
-        if (handshake.verifyClientFinished(&conn.keys, conn.rx_buffer.items)) |cf_consumed| {
+        if (verifyClientFinishedFor(engine, conn)) |cf_consumed| {
             const remaining = conn.rx_buffer.items.len - cf_consumed;
             if (remaining > 0) {
                 std.mem.copyForwards(u8, conn.rx_buffer.items[0..remaining], conn.rx_buffer.items[cf_consumed..]);
@@ -126,10 +128,20 @@ fn handleInitialState(engine: *TlsEngine, conn: *TlsConn, conn_id: u64, Net: any
     return false;
 }
 
+/// 统一入口：mTLS 下走 Certificate/CertificateVerify/Finished，否则走原 Finished 校验。
+pub fn verifyClientFinishedFor(engine: *TlsEngine, conn: *TlsConn) !usize {
+    if (engine.clientAuthRequired()) {
+        const ca: ?[]const u8 = if (engine.clientCaFile().len > 0) engine.clientCaFile() else null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return tls_client_auth.verifyClientAuthAndFinished(&conn.keys, conn.rx_buffer.items, io, engine.allocator, ca, engine.client_trust);
+    }
+    return handshake.verifyClientFinished(&conn.keys, conn.rx_buffer.items);
+}
+
 /// wait_client_finished 状态：验证 Client Finished 并转 established。
-fn handleWaitClientFinished(conn: *TlsConn, conn_id: u64) !bool {
+fn handleWaitClientFinished(engine: *TlsEngine, conn: *TlsConn, conn_id: u64) !bool {
     if (conn.rx_buffer.items.len < 5) return false;
-    const cf_consumed = handshake.verifyClientFinished(&conn.keys, conn.rx_buffer.items) catch |err| switch (err) {
+    const cf_consumed = verifyClientFinishedFor(engine, conn) catch |err| switch (err) {
         error.IncompleteRecord, error.ExpectedEncryptedRecord => return false,
         else => {
             std.log.err("TLS 验证 Client Finished 失败 conn={}: {any}", .{ conn_id, err });

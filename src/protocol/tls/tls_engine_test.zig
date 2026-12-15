@@ -295,3 +295,13 @@ test "tls_engine: TlsEngine parseCipherSuite" {
     try std.testing.expectEqual(CipherSuite.mlkem768_x25519_sha256, TlsEngine.parseCipherSuite("TLS_MLKEM768_X25519_SHA256"));
     try std.testing.expectEqual(CipherSuite.mlkem768_x25519_sha256, TlsEngine.parseCipherSuite("pqc"));
 }
+
+test "tls_engine: mTLS mode preloads client CA trust and reports config" {
+    var engine = TlsEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    try engine.setup("certs/server.crt", "certs/server.key", null, 8443, "aes_128_gcm");
+    try engine.setClientAuth(true, "certs/server.crt");
+    try std.testing.expect(engine.clientAuthRequired());
+    try std.testing.expectEqualStrings("certs/server.crt", engine.clientCaFile());
+    try std.testing.expect(engine.client_trust != null);
+}

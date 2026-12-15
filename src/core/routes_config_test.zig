@@ -90,3 +90,99 @@ test "config: tls upstream schemes and proxy TLS knobs" {
     try std.testing.expect(!cfg.proxy.upstream_verify_tls);
     try std.testing.expectEqualStrings("certs/ca.pem", cfg.proxy.upstream_ca_file);
 }
+
+test "config: mTLS require parses and validates CA" {
+    const tmp: [*:0]const u8 = "zig-test-mtls.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[tls]
+        \\enabled = true
+        \\cert_file = "certs/server.crt"
+        \\key_file = "certs/server.key"
+        \\client_auth = "require"
+        \\client_ca_file = "certs/server.crt"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-mtls.toml");
+    try std.testing.expect(cfg.tls.client_auth_required);
+    try std.testing.expectEqualStrings("certs/server.crt", cfg.tls.client_ca_file);
+    try cfg.validate();
+}
+
+test "config: mTLS require without CA fails validation" {
+    const tmp: [*:0]const u8 = "zig-test-mtls-noca.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[tls]
+        \\enabled = true
+        \\cert_file = "certs/server.crt"
+        \\key_file = "certs/server.key"
+        \\client_auth = "require"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-mtls-noca.toml");
+    try std.testing.expectError(error.ClientCaFileMissing, cfg.validate());
+}
+
+test "config: mTLS require is rejected when HTTP/3 is enabled" {
+    const tmp: [*:0]const u8 = "zig-test-mtls-h3.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\enable_http3 = true
+        \\[tls]
+        \\enabled = true
+        \\cert_file = "certs/server.crt"
+        \\key_file = "certs/server.key"
+        \\client_auth = "require"
+        \\client_ca_file = "certs/server.crt"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-mtls-h3.toml");
+    try std.testing.expectError(error.ClientAuthRequiresHttp3Off, cfg.validate());
+}
+
+test "config: parseUpstreamNode recognises h2 and h2c schemes" {
+    const h2 = config.parseUpstreamNode("h2://api.example.com");
+    try std.testing.expectEqual(config.UpstreamProtocol.tcp, h2.proto);
+    try std.testing.expectEqualStrings("api.example.com", h2.host);
+    try std.testing.expectEqual(@as(u16, 443), h2.port);
+    try std.testing.expect(h2.tls);
+    try std.testing.expect(h2.h2);
+
+    const grpcs = config.parseUpstreamNode("grpcs://grpc.example.com:9443");
+    try std.testing.expectEqual(@as(u16, 9443), grpcs.port);
+    try std.testing.expect(grpcs.tls and grpcs.h2);
+
+    const h2c = config.parseUpstreamNode("h2c://127.0.0.1:8081");
+    try std.testing.expectEqual(@as(u16, 8081), h2c.port);
+    try std.testing.expect(!h2c.tls);
+    try std.testing.expect(h2c.h2);
+
+    const grpc = config.parseUpstreamNode("grpc://backend");
+    try std.testing.expectEqual(@as(u16, 80), grpc.port);
+    try std.testing.expect(!grpc.tls and grpc.h2);
+}

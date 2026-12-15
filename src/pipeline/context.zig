@@ -74,6 +74,15 @@ pub const H2StreamState = struct {
     pend_fin: bool = false,
     /// 本流已接收、尚未归还窗口的 DATA 字节
     rx_unacked: u32 = 0,
+    /// 请求头序列化副本（HPACK 解码切片指向瞬时 rx 缓冲，带 body 的请求需留存到派发）。
+    /// 格式：重复 [u32 name_len][name][u32 value_len][value]。
+    hdr_blob: std.ArrayListUnmanaged(u8) = .empty,
+    hdr_count: usize = 0,
+    /// 请求声明的 Content-Length（RFC 9113 §8.1：DATA 总和必须相等，用于防走私）。
+    expect_len: ?usize = null,
+    /// 响应 trailers 的 HPACK 块（body 完全发出后以 trailing HEADERS 发送）。
+    trailer_block: std.ArrayListUnmanaged(u8) = .empty,
+    has_trailers: bool = false,
 
     pub fn getPath(self: *const H2StreamState) []const u8 {
         return self.path_buf[0..self.path_len];
@@ -90,6 +99,13 @@ pub const H2StreamState = struct {
         self.body = .empty;
         self.pend_tx.deinit(allocator);
         self.pend_tx = .empty;
+        self.hdr_blob.deinit(allocator);
+        self.hdr_blob = .empty;
+        self.hdr_count = 0;
+        self.expect_len = null;
+        self.trailer_block.deinit(allocator);
+        self.trailer_block = .empty;
+        self.has_trailers = false;
         self.pend_borrowed = null;
         self.pend_off = 0;
         self.pend_fin = false;
@@ -307,6 +323,10 @@ pub const RequestContext = struct {
     is_http2: bool = false,
     /// HTTP/2 客户端前导码是否已接收
     h2_preface_received: bool = false,
+    /// h2c Upgrade：101 后待注入的 stream 1 HEADERS 块（HPACK，字面量编码）。
+    upgrade_h2c: bool = false,
+    h2_upgrade_block_buf: [512]u8 = undefined,
+    h2_upgrade_block_len: usize = 0,
     /// HTTP/2 活跃流状态缓存 (支持并发多路复用流请求体汇聚)
     h2_streams: [h2_max_streams]H2StreamState = [1]H2StreamState{.{}} ** h2_max_streams,
     /// HTTP/2 连接级发送窗口。初值固定 65535，不受 SETTINGS 影响（RFC 7540 §6.9.2）
@@ -553,6 +573,7 @@ pub const RequestContext = struct {
         self.proxy_tries = 0;
         self.proxy_started = false;
         self.keep_alive = true;
+        self.upgrade_h2c = false;
         self.trace_begin_emitted = false;
         self.header_end_pos = null;
         for (&self.h2_streams) |*s| {

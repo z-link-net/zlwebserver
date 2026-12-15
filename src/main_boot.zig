@@ -24,6 +24,7 @@ const guard_mod = @import("filter/guard.zig");
 const firewall_mod = @import("filter/firewall.zig");
 const env = @import("main_env.zig");
 const server_context = @import("core/server_context.zig");
+const upstream_tls = @import("core/upstream_tls.zig");
 
 var global_opaque_workers: []const *anyopaque = &.{};
 /// Worker 运行标志视图：信号处理与关停收敛共用（只读发布，原子字段可变）。
@@ -204,17 +205,37 @@ pub fn wireDynamicRoutes(server_ctx: *server_context.ServerContext, allocator: s
 }
 
 /// 反向代理接线：路由开关/前缀与运行参数快照进 proxy 全局表。
-pub fn wireProxy(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
+pub fn wireProxy(server_ctx: *server_context.ServerContext, allocator: std.mem.Allocator, cfg: *const config.Config) !void {
     // 接线反向代理（P3，docs/08 §4）：路由开关/前缀与运行参数快照进 proxy 全局表。
     // upstreams 与 path_prefix 均拷贝进静态池，不持有 config allocator 切片 →
     // config reload 悬垂消除；V1 决策 upstreams 不参与热加载（变更需重启）。
     proxy_mod.configureProxyFor(server_ctx, cfg.proxy.enabled, cfg.proxy.path_prefix);
     proxy_mod.configureUpstreamTlsFor(server_ctx, cfg.proxy.upstream_verify_tls, cfg.proxy.upstream_ca_file);
+    var has_tls_upstream = false;
+    for (cfg.upstreams.items) |u| {
+        if (u.tls) has_tls_upstream = true;
+    }
+    if (cfg.proxy.enabled and has_tls_upstream) {
+        const peer_verify = @import("zlcore").quic.zlquic.client_peer_verify;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const trust = try allocator.create(peer_verify.TrustStore);
+        errdefer allocator.destroy(trust);
+        const ca: ?[]const u8 = if (cfg.proxy.upstream_ca_file.len > 0) cfg.proxy.upstream_ca_file else null;
+        trust.* = try peer_verify.loadTrust(io, allocator, ca);
+        server_ctx.proxy.upstream_trust = trust;
+        server_ctx.proxy.upstream_trust_deinit = deinitUpstreamTrust;
+    }
+    if (cfg.proxy.upstream_client_cert_file.len > 0) {
+        const creds = try upstream_tls.loadClientCreds(allocator, cfg.proxy.upstream_client_cert_file, cfg.proxy.upstream_client_key_file);
+        errdefer upstream_tls.deinitClientCreds(creds, allocator);
+        server_ctx.proxy.upstream_client_creds = creds;
+        server_ctx.proxy.upstream_client_deinit = upstream_tls.deinitClientCreds;
+    }
     proxy_mod.setMaxUpstreamsFor(server_ctx, cfg.proxy.max_upstreams);
     proxy_mod.setLbStrategyFor(server_ctx, cfg.proxy.lb);
     if (cfg.proxy.enabled) {
         for (cfg.upstreams.items) |u| {
-            if (!proxy_mod.addUpstreamWithProtoTlsFor(server_ctx, u.proto, u.host, u.port, u.tls)) {
+            if (!proxy_mod.addUpstreamWithProtoTlsH2For(server_ctx, u.proto, u.host, u.port, u.tls, u.h2)) {
                 std.log.warn("proxy: 上游节点快照失败(表满/host空): proto={} {s}:{d}", .{ u.proto, u.host, u.port });
             } else if (proxy_mod.upstreamAtFor(server_ctx, proxy_mod.upstreamCountFor(server_ctx) - 1)) |node| {
                 node.weight = @max(u.weight, 1);
@@ -222,6 +243,13 @@ pub fn wireProxy(server_ctx: *server_context.ServerContext, cfg: *const config.C
         }
         std.log.info("proxy: 已启用 prefix={s} lb={s} nodes={d}", .{ proxy_mod.pathPrefixFor(server_ctx), @tagName(cfg.proxy.lb), proxy_mod.upstreamCountFor(server_ctx) });
     }
+}
+
+fn deinitUpstreamTrust(raw: ?*anyopaque, allocator: std.mem.Allocator) void {
+    const peer_verify = @import("zlcore").quic.zlquic.client_peer_verify;
+    const trust: *peer_verify.TrustStore = @ptrCast(@alignCast(raw orelse return));
+    trust.deinit();
+    allocator.destroy(trust);
 }
 
 /// 后端相关的零拷贝 / SHM Magazine 调优。
@@ -372,6 +400,7 @@ pub fn initTlsEngine(allocator: std.mem.Allocator, cfg: *const config.Config, se
         }
         const ocsp_path: ?[]const u8 = if (cfg.tls.ocsp_file.len > 0) cfg.tls.ocsp_file else null;
         try eng.setup(cfg.tls.cert_file, cfg.tls.key_file, ocsp_path, cfg.tls.port, cfg.tls.cipher_suite);
+        try eng.setClientAuth(cfg.tls.client_auth_required, cfg.tls.client_ca_file);
         var site_specs: [server_context.max_sites]tls_engine_mod.SiteCertSpec = undefined;
         var site_count: usize = 0;
         for (cfg.sites.items) |site| {

@@ -43,7 +43,7 @@ HEAD 请求在 2026-12 做过优化：H2 响应路径按 `head_only` 处理（[s
 - **错误码**（§7）：PROTOCOL(0x1)、FLOW_CONTROL(0x3)、REFUSED_STREAM(0x5)、FRAME_SIZE(0x6)、CANCEL(0x7)、COMPRESSION_ERROR(0x9)。
 - **HPACK/Huffman**：[hpack.zig](../../src/protocol/http2/hpack.zig) 编解码 + [huffman.zig](../../src/protocol/http2/huffman.zig) RFC 7541 §5.2 编码表；解压失败 = 连接级 COMPRESSION_ERROR。
 - **安全预检**：请求派发前 firewall/guard 检查，命中回**帧内 403/429**（`emitResponseHeaders` 保持分帧正确；二进制帧不可塞 H1 明文）。
-- 路由经 `router_gen.dispatchUnified`；注意统一分发中代理前缀命中仅回 `502 Bad Gateway`（不建桥，异步桥接限于 H1 路径），静态回退经 `getFileData`（见 [07](07-routing-handlers.md) §2）。
+- 路由经 `router_gen.dispatchUnified`；H2/H3 下游命中代理前缀仍回 `502 Bad Gateway`（不建桥，异步桥接限于 H1 下游），H1 下游则可回源 H1/H2/H2C 上游，静态回退经 `getFileData`（见 [07](07-routing-handlers.md) §2）。
 
 ## 3. HTTP/3 / QUIC（adapter.zig，315 行）
 

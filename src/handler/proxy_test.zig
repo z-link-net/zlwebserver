@@ -20,6 +20,7 @@ const resetUpstreamsForTestFor = proxy.resetUpstreamsForTestFor;
 const addUpstream = proxy.addUpstream;
 const addUpstreamWithProto = proxy.addUpstreamWithProto;
 const addUpstreamWithProtoTlsFor = proxy.addUpstreamWithProtoTlsFor;
+const addUpstreamWithProtoTlsH2For = proxy.addUpstreamWithProtoTlsH2For;
 const upstreamAt = proxy.upstreamAt;
 const upstreamAtFor = proxy.upstreamAtFor;
 const upstreamCount = proxy.upstreamCount;
@@ -485,4 +486,15 @@ test "proxy: tls upstream flag is snapshotted" {
     defer resetUpstreamsForTestFor(&sc);
     try std.testing.expect(addUpstreamWithProtoTlsFor(&sc, .tcp, "origin.example", 443, true));
     try std.testing.expect(upstreamAtFor(&sc, 0).?.tls);
+}
+
+test "proxy: h2 upstream flag is snapshotted with tls variant" {
+    var sc = server_context.ServerContext{};
+    defer resetUpstreamsForTestFor(&sc);
+    try std.testing.expect(addUpstreamWithProtoTlsH2For(&sc, .tcp, "grpc.example", 443, true, true));
+    try std.testing.expect(addUpstreamWithProtoTlsH2For(&sc, .tcp, "plain.example", 80, false, true));
+    const tls_node = upstreamAtFor(&sc, 0).?;
+    try std.testing.expect(tls_node.tls and tls_node.h2);
+    const plain_node = upstreamAtFor(&sc, 1).?;
+    try std.testing.expect(!plain_node.tls and plain_node.h2);
 }

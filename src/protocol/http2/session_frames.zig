@@ -31,10 +31,66 @@ fn methodFromPseudo(v: []const u8) http_types.Method {
     return .GET;
 }
 
+/// h2c Upgrade：把合成的 stream 1 HEADERS 块交给统一派发。
+pub fn dispatchUpgrade(ctx: *ctx_mod.RequestContext) !void {
+    if (ctx.h2_upgrade_block_len == 0) return;
+    const block = ctx.h2_upgrade_block_buf[0..ctx.h2_upgrade_block_len];
+    ctx.h2_upgrade_block_len = 0;
+    try dispatchHeaderBlock(ctx, 1, block, true);
+}
+
 /// 解码完整头部块并派发请求。**fail-closed**：
 /// - HPACK 解压失败（非法索引/Huffman 损坏）→ 连接级 COMPRESSION_ERROR，GOAWAY + 返回错误关闭连接；
 /// - 头字段数超 h2_max_headers → 流级 PROTOCOL_ERROR（RST 该流，连接继续服务其它流）。
 /// 绝不回退默认 GET /（旧实现吞掉 decode 错误伪造空请求，属 fail-open）。
+/// 把请求头序列化进流槽位（HPACK 解码切片指向瞬时 rx 缓冲，带 body 的请求
+/// 必须留存副本，直到 DATA/END_STREAM 或 trailers 派发时使用）。
+fn storeRequestHeaders(slot: *ctx_mod.H2StreamState, allocator: std.mem.Allocator, headers: []const hpack.HeaderField, cap: usize) !bool {
+    slot.hdr_blob.clearRetainingCapacity();
+    slot.hdr_count = 0;
+    var total: usize = 0;
+    for (headers) |h| {
+        const need = 8 + h.name.len + h.value.len;
+        if (h.name.len > 0xFFFFFFFF or h.value.len > 0xFFFFFFFF or total + need > cap) {
+            slot.hdr_blob.clearRetainingCapacity();
+            return false;
+        }
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, @intCast(h.name.len), .big);
+        try slot.hdr_blob.appendSlice(allocator, &len_buf);
+        try slot.hdr_blob.appendSlice(allocator, h.name);
+        std.mem.writeInt(u32, &len_buf, @intCast(h.value.len), .big);
+        try slot.hdr_blob.appendSlice(allocator, &len_buf);
+        try slot.hdr_blob.appendSlice(allocator, h.value);
+        total += need;
+    }
+    slot.hdr_count = headers.len;
+    return true;
+}
+
+/// 从流槽位反序列化请求头；返回的切片指向流内 blob（派发期间有效）。
+fn loadRequestHeaders(s: *const ctx_mod.H2StreamState, out: []http_types.HeaderEntry) []http_types.HeaderEntry {
+    const blob = s.hdr_blob.items;
+    var pos: usize = 0;
+    var i: usize = 0;
+    while (i < s.hdr_count and i < out.len and pos + 4 <= blob.len) {
+        const name_len = std.mem.readInt(u32, blob[pos..][0..4], .big);
+        pos += 4;
+        if (pos + name_len > blob.len) break;
+        const name = blob[pos..][0..name_len];
+        pos += name_len;
+        if (pos + 4 > blob.len) break;
+        const value_len = std.mem.readInt(u32, blob[pos..][0..4], .big);
+        pos += 4;
+        if (pos + value_len > blob.len) break;
+        const value = blob[pos..][0..value_len];
+        pos += value_len;
+        out[i] = .{ .name = name, .value = value };
+        i += 1;
+    }
+    return out[0..i];
+}
+
 fn dispatchHeaderBlock(
     ctx: *ctx_mod.RequestContext,
     stream_id: u32,
@@ -70,6 +126,35 @@ fn dispatchHeaderBlock(
         return;
     }
 
+    // 已存在的活跃流收到第二个 HEADERS：这是 trailers（RFC 7540 §8.1）。
+    // 必须携带 END_STREAM，且不得含伪头；按已累积的 body 结束请求，
+    // 不能当作新请求重新开流（否则会清空 body 并误派发为 GET /）。
+    if (stream.findStream(ctx, stream_id)) |existing| {
+        if (!end_stream) {
+            resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+            stream.releaseStream(ctx, existing);
+            return;
+        }
+        for (hp_headers[0..n]) |h| {
+            if (h.name.len > 0 and h.name[0] == ':') {
+                resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+                stream.releaseStream(ctx, existing);
+                return;
+            }
+        }
+        if (existing.expect_len) |want| {
+            if (existing.body.items.len != want) {
+                resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+                stream.releaseStream(ctx, existing);
+                return;
+            }
+        }
+        var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
+        const held = loadRequestHeaders(existing, entries[0..]);
+        respondStream(ctx, existing, stream_id, existing.method, existing.getPath(), existing.body.items, held);
+        return;
+    }
+
     var req_path: []const u8 = "/";
     var req_method: http_types.Method = .GET;
     for (hp_headers[0..n]) |h| {
@@ -88,6 +173,20 @@ fn dispatchHeaderBlock(
     slot.method = req_method;
     slot.setPath(req_path);
     slot.body.clearRetainingCapacity();
+    slot.expect_len = null;
+    for (hp_headers[0..n]) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+            slot.expect_len = std.fmt.parseUnsigned(usize, h.value, 10) catch null;
+        }
+    }
+    if (!end_stream) {
+        // 请求体后续到达：先留存头副本，派发时（DATA/END_STREAM 或 trailers）回填。
+        if (!try storeRequestHeaders(slot, ctx.conn_gpa, hp_headers[0..n], ctx.server_ctx.h2_header_block_limit)) {
+            resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+            stream.releaseStream(ctx, slot);
+            return;
+        }
+    }
 
     if (end_stream) {
         var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
@@ -146,14 +245,16 @@ fn respondStream(
     router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
 
     const head_only = method == .HEAD;
-    if (!resp.emitResponseHeadersEx(ctx, stream_id, res.status, res.headers, res.body.len > 0 and !head_only)) {
+    const has_trailers = res.trailers.len > 0 and !head_only;
+    const has_body = (res.body.len > 0 or has_trailers) and !head_only;
+    if (!resp.emitResponseHeadersEx(ctx, stream_id, res.status, res.headers, has_body)) {
         stream.releaseStream(ctx, s); // tx 满：丢弃本响应（与旧行为一致），但必须回收槽位
         return;
     }
-    if (res.body.len == 0 or head_only) {
+    if (head_only or (res.body.len == 0 and !has_trailers)) {
         stream.releaseStream(ctx, s);
     } else {
-        resp.sendResponseBody(ctx, s, stream_id, res.body, res.body_stable);
+        resp.sendResponseBodyTrailers(ctx, s, stream_id, res.body, res.body_stable, res.trailers);
     }
     ctx.request_count += 1;
     hot.responseComplete();
@@ -327,6 +428,15 @@ pub fn handleDataFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_flags
             resp.accountRx(ctx, null, data.len); // 连接级窗口仍需归还
             return;
         }
+        // RFC 9113 §8.1：声明 Content-Length 时 DATA 总和不得超出（防走私）。
+        if (s.expect_len) |want| {
+            if (s.body.items.len + data.len > want) {
+                resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+                stream.releaseStream(ctx, s);
+                resp.accountRx(ctx, null, data.len);
+                return;
+            }
+        }
         if (data.len > 0) {
             s.body.appendSlice(ctx.conn_gpa, data) catch {
                 resp.writeRstStream(ctx, stream_id, c.ERR_CANCEL);
@@ -336,7 +446,17 @@ pub fn handleDataFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_flags
         }
         resp.accountRx(ctx, s, data.len);
         if (is_end_stream) {
-            respondStream(ctx, s, stream_id, s.method, s.getPath(), s.body.items, &.{});
+            // 声明 Content-Length 时 DATA 总和必须正好相等，否则为流级 PROTOCOL_ERROR。
+            if (s.expect_len) |want| {
+                if (s.body.items.len != want) {
+                    resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+                    stream.releaseStream(ctx, s);
+                    return;
+                }
+            }
+            var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
+            const held = loadRequestHeaders(s, entries[0..]);
+            respondStream(ctx, s, stream_id, s.method, s.getPath(), s.body.items, held);
         }
     } else {
         // 已重置/从未打开的僵尸流：不缓存数据，但必须归还连接级窗口 (§6.1)
@@ -395,4 +515,26 @@ pub fn flushAllPendingStreams(ctx: *ctx_mod.RequestContext) void {
     for (&ctx.h2_streams) |*st| {
         if (st.active) resp.flushPendingData(ctx, st);
     }
+}
+
+test "session_frames: request header store/load roundtrip and cap" {
+    var slot = ctx_mod.H2StreamState{};
+    defer slot.reset(std.testing.allocator);
+
+    const hs = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = "content-type", .value = "application/grpc" },
+    };
+    try std.testing.expect(try storeRequestHeaders(&slot, std.testing.allocator, &hs, 4096));
+    var out: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
+    const held = loadRequestHeaders(&slot, out[0..]);
+    try std.testing.expectEqual(@as(usize, 2), held.len);
+    try std.testing.expectEqualStrings(":method", held[0].name);
+    try std.testing.expectEqualStrings("POST", held[0].value);
+    try std.testing.expectEqualStrings("content-type", held[1].name);
+    try std.testing.expectEqualStrings("application/grpc", held[1].value);
+
+    // 超 cap 时拒绝且清空，避免无界留存。
+    try std.testing.expect(!try storeRequestHeaders(&slot, std.testing.allocator, &hs, 8));
+    try std.testing.expectEqual(@as(usize, 0), slot.hdr_count);
 }

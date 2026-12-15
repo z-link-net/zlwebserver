@@ -70,7 +70,7 @@
 - **上游表**：编译期容量 64（`[proxy].max_upstreams` 可下调），host 静态池 4096B；启动期从 `[[upstreams]]` 快照拷贝（config reload 悬垂消除）；V1 决策 upstreams 变更需重启。
 - **负载均衡**：Round-Robin —— `g_rr_cursor.fetchAdd(1) % count` 定起点，`selectNode(tried, start)` 跳过 `is_alive=false` 节点，全部试完返回 null → 502。
 - **异步建桥**：`beginProxy` 只置状态，不阻塞数据面；Worker 每轮 `serviceProxyConnects` 推进，connect 超时 `connect_timeout_ms`（默认 3000ms）换下一节点。
-- **TLS 回源**：`[[upstreams]].node` 以 `tls://`/`https://` 前缀启用 TLS 1.3 上游；Worker 在桥接态对下游字节加密、对上游密文解密，握手期数据排队。当前仅 H1 代理路径，证书校验由 `upstream_verify_tls` / `upstream_ca_file` 控制。
+- **TLS / H2 回源**：`[[upstreams]].node` 以 `tls://`/`https://` 前缀启用 TLS 1.3 上游，`h2://`/`grpcs://` 启用 TLS + ALPN `h2`，`h2c://`/`grpc://` 启用明文 HTTP/2。H1 回源在桥接态对下游字节加密、对上游密文解密；H2/H2C 回源另外封装 H1↔H2 翻译（单流请求，响应无长度时 chunked）。下游仍只支持 H1 建桥，H2/H3 命中原代理前缀仍回 502。证书校验由 `upstream_verify_tls` / `upstream_ca_file` 控制；回源 mTLS 通过 `upstream_client_cert_file` / `upstream_client_key_file` 出示客户端证书（服务端发送 CertificateRequest 时）。
 - **请求捕获与清理**：站点级代理前缀或全局 `[proxy].path_prefix` 命中即捕获完整原始字节；转发前按 RFC 7230 剥离逐跳头（`Expect`/`Proxy-Connection`/`Proxy-Authorization`/`Keep-Alive`/`TE`/`Trailer` 及 `Connection` 点名的头），但保留 `Upgrade` 与 chunked 分帧以支持 WebSocket/上传；其余头部与管线化尾包原样透传。
 - **请求缓冲上限**：`max_buffered_request` 默认 131072B，超限 fail-closed（413/502）。
 - **桥空闲窗口**：`bridge_idle_timeout_ms` 默认 300000ms（WS 友好）；已建桥下游超时窗口取 max(idle, bridge_idle)。

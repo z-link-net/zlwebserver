@@ -6,7 +6,7 @@
 
 ## 1. 总体声明
 
-本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 的 server push、priority 树、h2c Upgrade、trailers 未实现；HTTP/3 只做适配；TLS 1.3 不提供服务端会话恢复与客户端认证。选型时请按 §6 汇总表评估。
+本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 的 server push、priority 树、trailers 未实现，h2c Upgrade 已支持；HTTP/3 只做适配；TLS 1.3 不提供服务端会话恢复与 0-RTT，客户端认证（mTLS）已支持（TCP/TLS）。选型时请按 §6 汇总表评估。
 
 ## 2. HTTP/1.1（RFC 9110 / 9112）
 
@@ -23,7 +23,7 @@
 | 请求体定界 | 已实现 | `setRequestFraming` 四条走私防护规则见下表 |
 | `Transfer-Encoding: chunked` | **已实现（H1）** | 仅接受精确 `chunked`；解码后交给 handler，原始分帧保留给代理透传；trailer 接受但丢弃；非 chunked/重复 TE → **411** |
 | `Expect: 100-continue` | **已实现（H1）** | 请求体未收齐时回 `HTTP/1.1 100 Continue` 再继续收；未知 Expect → **417**；TLS/H1 同样生效 |
-| `Upgrade` / `101` | 部分实现 | 不解析 Upgrade；WebSocket 依赖反向代理裸字节桥透传（[07](07-routing-handlers.md) §5） |
+| `Upgrade` / `101` | 部分实现 | h2c Upgrade 已支持：无请求体、`Connection: Upgrade` + `HTTP2-Settings`，101 后把原请求注入 H2 stream 1；`HTTP2-Settings` 仅校验存在，窗口参数以客户端后续 SETTINGS 为准；带体升级拒绝。WebSocket 仍依赖反向代理裸字节桥透传（[07](07-routing-handlers.md) §5） |
 | Trailers | 部分实现 | chunked 尾部 trailer 可解析并跳过，不暴露给 handler；Content-Length 请求无 trailer |
 | Keep-Alive | 已实现 | `Connection: close` 大小写不敏感、close-wins（`applyConnectionHeader`）；`keepalive.max_requests` 限请求数 |
 | Pipelining | 部分实现 | 同一 rx 缓冲内顺序解析后续请求；无并行处理 |
@@ -52,7 +52,7 @@
 | 连接前体 PREFACE | 已实现 | 明文路径强制比对 `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`（[session.zig](../../src/protocol/http2/session.zig) `PREFACE` 常量、`consumePreface`） |
 | TLS 下前体 | 部分实现 | 若首段字节不匹配 PREFACE 前缀，则按帧头直接处理（`consumePreface` 的 TLS 容错分支），即允许省略前体 |
 | 协商方式 | 部分实现 | 仅「prior knowledge」与 TLS ALPN=`h2` |
-| `h2c` Upgrade | **未实现** | 全仓 grep `h2c` / `HTTP2-Settings` / `Upgrade` **零命中**，纯明文端口不发 101 |
+| `h2c` Upgrade | 已实现 | 明文 HTTP/1.1 带 `Connection: Upgrade` + `Upgrade: h2c` + `HTTP2-Settings` 且无请求体时回 `101`，并把原请求注入 H2 stream 1（[upgrade.zig](../../src/protocol/http2/upgrade.zig)）；带请求体的升级拒绝 |
 | 未知帧类型 | 已实现 | 按 RFC 7540 §4.1 安全丢弃（`processHttp2` 帧分发默认分支） |
 
 ### 3.2 帧类型矩阵（0x00–0x09 全覆盖）
@@ -79,7 +79,7 @@
 | `MAX_CONCURRENT_STREAMS` | 3 | `h2_max_streams`（comptime 派生，实测 **16**） | 与 [context.zig](../../src/pipeline/context.zig) 流槽位数恒一致，避免通告值与实际容量失配 |
 | `INITIAL_WINDOW_SIZE` | 4 | **65535** | 流级初始发送窗口 |
 
-未通告 `MAX_FRAME_SIZE`、`HEADER_TABLE_SIZE`、`ENABLE_PUSH`：接收方向按默认 16384 校验；HPACK 动态表大小不主动调优。
+未通告 `MAX_FRAME_SIZE`、`HEADER_TABLE_SIZE`、`ENABLE_PUSH`：接收方向按默认 16384 校验；出向 DATA 帧按对端 `SETTINGS_MAX_FRAME_SIZE`（默认 16384，上限 2^24-1）放大；HPACK 动态表大小不主动调优。
 
 ### 3.4 流控与错误码
 
@@ -95,7 +95,7 @@
 
 ### 3.5 HTTP/2 未实现清单
 
-server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树、`SETTINGS_MAX_FRAME_SIZE` 协商放大、`HEADER_TABLE_SIZE` 动态调整、trailers（HEADERS 后 END_STREAM 的尾随头）、h2c Upgrade。
+server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树、`HEADER_TABLE_SIZE` 动态调整；客户端请求 trailers 已按 RFC 7540 §8.1 接受（须携带 END_STREAM、不得含伪头），服务端响应 trailers 已通过 `HttpResponse.trailers` 以 trailing HEADERS(END_STREAM) 发送（H1 响应 trailers 未实现）。
 
 ## 4. HTTP/3 与 QPACK（本仓仅适配层）
 
@@ -133,7 +133,7 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 | 套件 | 已实现（5 个） | 见下表 |
 | 会话恢复 / PSK | **未实现** | zlcore `sw_engine.zig` 的能力边界注释明示「不提供 PSK/会话恢复」「未实现会话票据缓存，恒无命中」 |
 | 0-RTT | **未实现** | 同上 |
-| 客户端认证（mTLS） | **未实现** | 无 CertificateRequest 路径 |
+| 客户端认证（mTLS） | **已实现（需配置）** | TCP/TLS：`[tls].client_auth = "require"` + `client_ca_file` 发送 CertificateRequest 并校验 Certificate/CertificateVerify/Finished；支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65 客户端证书（ML-DSA 需 CA 文件提供锚点）；回源 mTLS 通过 `[proxy].upstream_client_cert_file/key_file` 支持；HTTP/3 mTLS 未接入 |
 | 服务端证书 | **由配置提供** | `[tls].cert_file/key_file` 经 `quic_credentials.create` 加载并在握手使用；未配置时 `validate()` 阻断（[20](20-security-hardening.md) §3） |
 | `min_version` | **已移除** | [config.zig](../../src/core/config.zig) 不再解析；旧配置按未知键告警，实际恒为 TLS 1.3 |
 | OCSP stapling | **已实现（需配置）** | `[tls].ocsp_file` 指定 DER 后由 zlcore `tls_cert.zig` 的 `statusRequestExtension` 随证书下发；未配置则不 staple |
@@ -154,9 +154,9 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 | 协议 | 不支持项 |
 |------|----------|
 | HTTP/1.1 | trailers 透传、`CONNECT` 隧道；精确路由按方法分派（静态已部分实现 405/OPTIONS）；`Date`/`Server`（静态已带，内置路由未带） |
-| HTTP/2 | h2c Upgrade、server push、priority 树、trailers、SETTINGS 协商放大 |
+| HTTP/2 | server push、priority 树、trailers、SETTINGS 协商放大 |
 | HTTP/3 | 本仓不实现 QPACK/QUIC 帧；0-RTT/迁移取决于 zlquic |
-| TLS 1.3 | 会话恢复/PSK、0-RTT、mTLS、SNI 分流/多证书；`min_version` 已移除（恒为 TLS 1.3） |
+| TLS 1.3 | 会话恢复/PSK、0-RTT、SNI 分流/多证书；`min_version` 已移除（恒为 TLS 1.3） |
 | 通用 | 运行时插件注册（动态路由已通过 `[[routes]]` 接入） |
 
 ## 7. 合规验证方法
@@ -166,7 +166,7 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 zig build test -Denable-zlstack=false            # protocol/http1 目录 12 个测试
 # H1 冒烟
 curl -s localhost:8080/ ; curl -s -d ping localhost:8080/echo
-# H2：prior knowledge（明文无 h2c，仅前体）
+# H2：prior knowledge（明文 H2；h2c Upgrade 见 §2）
 curl --http2-prior-knowledge -s localhost:8080/
 # H2 帧级回归
 zig build test -Denable-zlstack=false            # protocol/http2 目录 35 个测试（含 hpack/huffman）

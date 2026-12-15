@@ -366,7 +366,7 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
 
     boot.wireStaticServing(&instance.ctx, allocator, cfg);
     boot.wireFilters(&instance.ctx, cfg);
-    boot.wireProxy(&instance.ctx, cfg);
+    try boot.wireProxy(&instance.ctx, allocator, cfg);
     boot.wireRedirects(&instance.ctx, cfg);
     boot.wireResponseHeaders(&instance.ctx, cfg);
     boot.wireRewrites(&instance.ctx, cfg);

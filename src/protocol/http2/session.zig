@@ -68,6 +68,7 @@ fn consumePreface(ctx: *ctx_mod.RequestContext, pos: *usize) !bool {
         // 向客户端发送服务端的初始 SETTINGS 帧 (RFC 7540 §3.5)
         const settings = c.serverSettingsFor(ctx.server_ctx.h2_max_streams);
         resp.appendBytes(ctx, &settings);
+        try frames.dispatchUpgrade(ctx);
         return true;
     } else if (ctx.rx_len < PREFACE.len and std.mem.startsWith(u8, PREFACE, ctx.rx_buffer[0..ctx.rx_len])) {
         // 前导码部分到达，必须等待接收完整的前导码

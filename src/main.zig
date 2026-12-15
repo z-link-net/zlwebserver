@@ -75,11 +75,14 @@ test {
     _ = @import("core/http_types.zig");
     _ = @import("core/http_error.zig");
     _ = @import("protocol/http1/parser_gen.zig");
+    _ = @import("protocol/http1/upgrade_parse_test.zig");
     _ = @import("pipeline/pipeline.zig");
     _ = @import("pipeline/pipeline_test.zig");
     _ = @import("pipeline/context.zig");
     _ = @import("protocol/http2/session.zig");
     _ = @import("protocol/http2/session_test.zig");
+    _ = @import("protocol/http2/client.zig");
+    _ = @import("protocol/http2/client_test.zig");
     _ = @import("filter/guard.zig");
     _ = @import("handler/static.zig");
     _ = @import("handler/static_conn_test.zig");

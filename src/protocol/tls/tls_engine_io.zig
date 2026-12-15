@@ -58,7 +58,7 @@ pub fn decrypt(engine: *TlsEngine, conn_id: u64, raw_input: []const u8, plaintex
 
         if (!conn.keys.client_finished_processed and content_type == @intFromEnum(ContentType.application_data)) {
             // 兜底：若 Client Finished 混入 decrypt，直接验证并消费
-            if (handshake.verifyClientFinished(&conn.keys, conn.rx_buffer.items)) |cf_consumed| {
+            if (tls_handshake.verifyClientFinishedFor(engine, conn)) |cf_consumed| {
                 const remaining = conn.rx_buffer.items.len - cf_consumed;
                 std.mem.copyForwards(u8, conn.rx_buffer.items[0..remaining], conn.rx_buffer.items[cf_consumed..]);
                 conn.rx_buffer.shrinkRetainingCapacity(remaining);

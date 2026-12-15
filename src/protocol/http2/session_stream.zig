@@ -35,6 +35,9 @@ pub fn openStream(ctx: *ctx_mod.RequestContext, stream_id: u32) ?*ctx_mod.H2Stre
         s.rx_unacked = 0;
         s.pend_off = 0;
         s.pend_fin = false;
+        s.hdr_count = 0;
+        s.expect_len = null;
+        s.has_trailers = false;
         return s;
     }
     return null;

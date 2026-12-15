@@ -6,6 +6,8 @@ const http_types = @import("../../core/http_types.zig");
 const firewall_mod = @import("../../filter/firewall.zig");
 const guard_mod = @import("../../filter/guard.zig");
 const resp = @import("session_response.zig");
+const enc = @import("hpack_encode.zig");
+const hpack = @import("hpack.zig");
 
 const processHttp2 = session.processHttp2;
 const PREFACE = session.PREFACE;
@@ -665,4 +667,158 @@ test "session: H2 short WINDOW_UPDATE payload is FRAME_SIZE_ERROR" {
     ctx.rx_len = p;
     try std.testing.expectError(error.H2ProtocolError, processHttp2(&ctx));
     try std.testing.expectEqual(ERR_FRAME_SIZE, h2GoawayCode(&ctx).?);
+}
+
+test "session: trailing HEADERS ends request with accumulated body" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [2048]u8 = undefined;
+    var tx_buf: [2048]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 9,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+    };
+    defer ctx.deinit();
+
+    var p: usize = 0;
+    @memcpy(ctx.rx_buffer[p .. p + PREFACE.len], PREFACE);
+    p += PREFACE.len;
+    p = testPutFrame(ctx.rx_buffer, p, 0x04, 0x00, 0, &.{}); // 空 SETTINGS
+
+    var block: std.ArrayListUnmanaged(u8) = .empty;
+    defer block.deinit(std.testing.allocator);
+    try enc.appendFieldList(&block, std.testing.allocator, ":method", "POST");
+    try enc.appendFieldList(&block, std.testing.allocator, ":scheme", "http");
+    try enc.appendFieldList(&block, std.testing.allocator, ":path", "/echo");
+    try enc.appendFieldList(&block, std.testing.allocator, ":authority", "t");
+    p = testPutFrame(ctx.rx_buffer, p, 0x01, 0x04, 1, block.items); // HEADERS，仅 END_HEADERS
+    p = testPutFrame(ctx.rx_buffer, p, 0x00, 0x00, 1, "hello"); // DATA，无 END_STREAM
+    p = testPutFrame(ctx.rx_buffer, p, 0x01, 0x05, 1, &.{}); // trailers，END_STREAM|END_HEADERS
+    ctx.rx_len = p;
+
+    try std.testing.expect(try processHttp2(&ctx));
+    try std.testing.expectEqual(@as(u32, 1), ctx.request_count);
+    // /echo 回显 body；若 trailers 被误当作新请求会清空 body 并派发为 GET /。
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "hello") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "Hello Final") == null);
+}
+
+fn firstRstCode(buf: []const u8) ?u32 {
+    var p: usize = 0;
+    while (p + 9 <= buf.len) {
+        const len = (@as(usize, buf[p]) << 16) | (@as(usize, buf[p + 1]) << 8) | buf[p + 2];
+        const ftype = buf[p + 3];
+        if (p + 9 + len > buf.len) break;
+        if (ftype == 0x03 and len >= 4) return std.mem.readInt(u32, buf[p + 9 .. p + 13][0..4], .big);
+        p += 9 + len;
+    }
+    return null;
+}
+
+fn putEchoRequest(rx: []u8, content_length: ?[]const u8, data: []const u8, data_end: bool) !usize {
+    var p: usize = 0;
+    @memcpy(rx[p .. p + PREFACE.len], PREFACE);
+    p += PREFACE.len;
+    p = testPutFrame(rx, p, 0x04, 0x00, 0, &.{});
+    var block: std.ArrayListUnmanaged(u8) = .empty;
+    defer block.deinit(std.testing.allocator);
+    try enc.appendFieldList(&block, std.testing.allocator, ":method", "POST");
+    try enc.appendFieldList(&block, std.testing.allocator, ":scheme", "http");
+    try enc.appendFieldList(&block, std.testing.allocator, ":path", "/echo");
+    try enc.appendFieldList(&block, std.testing.allocator, ":authority", "t");
+    if (content_length) |v| try enc.appendFieldList(&block, std.testing.allocator, "content-length", v);
+    p = testPutFrame(rx, p, 0x01, 0x04, 1, block.items);
+    p = testPutFrame(rx, p, 0x00, if (data_end) 0x01 else 0x00, 1, data);
+    return p;
+}
+
+test "session: DATA matching content-length is echoed" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [2048]u8 = undefined;
+    var tx_buf: [2048]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 11, .arena = arena, .rx_buffer = rx_buf[0..], .tx_buffer = tx_buf[0..] };
+    defer ctx.deinit();
+    ctx.rx_len = try putEchoRequest(ctx.rx_buffer, "5", "hello", true);
+    try std.testing.expect(try processHttp2(&ctx));
+    try std.testing.expectEqual(@as(u32, 1), ctx.request_count);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "hello") != null);
+}
+
+test "session: DATA exceeding content-length is rejected" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [2048]u8 = undefined;
+    var tx_buf: [2048]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 12, .arena = arena, .rx_buffer = rx_buf[0..], .tx_buffer = tx_buf[0..] };
+    defer ctx.deinit();
+    ctx.rx_len = try putEchoRequest(ctx.rx_buffer, "2", "hello", true);
+    try std.testing.expect(try processHttp2(&ctx));
+    try std.testing.expectEqual(@as(u32, 0), ctx.request_count);
+    try std.testing.expectEqual(@as(u32, @intCast(ERR_PROTOCOL)), firstRstCode(ctx.tx_buffer[0..ctx.tx_len]) orelse 0xFFFF);
+}
+
+test "session: DATA shorter than content-length is rejected" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [2048]u8 = undefined;
+    var tx_buf: [2048]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 13, .arena = arena, .rx_buffer = rx_buf[0..], .tx_buffer = tx_buf[0..] };
+    defer ctx.deinit();
+    ctx.rx_len = try putEchoRequest(ctx.rx_buffer, "5", "hi", true);
+    try std.testing.expect(try processHttp2(&ctx));
+    try std.testing.expectEqual(@as(u32, 0), ctx.request_count);
+    try std.testing.expectEqual(@as(u32, @intCast(ERR_PROTOCOL)), firstRstCode(ctx.tx_buffer[0..ctx.tx_len]) orelse 0xFFFF);
+}
+
+test "session: H2 response trailers emitted as trailing HEADERS" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [2048]u8 = undefined;
+    var tx_buf: [2048]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 14, .arena = arena, .rx_buffer = rx_buf[0..], .tx_buffer = tx_buf[0..] };
+    defer ctx.deinit();
+
+    const s = &ctx.h2_streams[0];
+    s.active = true;
+    s.stream_id = 1;
+    s.tx_window = ctx.h2_stream_init_window;
+
+    const hdrs = [_]http_types.HeaderEntry{.{ .name = "content-type", .value = "application/grpc" }};
+    try std.testing.expect(resp.emitResponseHeadersEx(&ctx, 1, 200, &hdrs, true));
+    const trailers = [_]http_types.HeaderEntry{
+        .{ .name = "grpc-status", .value = "0" },
+        .{ .name = "Grpc-Message", .value = "ok" },
+    };
+    resp.sendResponseBodyTrailers(&ctx, s, 1, "hello", false, &trailers);
+    try std.testing.expect(!s.active); // 槽位已回收
+
+    var p: usize = 0;
+    var saw_data = false;
+    var trailer_payload: []const u8 = &.{};
+    while (p + 9 <= ctx.tx_len) {
+        const len = (@as(usize, ctx.tx_buffer[p]) << 16) | (@as(usize, ctx.tx_buffer[p + 1]) << 8) | ctx.tx_buffer[p + 2];
+        const ftype = ctx.tx_buffer[p + 3];
+        const flags = ctx.tx_buffer[p + 4];
+        if (p + 9 + len > ctx.tx_len) break;
+        const payload = ctx.tx_buffer[p + 9 .. p + 9 + len];
+        if (ftype == 0x00) {
+            saw_data = true;
+            try std.testing.expect(flags & 0x01 == 0); // trailers 响应：DATA 不置 END_STREAM
+            try std.testing.expectEqualStrings("hello", payload);
+        } else if (ftype == 0x01 and flags & 0x01 != 0) {
+            try std.testing.expect(flags & 0x04 != 0);
+            trailer_payload = payload;
+        }
+        p += 9 + len;
+    }
+    try std.testing.expect(saw_data);
+    try std.testing.expect(trailer_payload.len > 0);
+
+    var dec = hpack.Decoder.init(std.testing.allocator);
+    defer dec.reset();
+    var fields: [8]hpack.HeaderField = undefined;
+    const n = try dec.decode(trailer_payload, &fields);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqualStrings("grpc-status", fields[0].name);
+    try std.testing.expectEqualStrings("0", fields[0].value);
+    try std.testing.expectEqualStrings("grpc-message", fields[1].name);
+    try std.testing.expectEqualStrings("ok", fields[1].value);
 }

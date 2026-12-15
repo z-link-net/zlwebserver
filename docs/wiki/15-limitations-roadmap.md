@@ -13,9 +13,11 @@
 - **P2 续（证书热加载）**：SIGHUP 同时重载 TCP/TLS 与 HTTP/3 凭据。TCP 侧新握手立即生效，旧凭据按引用计数延迟到在途握手结束后释放；HTTP/3 侧各 Worker 在下一轮事件循环重建 provider，QUIC 引擎与连接状态不变。整引擎不替换，因此无需每连接引擎绑定，也无需 master-worker。
 - **P3 续（chunked 上传与 100-continue）**：HTTP/1.1 精确 `chunked` 解码（支持 chunk 扩展、trailer 解析后跳过），原始分帧保留给代理透传；`Expect: 100-continue` 在请求体未收齐时回临时响应；TE+CL、非 chunked/重复 TE、chunk 语法错误、未知 Expect 仍显式拒绝。
 - **动态路由（radix）**：`[[routes]]` 运行期注册路径→静态响应，支持 `:name` 段参数；H1/H2/H3 分发一致，优先于 redirects/代理/静态回退。
-- **TLS 回源（H1）**：`[[upstreams]]` 支持 `tls://` / `https://`，纯 Zig 非阻塞 TLS 1.3 客户端接入代理桥；握手期数据排队、证书链/主机名校验可配置。限制：H2/H3 代理仍 502，未支持 mTLS 与上游 ALPN h2；CA 文件在每次新回源握手时读取（未预加载），高并发回源后续需缓存信任库。
+- **TLS / H2 回源（H1 下游）**：`[[upstreams]]` 支持 `tls://` / `https://`（TLS H1）、`h2://` / `grpcs://`（TLS + ALPN `h2`）、`h2c://` / `grpc://`（明文 H2）。纯 Zig 非阻塞 TLS 1.3 客户端接入代理桥；H2/H2C 模式把 H1 请求头/体翻译为 stream 1 的 HEADERS/DATA（含 chunked 请求 trailers → trailing HEADERS），并把上游 HEADERS/DATA/trailers 翻译回 H1（无 `Content-Length` 时 chunked）。握手期数据排队、证书链/主机名校验可配置；H2 模式强制要求 ALPN 协商到 `h2`。回源 mTLS 通过 `[proxy].upstream_client_cert_file/key_file` 出示客户端证书（服务端发送 CertificateRequest 时）。限制：下游 H2/H3 命中代理前缀仍 502；每条上游连接只服务一个请求（响应 `Connection: close`）；通告 `ENABLE_PUSH=0` 且不处理服务端推送（PUSH_PROMISE 忽略）；出向 DATA/HEADERS 分帧上限取上游 `SETTINGS_MAX_FRAME_SIZE`（默认 16384）；CA 在启动期预加载为信任库，握手只做内存校验。
+- **h2c Upgrade**：HTTP/1.1 `Upgrade: h2c`（无请求体）→ 101 后注入 H2 stream 1，复用现有 H2 帧处理；`HTTP2-Settings` 仅校验存在。
+- **mTLS（TCP/TLS）**：`[tls].client_auth = "require"` + `client_ca_file`，服务端发送 CertificateRequest 并校验客户端 Certificate/CertificateVerify/Finished。限制：仅 TCP/TLS（与 HTTP/3 互斥）；支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65 客户端证书（ML-DSA 走 CA 文件锚点）；CR 无 CA 名称提示；CA 启动期预加载。
 - **P4**：编译期容量 `-Dstatic-path-max` / `-Dworker-flush-batch` / `-Dworker-buffer-pool` / `-Dworker-task-queue` / `-Dworker-udp-queue` / `-Ddecouple-conn-queue` / `-Ddecouple-listener-queue` / `-Ddecouple-event-queue`；`[tuning].idle_sleep_*` 运行期退避阈值（热加载）。
-- **仍待做（均为 L/架构级）**：H2/gRPC 上游、P3 协议深度（trailers 透传、mTLS、会话恢复、h2c）、运行期 on-the-fly 压缩。
+- **仍待做（均为 L/架构级）**：下游 H2/H3 → 上游 H2/H3 代理（端到端 gRPC）、P3 协议深度（H1/H2 trailers 透传、TLS 会话恢复）、运行期 on-the-fly 压缩。
 
 ## 1. 能力边界四象限
 
@@ -24,7 +26,7 @@
 | ✅ 已接入（默认开） | 生产路径有调用方，测试覆盖 | HTTP/1.1、HTTP/2、静态服务、指标自报告 |
 | ⚙️ 已接入（默认关） | 需显式配置开启，默认零影响 | 反向代理 `[proxy]`、限流 `[guard]`、防火墙 `[firewall]`、TLS/HTTP3、访问日志 `[access_log]` |
 | 🚧 已实现未接线 | 有代码、无生产调用方；作为后续能力脚手架保留 | [io.zig](../../src/core/io.zig)、[logger_thread.zig](../../src/core/logger_thread.zig)、[sm_crypto.zig](../../src/protocol/tls/sm_crypto.zig)、[plugins.zig](../../src/filter/plugins.zig)、[task_pool.zig](../../src/core/task_pool.zig) |
-| ❌ 未实现 | 无代码路径 | h2c Upgrade、server push、mTLS、TLS 会话恢复、gRPC 代理 |
+| ❌ 未实现 | 无代码路径 | server push、TLS 会话恢复、下游 H2/H3 代理 |
 
 ## 2. 死配置与无效开关（实测）
 
@@ -53,7 +55,7 @@
 | [io.zig](../../src/core/io.zig) | 简化 IO Engine 无调用方；Worker/event_loop 已覆盖同类能力 | 未接线（保留）；已纳入测试编译见证 |
 | [logger_thread.zig](../../src/core/logger_thread.zig) | 异步日志门面未接入；当前使用 std.log + 定时器线程 | 未接线（保留）；已纳入测试编译见证 |
 | [sm_crypto.zig](../../src/protocol/tls/sm_crypto.zig) | 应用层无直接 SM3/SM4/ML-KEM 调用；TLS 密码学在 zlcore 内完成 | 未接线（保留）；已纳入测试编译见证 |
-| H2/H3 代理 | 命中 `[proxy]` 前缀时 `dispatchUnified` 同步回 **502**，不建桥、不走 `ProxyConnecting` | [router_gen.zig](../../src/router/router_gen.zig) `dispatchUnified` 的 502 分支；H2/H3 暂不支持反向代理 |
+| H2/H3 下游代理 | H2/H3 命中 `[proxy]` 前缀时 `dispatchUnified` 同步回 **502**，不建桥、不走 `ProxyConnecting` | [router_gen.zig](../../src/router/router_gen.zig) `dispatchUnified` 的 502 分支；H1 下游可回源 H1/H2/H2C 上游 |
 | H2/H3 静态回退 | 走 `getFileData` 同步查缓存整块返回，非 H1 的 `StaticHandler` 流式发送 | 大文件内存压力高于 H1；H1 的零拷贝 `sendfile(2)` 仅 posix 明文路径可用 |
 
 ## 4. 已知限制与风险
@@ -65,10 +67,10 @@
 - **压缩仅静态预压缩 sidecar**：按 `Accept-Encoding` 选择已存在的 `<file>.gz/.br/.zst` 并回 `Content-Encoding`；运行期不做 on-the-fly 压缩、不支持代理响应压缩，需运维旁路生成变体。
 - **多站点 `[[sites]]` 已支持 Host→静态根目录、站点级代理前缀与站点证书（SNI）**：H1 走异步桥，H2/H3 代理仍回 502；TCP/TLS 与 HTTP/3 均按 SNI 选证，未命中回退默认证书。默认证书与 TCP/TLS 站点证书可 SIGHUP 热加载；HTTP/3 站点证书仅支持按原路径轮换内容，增删站点需重启。
 - **chunked 上传与 `Expect: 100-continue` 已支持（H1）**；trailers 透传仍不支持，trailer 仅解析后丢弃（[14](14-protocol-compliance.md) §2）。
-- **HTTP/2 明文不支持 h2c Upgrade**，只能用 prior knowledge 或 TLS ALPN。
+- **HTTP/2 明文支持 h2c Upgrade**（仅无请求体：`Connection: Upgrade` + `Upgrade: h2c` + `HTTP2-Settings`，否则 400），也接受 prior knowledge 与 TLS ALPN；h2c Upgrade 在本机终止，不参与反向代理。
 - **HTTP/2 流并发默认 16，可运行时下调**：`[tuning].h2_max_streams`（0=沿用编译期容量 `-Dh2-max-streams`，默认 16，上限 128）；一旦调小，高并发多流场景会收到 `REFUSED_STREAM`。
 - **HTTP/2 server push / priority / trailers 未实现**，PUSH_PROMISE 直接判协议错误。
-- **TLS 无会话恢复/PSK/0-RTT/mTLS**（zlcore `sw_engine.zig` 能力边界注释）。
+- **TLS 无会话恢复/PSK/0-RTT**（zlcore `sw_engine.zig` 能力边界注释）；mTLS 已支持 TCP/TLS（见 §0）。
 
 ### 4.2 后端与数据面
 
@@ -116,7 +118,7 @@
 |----|------|------|
 | 双机权威性能联调 | [README.md](../../README.md) 代理行、`zlstack/docs/dual-host-benchmark.md` | 验证缺口，非功能开发 |
 | WebSocket `wscat` 端到端验证 | [README.md](../../README.md) WS 行 | 验证缺口 |
-| gRPC 代理（H2 连接级隧道） | [docs/08](../08_proxy_wiring_design.md) §6「远期若需要……属独立立项」 | 设计性搁置，未排期 |
+| 端到端 gRPC（H2 下游 → H2 上游） | [docs/08](../08_proxy_wiring_design.md) §6 | 上游 H2/H2C 已可用；H2/H3 下游代理仍搁置 |
 | 插件机制 / 任务池 | 无计划文档 | **无既定计划**，勿假设 |
 
 本 Wiki 不虚构路线图：仓库中不存在 TODO 列表或里程碑文件，上表之外的「计划」均无依据。
@@ -126,11 +128,11 @@
 | 场景 | 建议 |
 |------|------|
 | 纯静态站点 / 简单 API | 开箱可用；注意大文件在 H2/H3 下走整块缓存路径，H1 仅 posix 明文可用 `sendfile(2)` 零拷贝 |
-| 需要反向代理（HTTP/1.1 上游） | 可上线，但需按 2 倍资源核算连接容量，并跑 `scripts/proxy_e2e_check.sh` |
+| 需要反向代理（H1/H2/H2C 上游） | H1 下游可上线；H2/H2C 上游为单请求连接，需按 2 倍资源核算连接容量并跑 `scripts/proxy_e2e_check.sh`；H2/H3 下游代理仍不支持 |
 | WebSocket | 可用代理桥透传；上线前补双机 `wscat` 验证 |
-| 需要 mTLS / 会话恢复 / 0-RTT | **不满足**，需在 zlcore TLS 层扩展或前置网关 |
+| 需要 mTLS / 会话恢复 / 0-RTT | mTLS 已支持 TCP/TLS（`client_auth = "require"`），含实验性 ML-DSA-65 客户端证书；HTTP/3 mTLS 仍不支持；会话恢复 / 0-RTT 仍**不满足**，需在 zlcore TLS 层扩展或前置网关 |
 | 需要自定义 TLS 证书 / 私网 CA | 配置 `[tls].cert_file/key_file`；默认证书可 SIGHUP 热加载（TCP/TLS 与 HTTP/3），站点证书变更需重启；EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链 + `ocsp_file` staple；不支持真实/公共 CA 生态）；未配置或不可读时 `validate()` 阻断启动 |
-| 需要 gRPC | **不满足**（设计性搁置） |
+| 需要 gRPC | H2/H2C 上游可回源，但下游 H2 代理仍回 502，端到端 gRPC 暂**不满足** |
 | 需要路径参数路由 | 配置 `[[routes]]`（支持 `:name`）；仅返回静态状态/正文，不含自定义 handler |
 | 安全敏感（IP 封禁/限流） | 必须使用 posix 后端；zlstack 后端拿不到对端 IP |
 

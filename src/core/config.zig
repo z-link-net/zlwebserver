@@ -309,7 +309,12 @@ pub const Config = struct {
             }
         }
 
+        if (self.tls.client_auth_required and !self.tls.enabled) return error.ClientAuthRequiresTls;
         if (self.tls.enabled) {
+            if (self.tls.client_auth_required and self.enable_http3) {
+                std.log.warn("tls: client_auth=require 暂不支持 HTTP/3，请关闭 enable_http3", .{});
+                return error.ClientAuthRequiresHttp3Off;
+            }
             if (self.tls.cert_file.len == 0 or self.tls.key_file.len == 0) {
                 std.log.warn(
                     \\
@@ -370,6 +375,14 @@ pub const Config = struct {
                     \\
                 , .{self.tls.ocsp_file});
                 return error.TlsOcspFileNotFound;
+            }
+
+            if (self.tls.client_auth_required) {
+                if (self.tls.client_ca_file.len == 0) {
+                    std.log.warn("tls: client_auth=require 需要 client_ca_file", .{});
+                    return error.ClientCaFileMissing;
+                }
+                if (!checkFileReadable(self.tls.client_ca_file)) return error.ClientCaFileNotFound;
             }
 
             for (self.sites.items) |site| {
@@ -453,6 +466,18 @@ pub const Config = struct {
         }
         if (self.proxy.upstream_ca_file.len > 0 and !checkFileReadable(self.proxy.upstream_ca_file)) {
             return error.UpstreamCaFileNotFound;
+        }
+        const has_client_cert = self.proxy.upstream_client_cert_file.len > 0;
+        const has_client_key = self.proxy.upstream_client_key_file.len > 0;
+        if (has_client_cert != has_client_key) {
+            std.log.warn("config: proxy.upstream_client_cert_file 与 upstream_client_key_file 需同时配置", .{});
+            return error.IncompleteUpstreamClientCert;
+        }
+        if (has_client_cert and !checkFileReadable(self.proxy.upstream_client_cert_file)) {
+            return error.UpstreamClientCertFileNotFound;
+        }
+        if (has_client_key and !checkFileReadable(self.proxy.upstream_client_key_file)) {
+            return error.UpstreamClientKeyFileNotFound;
         }
         if (self.proxy.max_upstreams == 0 or self.proxy.max_upstreams > 64) {
             std.log.warn("config: proxy.max_upstreams={d} out of range [1, 64]", .{self.proxy.max_upstreams});

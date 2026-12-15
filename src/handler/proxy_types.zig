@@ -56,6 +56,8 @@ pub const UpstreamNode = struct {
     resolved_ip6: [16]u8 = [_]u8{0} ** 16,
     /// 是否对上游启用 TLS 回源（仅 TCP）
     tls: bool = false,
+    /// 是否使用 HTTP/2 上游（h2:// / h2c:// / grpc:// / grpcs://）
+    h2: bool = false,
     /// 是否为 IPv6 节点标识
     has_ipv6: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 节点健康状态标识（原子操作，支持运行时健康检测）

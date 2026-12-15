@@ -25,6 +25,14 @@ fn isChunkedToken(value: []const u8) bool {
     return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "chunked");
 }
 
+fn hasToken(value: []const u8, token: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, value, ',');
+    while (it.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, part, " \t"), token)) return true;
+    }
+    return false;
+}
+
 fn parseChunkSize(line: []const u8) !usize {
     const hex_end = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
     const hex = std.mem.trim(u8, line[0..hex_end], " \t");
@@ -153,6 +161,9 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
     var has_transfer_encoding = false;
     var chunked = false;
     var host_seen = false;
+    var upgrade_h2c_seen = false;
+    var connection_upgrade = false;
+    var http2_settings_seen = false;
     var lines = std.mem.splitSequence(u8, data[0..header_end], "\r\n");
     _ = lines.next(); // request line
     while (lines.next()) |line| {
@@ -194,10 +205,21 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
                 if (c <= 0x20 or c == 0x7f) return error.InvalidHost;
             }
             ctx.host = host;
+        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            if (hasToken(value, "h2c")) upgrade_h2c_seen = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            if (hasToken(value, "upgrade")) connection_upgrade = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "http2-settings")) {
+            if (std.mem.trim(u8, value, " \t").len > 0) http2_settings_seen = true;
         } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
             if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "100-continue")) return error.UnsupportedExpectation;
             ctx.expect_continue = true;
         }
+    }
+    if (upgrade_h2c_seen) {
+        if (!connection_upgrade or !http2_settings_seen) return error.InvalidRequest;
+        if (chunked or (content_length orelse 0) != 0) return error.InvalidRequest;
+        ctx.upgrade_h2c = true;
     }
     if (chunked and content_length != null) return error.AmbiguousRequestFraming;
     if (chunked) return decodeChunked(ctx, data, header_len);
@@ -746,3 +768,4 @@ test "parser_gen: header names and request-target form are strict" {
     try std.testing.expect(try parse(&ctx));
     try std.testing.expectEqualStrings("*", ctx.path);
 }
+

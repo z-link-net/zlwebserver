@@ -40,7 +40,7 @@
 | 仓库 `certs/` | 自签 **ECDSA P-256**、CN=`TEST-ONLY-INSECURE-localhost`、明文注明 TEST-ONLY-INSECURE；作为 `[tls].cert_file/key_file` 时直接生效，仅供测试/mock 夹具 | [certs/](../../certs/)、`openssl x509 -in certs/server.crt -noout -subject -dates` |
 | 私钥权限 | `server.key` 为 **0600** | `ls -l certs/` 实测 |
 | 证书过期行为 | EC/OpenSSL 路径由 `quic_credentials.create` 对 notBefore/notAfter 严格校验；ML-DSA 单证书路径校验自签签名、公私钥匹配与 notBefore/notAfter，过期或未生效均拒绝；zlcore 内置证书仅用于未注入凭据的测试/回退路径 | `quic_credentials.zig`、`tls_cert.zig` |
-| mTLS / 会话恢复 / 0-RTT / OCSP | **均未实现** | [14](14-protocol-compliance.md) §4 |
+| mTLS / 会话恢复 / 0-RTT / OCSP | mTLS 已实现（TCP/TLS，含实验性 ML-DSA-65 客户端证书）；会话恢复/0-RTT 未实现；OCSP staple 支持（需 `[tls].ocsp_file`） | [14](14-protocol-compliance.md) §4 |
 
 **实测对照**（posix 构建）：
 
@@ -53,10 +53,11 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 > 历史记录（2026-10-30）曾观察到恒出示内置 `CN=127.0.0.1`；当前实现已改为使用配置证书链。
 
 加固动作：
-1. **换证可替换 `[tls].cert_file` / `key_file` 后发送 SIGHUP 热加载（TCP/TLS）**：新握手立即使用新凭据，存量连接按引用计数继续完成；HTTP/3 各 Worker 在下一轮事件循环重建 QUIC provider，引擎与连接状态不变。文件需存在且可读、EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链）；`ocsp_file` 可随叶证书下发 OCSP staple；zlcore 内置证书仅用于未注入凭据的测试/回退路径。
-2. 用 **`openssl s_client` 看实际出示的证书与协商套件**，不要看启动日志：`TLS 引擎初始化成功…` 是 `std.log.info`（默认 `.warn` 下不可见），且打印的是配置名而非实际出示证书。
-3. 若要求国密/后量子，分别设 `sm4_gcm` / `mlkem768_x25519` 并用目标客户端实测握手。
-4. 明文 8080 若不对外，用主机防火墙只放行 8443/9443。
+1. **mTLS（可选）**：`[tls].client_auth = "require"` + `client_ca_file` 强制客户端证书，服务端校验客户端证书链与 CertificateVerify；支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65（ML-DSA 需 `client_ca_file` 提供 ML-DSA 锚点）；仅 TCP/TLS，且与 HTTP/3 互斥。
+2. **换证可替换 `[tls].cert_file` / `key_file` 后发送 SIGHUP 热加载（TCP/TLS）**：新握手立即使用新凭据，存量连接按引用计数继续完成；HTTP/3 各 Worker 在下一轮事件循环重建 QUIC provider，引擎与连接状态不变。文件需存在且可读、EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链）；`ocsp_file` 可随叶证书下发 OCSP staple；zlcore 内置证书仅用于未注入凭据的测试/回退路径。
+3. 用 **`openssl s_client` 看实际出示的证书与协商套件**，不要看启动日志：`TLS 引擎初始化成功…` 是 `std.log.info`（默认 `.warn` 下不可见），且打印的是配置名而非实际出示证书。
+4. 若要求国密/后量子，分别设 `sm4_gcm` / `mlkem768_x25519` 并用目标客户端实测握手。
+5. 明文 8080 若不对外，用主机防火墙只放行 8443/9443。
 
 ## 4. 访问控制（IP 维度）
 
@@ -116,7 +117,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 | 访问日志默认关闭且字段少 | `[access_log].enabled=false` | 前置网关审计 |
 | 无安全响应头（nosniff/CSP/HSTS） | 全仓 grep 无命中 | 前置层 `add_header` |
 | 代理上游为明文 TCP | 桥只做字节转发，不校验上游 TLS | 上游同机/内网；或前置 TLS 终止 |
-| 无 mTLS / 0-RTT / 会话恢复 | [14](14-protocol-compliance.md) §4 | 前置网关做 mTLS |
+| 无 0-RTT / 会话恢复 | [14](14-protocol-compliance.md) §4 | 前置网关终止 TLS 并做会话复用 |
 | 方法无语义（HEAD 带 body、无 405） | [16](16-http-api-reference.md) §5 | 不依赖方法做鉴权判断 |
 
 ## 9. 生产硬化清单（按顺序执行）
@@ -141,7 +142,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 - [ ] 进程降权（当前启动脚本以调用者身份运行，未做 setuid/chroot/seccomp）。
 
 **前置网关**
-- [ ] 认证/鉴权、mTLS、安全响应头、访问日志、WAF 规则。
+- [ ] 认证/鉴权、HTTP/3 mTLS、安全响应头、访问日志、WAF 规则。
 - [ ] 若用 zlstack 后端，IP 维度策略全部下沉到网关。
 
 ## 10. 验收命令

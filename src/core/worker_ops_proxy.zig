@@ -253,7 +253,8 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     dctx.proxy_buf = "";
     const upstream_node: ?*proxy_types.UpstreamNode = if (uctx.proxy_node) |np| @ptrCast(@alignCast(np)) else null;
     const tls_upstream = if (upstream_node) |node| node.tls else false;
-    if (tls_upstream) {
+    const h2_upstream = if (upstream_node) |node| node.h2 else false;
+    if (tls_upstream or h2_upstream) {
         const cfg_proxy = uctx.server_ctx.proxy;
         try upstream_tls.attach(
             self.allocator,
@@ -262,6 +263,10 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
             buf,
             cfg_proxy.upstream_verify_tls,
             cfg_proxy.caFile(),
+            upstream_tls.trustFrom(cfg_proxy.upstream_trust),
+            upstream_tls.clientAuthFrom(cfg_proxy.upstream_client_creds),
+            tls_upstream,
+            h2_upstream,
         );
         try worker_bridge.flushTlsOutput(Net, uctx, up_id);
     } else {

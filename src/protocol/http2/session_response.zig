@@ -10,6 +10,7 @@ const ctx_mod = @import("../../pipeline/context.zig");
 const http_types = @import("../../core/http_types.zig");
 const c = @import("session_constants.zig");
 const stream = @import("session_stream.zig");
+const enc = @import("hpack_encode.zig");
 
 // ============================================================================
 // 帧写出辅助
@@ -193,6 +194,12 @@ inline fn windowAvail(win: i64) usize {
     return @intCast(@min(win, c.WINDOW_MAX));
 }
 
+/// 出向 DATA 帧上限：对端已在 SETTINGS_MAX_FRAME_SIZE 中声明可接收的上限，
+/// 据此放大（不超过 RFC 上限），避免固定 16384 在对端放宽后浪费分帧开销。
+pub fn dataFrameCap(peer_max: u32) usize {
+    return @min(@as(usize, peer_max), c.MAX_FRAME_SIZE_LIMIT);
+}
+
 /// 计算本轮可发送的 DATA 负载字节数：受流级窗口、连接级窗口、
 /// 帧上限、tx 缓冲容量（预留 9 字节帧头）四重约束。
 fn sendableChunk(ctx: *ctx_mod.RequestContext, s: *const ctx_mod.H2StreamState, remaining: usize) usize {
@@ -200,7 +207,7 @@ fn sendableChunk(ctx: *ctx_mod.RequestContext, s: *const ctx_mod.H2StreamState, 
     const conn_avail = windowAvail(ctx.h2_conn_tx_window);
     if (stream_avail == 0 or conn_avail == 0) return 0;
     if (ctx.tx_len + 9 > ctx.tx_buffer.len) return 0;
-    const max_fs = if (ctx.h2_peer_max_frame_size < c.MAX_FRAME_SIZE) ctx.h2_peer_max_frame_size else c.MAX_FRAME_SIZE;
+    const max_fs = dataFrameCap(ctx.h2_peer_max_frame_size);
     var chunk = @min(remaining, max_fs);
     chunk = @min(chunk, ctx.tx_buffer.len - ctx.tx_len - 9);
     chunk = @min(chunk, stream_avail);
@@ -208,22 +215,76 @@ fn sendableChunk(ctx: *ctx_mod.RequestContext, s: *const ctx_mod.H2StreamState, 
     return chunk;
 }
 
+fn validTrailerValue(v: []const u8) bool {
+    for (v) |ch| {
+        if (ch == 0 or ch == '\r' or ch == '\n') return false;
+    }
+    return true;
+}
+
+/// 将响应 trailers 编码为 HPACK（literal, no indexing；名称小写化），存入流槽位。
+fn encodeResponseTrailers(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, trailers: []const http_types.HeaderEntry) void {
+    s.trailer_block.clearRetainingCapacity();
+    s.has_trailers = false;
+    var lower: [256]u8 = undefined;
+    for (trailers) |t| {
+        if (t.name.len == 0 or t.name.len > lower.len or t.name[0] == ':') continue;
+        if (!validTrailerValue(t.value)) continue;
+        for (t.name, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
+        enc.appendFieldList(&s.trailer_block, ctx.conn_gpa, lower[0..t.name.len], t.value) catch {
+            s.trailer_block.clearRetainingCapacity();
+            return;
+        };
+        s.has_trailers = true;
+    }
+}
+
+/// 写 trailing HEADERS(END_STREAM|END_HEADERS)；超帧上限或 tx 不足返回 false。
+fn writeTrailersFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, block: []const u8) bool {
+    if (block.len == 0 or block.len > c.MAX_FRAME_SIZE) return false;
+    if (ctx.tx_len + 9 + block.len > ctx.tx_buffer.len) return false;
+    var hdr: [9]u8 = undefined;
+    writeFrameHeader(hdr[0..9], @intCast(block.len), 0x01, 0x05, stream_id); // END_STREAM|END_HEADERS
+    appendBytes(ctx, hdr[0..9]);
+    appendBytes(ctx, block);
+    return true;
+}
+
+/// body 已全部发出：有 trailers 则发 trailing HEADERS，否则以空 DATA 收尾；随后回收槽位。
+fn finishBody(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, stream_id: u32) void {
+    if (s.has_trailers) {
+        if (!writeTrailersFrame(ctx, stream_id, s.trailer_block.items)) {
+            writeDataFrame(ctx, stream_id, "", true);
+        }
+        s.trailer_block.clearRetainingCapacity();
+        s.has_trailers = false;
+    }
+    stream.releaseStream(ctx, s);
+}
+
 /// 发送响应体（fin 语义：全部发完即结束流）。窗口/容量不足时：
 /// - `body_stable=true`（静态 mmap）：只记录剩余切片，零拷贝等待 WINDOW_UPDATE；
 /// - 否则复制到 s.pend_tx，避免调用方缓冲在回调返回后失效。
 pub fn sendResponseBody(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, stream_id: u32, data: []const u8, body_stable: bool) void {
+    sendResponseBodyTrailers(ctx, s, stream_id, data, body_stable, &.{});
+}
+
+/// 同 sendResponseBody，但支持响应 trailers：有 trailers 时 DATA 不置 END_STREAM，
+/// body 发完后改发 trailing HEADERS(END_STREAM)。
+pub fn sendResponseBodyTrailers(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, stream_id: u32, data: []const u8, body_stable: bool, trailers: []const http_types.HeaderEntry) void {
+    encodeResponseTrailers(ctx, s, trailers);
     var off: usize = 0;
     while (off < data.len) {
         const chunk = sendableChunk(ctx, s, data.len - off);
         if (chunk == 0) break;
-        const is_last = off + chunk == data.len;
+        const is_last = off + chunk == data.len and !s.has_trailers;
         writeDataFrame(ctx, stream_id, data[off .. off + chunk], is_last);
         s.tx_window -= @intCast(chunk);
         ctx.h2_conn_tx_window -= @intCast(chunk);
         off += chunk;
     }
     if (off == data.len) {
-        stream.releaseStream(ctx, s); // END_STREAM 已发出（或空响应体）→ 回收槽位
+        finishBody(ctx, s, stream_id); // 无 trailers 时 END_STREAM 已随末帧 DATA/HEADERS 发出
         return;
     }
     if (body_stable) {
@@ -248,14 +309,14 @@ pub fn flushPendingData(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState)
     while (s.pend_off < src.len) {
         const chunk = sendableChunk(ctx, s, src.len - s.pend_off);
         if (chunk == 0) return;
-        const is_last = s.pend_fin and s.pend_off + chunk == src.len;
+        const is_last = s.pend_fin and !s.has_trailers and s.pend_off + chunk == src.len;
         writeDataFrame(ctx, s.stream_id, src[s.pend_off .. s.pend_off + chunk], is_last);
         s.tx_window -= @intCast(chunk);
         ctx.h2_conn_tx_window -= @intCast(chunk);
         s.pend_off += chunk;
     }
     if (s.pend_fin) {
-        stream.releaseStream(ctx, s);
+        finishBody(ctx, s, s.stream_id);
     } else {
         s.pend_tx.clearRetainingCapacity();
         s.pend_borrowed = null;
@@ -318,4 +379,12 @@ test "session_response: emitResponseHeadersEx encodes extra headers as literals"
     try std.testing.expect(std.mem.indexOf(u8, payload, "\"a-1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, payload, "content-type") != null);
     try std.testing.expect(std.mem.indexOf(u8, payload, "text/css") != null);
+}
+
+test "session_response: data frame cap honours peer MAX_FRAME_SIZE up to RFC limit" {
+    try std.testing.expectEqual(@as(usize, 16384), dataFrameCap(16384));
+    try std.testing.expectEqual(@as(usize, 65535), dataFrameCap(65535));
+    try std.testing.expectEqual(c.MAX_FRAME_SIZE_LIMIT, dataFrameCap(0xFFFFFFFF));
+    // 非法小值保守保留（发送更小帧仍合法）。
+    try std.testing.expectEqual(@as(usize, 1024), dataFrameCap(1024));
 }

@@ -86,14 +86,20 @@ pub fn addUpstreamWithProto(proto: UpstreamProtocol, host: []const u8, port: u16
     return addUpstreamWithProtoFor(&server_context.global, proto, host, port);
 }
 
-/// 注册上游并标记 TLS 回源（`tls://` / `https://`）；仅 TCP 有效。
-pub fn addUpstreamWithProtoTlsFor(server_ctx: *server_context.ServerContext, proto: UpstreamProtocol, host: []const u8, port: u16, tls: bool) bool {
+/// 注册上游并标记 TLS / HTTP2 回源；仅 TCP 有效。
+pub fn addUpstreamWithProtoTlsH2For(server_ctx: *server_context.ServerContext, proto: UpstreamProtocol, host: []const u8, port: u16, tls: bool, h2: bool) bool {
     const before = state(server_ctx).count;
     if (!addUpstreamWithProtoFor(server_ctx, proto, host, port)) return false;
-    if (tls and proto == .tcp) {
-        state(server_ctx).nodes[before].tls = true;
+    if (proto == .tcp) {
+        state(server_ctx).nodes[before].tls = tls;
+        state(server_ctx).nodes[before].h2 = h2;
     }
     return true;
+}
+
+/// 兼容旧入口：只标记 TLS，不启用 H2 上游。
+pub fn addUpstreamWithProtoTlsFor(server_ctx: *server_context.ServerContext, proto: UpstreamProtocol, host: []const u8, port: u16, tls: bool) bool {
+    return addUpstreamWithProtoTlsH2For(server_ctx, proto, host, port, tls, false);
 }
 
 /// 兼容旧版入口：默认注册为 TCP 节点

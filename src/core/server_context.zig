@@ -14,6 +14,12 @@ pub const ProxyState = struct {
     upstream_verify_tls: bool = true,
     ca_buf: [std.fs.max_path_bytes]u8 = undefined,
     ca_len: usize = 0,
+    /// 预加载的 TLS 回源信任库（zlquic.client_peer_verify.TrustStore）。
+    upstream_trust: ?*anyopaque = null,
+    upstream_trust_deinit: ?*const fn (?*anyopaque, std.mem.Allocator) void = null,
+    /// 回源 mTLS 客户端凭据所有者（core/upstream_tls.UpstreamClientCreds）。
+    upstream_client_creds: ?*anyopaque = null,
+    upstream_client_deinit: ?*const fn (?*anyopaque, std.mem.Allocator) void = null,
 
     pub fn prefix(self: *const ProxyState) []const u8 {
         return self.prefix_buf[0..self.prefix_len];

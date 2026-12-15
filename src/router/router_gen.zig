@@ -10,6 +10,7 @@ const rewrites_mod = @import("../handler/rewrites.zig");
 const metrics_mod = @import("../filter/metrics.zig");
 const sites_mod = @import("../handler/sites.zig");
 const dynamic_routes_mod = @import("dynamic_routes.zig");
+const h2c_upgrade = @import("../protocol/http2/upgrade.zig");
 const proxy_mod = @import("../handler/proxy.zig");
 const http_error = @import("../core/http_error.zig");
 const server_context = @import("../core/server_context.zig");
@@ -112,6 +113,12 @@ fn echoHandler(ctx: *ctx_mod.RequestContext) void {
 /// StaticHandler 内部完成 路径遍历防护/查询串剥离/线程本地头部缓存，
 /// 文件不存在时自行响应 404；静态根目录被显式禁用时退回旧式 404（带 Alt-Svc）。
 fn notFoundHandler(ctx: *ctx_mod.RequestContext) void {
+    if (ctx.upgrade_h2c) {
+        h2c_upgrade.beginH2c(ctx) catch {
+            _ = http_error.write(ctx, .{ .status = 400, .close = true });
+        };
+        return;
+    }
     // P2 观测：Prometheus 端点（默认关闭，命中即写出并返回）。
     if (metrics_mod.handleHttp(ctx)) return;
     if (dynamic_routes_mod.matchFor(ctx.server_ctx, ctx.path)) |route| {

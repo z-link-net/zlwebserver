@@ -34,7 +34,7 @@ zlwebserver 通过 zlcore 注入 socket 与 QUIC 类型，业务层（HTTP/TLS/�
 | TLS 1.3（含 >16KB 大响应分片）               | ✅ 已接入                                                                                                                                                                                                                                                       | 记录级分片按 16KB 切片加密                                                                                                   |
 | 路由 `/`、`/api/status`、`/echo`             | ✅ 已接入                                                                                                                                                                                                                                                       | 当前实际生效的业务路由                                                                                                       |
 | 静态文件服务（StaticHandler）                | ✅ 已接入（HTTP/1.1）                                                                                                                                                                                                                                           | 路由未命中时自动回退静态服务；含路径遍历防护与查询串剥离；posix 明文 H1 大文件走 `sendfile(2)`；H2/H3 统一分发走整块缓存回退 |
-| 反向代理 / 负载均衡                          | ✅ P1–P4 已实施：桥加固+异步建桥+路由/配置/健康检查接线+端到端打通（posix 后端补齐 connectAsync、零拷贝负载捕获修复）；本地 runbook 各项通过（回源 / 精确路由不劫持 / 502 / 健康检查自愈 / WS 透传 / netem 真实 RTT / 并发 / 多上游容灾），双机权威性能仍归联调 | 见 docs/08_proxy_wiring_design.md；默认 proxy.enabled=false，零配置零影响；本地验证 `scripts/proxy_e2e_check.sh`             |
+| 反向代理 / 负载均衡                          | ✅ P1–P4 已实施：桥加固+异步建桥+路由/配置/健康检查接线+端到端打通（posix 后端补齐 connectAsync、零拷贝负载捕获修复）；TLS H1 与 H2/H2C 上游（`h2://`/`h2c://` 等，H1↔H2 翻译）；本地 runbook 各项通过（回源 / 精确路由不劫持 / 502 / 健康检查自愈 / WS 透传 / netem 真实 RTT / 并发 / 多上游容灾），双机权威性能仍归联调 | 见 docs/08_proxy_wiring_design.md；默认 proxy.enabled=false，零配置零影响；下游仅 H1 建桥（H2/H3 仍 502）；本地验证 `scripts/proxy_e2e_check.sh` |
 | WebSocket / gRPC / 主动健康检查              | 🚧 WS=字节透明透传桥（与 HTTP 同一条桥，101 后裸 TCP 帧天然通过；HTTP 回源本地已验证，WS 端到端 wscat 归双机联调）；健康检查已接线(P3)；gRPC 设计性搁置                                                                                                         | WS 零特判透传；HealthChecker 可停止+全局节点表；gRPC 见 docs/08 §6                                                           |
 
 ## 架构概览
@@ -71,6 +71,8 @@ proc_dir = "/var/run/zlwebserver"
 
 [[upstreams]]
 node = "127.0.0.1:9000"
+# H1 下游可回源 H2：h2c://（明文）或 h2:// / grpcs://（TLS + ALPN h2）
+# node = "h2c://127.0.0.1:9001"
 ```
 
 完整字段见 [docs/wiki/08-configuration.md](docs/wiki/08-configuration.md)。

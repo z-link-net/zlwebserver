@@ -44,6 +44,7 @@ pub const configureDnsPacing = dns.configureDnsPacing;
 pub const addUpstreamWithProtoAndFamily = upstreams.addUpstreamWithProtoAndFamily;
 pub const addUpstreamWithProtoAndFamilyFor = upstreams.addUpstreamWithProtoAndFamilyFor;
 pub const addUpstreamWithProto = upstreams.addUpstreamWithProto;
+pub const addUpstreamWithProtoTlsH2For = upstreams.addUpstreamWithProtoTlsH2For;
 pub const addUpstreamWithProtoTlsFor = upstreams.addUpstreamWithProtoTlsFor;
 pub const addUpstreamWithProtoFor = upstreams.addUpstreamWithProtoFor;
 pub const addUpstream = upstreams.addUpstream;

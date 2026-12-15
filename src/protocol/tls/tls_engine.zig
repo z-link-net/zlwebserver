@@ -16,6 +16,7 @@ const handshake = @import("tls_handshake.zig");
 
 const Mutex = @import("zlcore").utils.mutex.Mutex;
 const QuicProvider = @import("zlcore").quic.tls_handshake_provider.QuicTlsHandshakeProvider;
+const TrustStore = @import("zlcore").quic.zlquic.client_peer_verify.TrustStore;
 
 const CipherSuite = record.CipherSuite;
 const HandshakeState = handshake.HandshakeState;
@@ -73,6 +74,10 @@ pub const TlsEngine = struct {
     enabled: bool = false,
     port: u16 = config_types.default_https_port,
     cipher_suite: CipherSuite = .aes_128_gcm_sha256,
+    client_auth_required: bool = false,
+    client_ca_buf: [std.fs.max_path_bytes]u8 = undefined,
+    client_ca_len: usize = 0,
+    client_trust: ?*TrustStore = null,
     shards: [NUM_SHARDS]TlsShard = undefined,
 
     // 凭据切换与引用计数串行化；握手仅短暂持锁取引用，不覆盖密码学运算。
@@ -143,6 +148,35 @@ pub const TlsEngine = struct {
 
         if (self.credentials) |entry| self.releaseCredentials(entry);
         self.deinitSiteCredentials();
+        if (self.client_trust) |trust| {
+            trust.deinit();
+            self.allocator.destroy(trust);
+            self.client_trust = null;
+        }
+    }
+
+    /// mTLS 凭据快照（启动期设置；当前不支持热切换模式）。
+    pub fn setClientAuth(self: *TlsEngine, required: bool, ca_file: []const u8) !void {
+        self.client_auth_required = required;
+        const n = @min(ca_file.len, self.client_ca_buf.len);
+        if (n > 0) @memcpy(self.client_ca_buf[0..n], ca_file[0..n]);
+        self.client_ca_len = n;
+        if (required and n > 0) {
+            const peer_verify = @import("zlcore").quic.zlquic.client_peer_verify;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const trust = try self.allocator.create(TrustStore);
+            errdefer self.allocator.destroy(trust);
+            trust.* = try peer_verify.loadTrust(io, self.allocator, self.clientCaFile());
+            self.client_trust = trust;
+        }
+    }
+
+    pub fn clientAuthRequired(self: *const TlsEngine) bool {
+        return self.client_auth_required;
+    }
+
+    pub fn clientCaFile(self: *const TlsEngine) []const u8 {
+        return self.client_ca_buf[0..self.client_ca_len];
     }
 
     pub inline fn getShard(self: *TlsEngine, conn_id: u64) *TlsShard {

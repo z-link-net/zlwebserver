@@ -77,6 +77,10 @@
 | `min_version` | — | — | **已移除**：引擎恒为 TLS 1.3；旧配置出现时按未知键告警 |
 | `cipher_suite` | `"aes_128_gcm"` | 同 | 5 选 1：`aes_128_gcm` / `aes_256_gcm` / `chacha20_poly1305` / `sm4_gcm` / `mlkem768_x25519`（套件表见 [06-协议栈](06-protocols.md) §4.3） |
 | `prefer_hardware_offload` | — | — | **已移除**：加密卸载未接线；旧配置出现时按未知键告警 |
+| `client_auth` | `"off"` | — | `off` / `none` / `require`；`require` 时服务端发送 CertificateRequest 并强制客户端证书 |
+| `client_ca_file` | `""` | — | 客户端证书 CA（PEM，可含多张）；`client_auth=require` 时必填且须可读 |
+
+mTLS 当前仅覆盖 TCP/TLS；`client_auth=require` 与 `enable_http3=true` 互斥（QUIC 未接入客户端认证）。客户端证书支持 X.509 EC/RSA/Ed25519，ML-DSA 客户端证书暂不支持；CertificateRequest 不携带 CA 名称提示。CA 在启动期预加载为信任库，握手只做内存校验；mTLS 模式/CA 变更需重启。
 
 段名兼容 `[server.tls]`（config.zig `parseLine`）。
 
@@ -109,9 +113,11 @@
 | `dns_retry_interval_us` | 500 | 用户态 DNS 无结果重试间隔（微秒），取值 `[50, 1000000]` |
 | `lb` | `round_robin` | 负载均衡策略：`round_robin`（按节点 `weight` 加权轮询）/ `least_conn`（最少活跃桥接，计数建桥 +1、关闭 -1）/ `ip_hash`（同客户端 IP 固定落点，未知对端退回轮询） |
 | `upstream_verify_tls` | true | TLS 回源是否校验证书链/主机名；关闭仅用于受控内网调试 |
-| `upstream_ca_file` | `""` | TLS 回源 CA 文件（PEM/DER）；空串使用系统信任库 |
+| `upstream_ca_file` | `""` | TLS 回源 CA 文件（PEM，可含多张）；启动期预加载，空串使用系统信任库 |
+| `upstream_client_cert_file` | `""` | 回源 mTLS 客户端证书（PEM）；与 `upstream_client_key_file` 需同时配置，仅对 TLS/H2 上游生效 |
+| `upstream_client_key_file` | `""` | 回源 mTLS 客户端私钥（PEM；EC P-256 或实验性 ML-DSA-65） |
 
-`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80；`tls://` / `https://` 前缀启用 TLS 回源，port 缺省 443），可选 `weight = N`（≥1，须写在对应 `node` 之后，`round_robin` 时生效）；运行时上限由 `max_upstreams` 控制（编译期容量 64）。TLS 回源使用纯 Zig TLS 1.3 客户端，认证遵循 `upstream_verify_tls` / `upstream_ca_file`；当前仅 H1 代理桥支持（H2/H3 命中代理前缀仍回 502），未支持 mTLS 与上游 ALPN h2。**热加载不支持，变更需重启**（V1 决策）。
+`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80；`tls://` / `https://` 前缀启用 TLS 回源，port 缺省 443；`h2://` / `grpcs://` 启用 TLS + ALPN `h2`，port 缺省 443；`h2c://` / `grpc://` 启用明文 HTTP/2，port 缺省 80），可选 `weight = N`（≥1，须写在对应 `node` 之后，`round_robin` 时生效）；运行时上限由 `max_upstreams` 控制（编译期容量 64）。TLS 回源使用纯 Zig TLS 1.3 客户端，认证遵循 `upstream_verify_tls` / `upstream_ca_file`，并可通过 `upstream_client_cert_file` / `upstream_client_key_file` 出示客户端证书（回源 mTLS）；当前代理桥下游仅支持 H1（H2/H3 命中代理前缀仍回 502），但 H1 下游可回源到 H2/H2C 上游：请求头/体翻译为 stream 1 的 HEADERS/DATA，响应帧翻译回 H1（无 `Content-Length` 时用 chunked，trailers 仅在 chunked 下透传；请求侧的 chunked trailers 以 trailing HEADERS 透传到 H2 上游）。限制：每条上游连接只服务一个请求（响应带 `Connection: close`）；不支持服务端推送；未支持上游 H3。**热加载不支持，变更需重启**（V1 决策）。
 
 ### 6.1 `[[redirects]]`（静态重定向，P1 指令化）
 
@@ -274,6 +280,7 @@ allow_unknown_peer = false
 | `[tuning]` 的 metrics/trim/drain 节拍、`drain_timeout_secs`、`idle_sleep_*` 退避阈值 | ✅ | 维护线程每轮读取原子字段；drain 节拍/超时读取 `ServerContext`；退避阈值经 `worker_wait` 原子热更新 |
 | `[access_log]` | ✅ | `access_log.configureFor` 关闭并重开文件（支持轮转） |
 | `[tls]` 的 `cert_file` / `key_file` / `ocsp_file` | ✅（TCP/TLS 与 HTTP/3） | `applyHotReload` 调用 `TlsEngine.reloadCredentials`（TCP 新握手立即生效，存量连接按引用计数继续用旧凭据），并发布证书代际；各 Worker 在下一轮事件循环重建 QUIC provider（不重建引擎、不丢连接状态） |
+| `[tls].client_auth` / `client_ca_file` | ❌ 需重启 | 启动期快照进 TlsEngine；未纳入 SIGHUP 重放 |
 | `[keepalive]` / `[tls]` 的启停、端口、套件 / workers / 容量 / `path_prefix` / `[[upstreams]]` / `[[redirects]]` / `[[headers]]` / `[[rewrites]]` / `[[sites]]` / `[proxy].lb` | ❌ 需重启 | reload 重放列表未包含；监听/表结构/路由为启动期快照 |
 | `static_root` / `[[upstreams]]` / `path_prefix` / `max_upstreams` | ❌ 需重启 | 表结构与路由在 Worker 装配期快照（V1 决策） |
 

@@ -14,6 +14,8 @@ pub const PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub const WINDOW_MAX: i64 = 2147483647;
 /// 单 DATA 帧最大负载（SETTINGS_MAX_FRAME_SIZE 默认值）
 pub const MAX_FRAME_SIZE: usize = 16384;
+/// SETTINGS_MAX_FRAME_SIZE 合法上限（RFC 7540 §6.5.2：2^24-1）
+pub const MAX_FRAME_SIZE_LIMIT: usize = 16777215; // allow-hardcoded: RFC 7540 帧上限
 /// 接收侧窗口归还阈值：累计未归还 DATA 字节达到该值才发 WINDOW_UPDATE。
 /// 选默认 MAX_FRAME_SIZE 保证普通小帧不触发额外控制帧（输出确定性，
 /// 现有精确 tx 长度断言的测试不受影响）。
