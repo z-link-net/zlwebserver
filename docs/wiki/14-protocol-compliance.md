@@ -96,7 +96,7 @@
 
 ### 3.5 HTTP/2 未实现清单
 
-`HEADER_TABLE_SIZE` 动态调整、RFC 7540 完整字节比例优先级分配（当前依赖树调度为祖先优先/权重降序近似）；push 仅由响应 `Link: rel=preload` 触发（不提供编程式 push API，且不递归推送/不推送代理延迟响应）；回源侧（作为客户端）已实现多流复用：奇号流 ID 递增、连接级 HPACK 解码器共享（保证动态表跨流同步）、`SETTINGS_MAX_CONCURRENT_STREAMS` 限制并发、连接级接收窗口按 32 KiB 批量归还（避免 13 字节小帧与后续请求互相拖住）、流级接收窗口仅在继续收数据时归还、`RST_STREAM` 只收敛单流、`GOAWAY` 后续开流被拒且 `last_stream_id` 之上的流按中止收尾；客户端请求 trailers 已按 RFC 7540 §8.1 接受（须携带 END_STREAM、不得含伪头），并暴露到 `HttpRequest.trailers` 且透传到上游（H2/H2C；H1 侧 chunked 表达）；服务端响应 trailers 已通过 `HttpResponse.trailers` 以 trailing HEADERS(END_STREAM) 发送；代理链路两侧的响应 trailers 已可透传（H1 上游 chunked → H2 trailing HEADERS；H2 上游 → H1 chunked）；H1 业务响应由 `HttpResponse.trailers` 驱动 `protocol/http1/response_write.zig` 输出 chunked 尾块（`trailers` 非空即强制 chunked，HEAD 只回头部但 framing 与 GET 等价）。
+`HEADER_TABLE_SIZE` 动态调整、RFC 7540 剩余优先级细节（当前依赖树按 `weight * 1 KiB` 轮转配额分配字节，祖先可发送时后代让路）；push 仅由响应 `Link: rel=preload` 触发（不提供编程式 push API，且不递归推送/不推送代理延迟响应）；回源侧（作为客户端）已实现多流复用：奇号流 ID 递增、连接级 HPACK 解码器共享（保证动态表跨流同步）、`SETTINGS_MAX_CONCURRENT_STREAMS` 限制并发、连接级接收窗口按 32 KiB 批量归还（避免 13 字节小帧与后续请求互相拖住）、流级接收窗口仅在继续收数据时归还、`RST_STREAM` 只收敛单流、`GOAWAY` 后续开流被拒且 `last_stream_id` 之上的流按中止收尾；客户端请求 trailers 已按 RFC 7540 §8.1 接受（须携带 END_STREAM、不得含伪头），并暴露到 `HttpRequest.trailers` 且透传到上游（H2/H2C；H1 侧 chunked 表达）；服务端响应 trailers 已通过 `HttpResponse.trailers` 以 trailing HEADERS(END_STREAM) 发送；代理链路两侧的响应 trailers 已可透传（H1 上游 chunked → H2 trailing HEADERS；H2 上游 → H1 chunked）；H1 业务响应由 `HttpResponse.trailers` 驱动 `protocol/http1/response_write.zig` 输出 chunked 尾块（`trailers` 非空即强制 chunked，HEAD 只回头部但 framing 与 GET 等价）。
 
 ## 4. HTTP/3 与 QPACK（本仓仅适配层）
 
@@ -158,7 +158,7 @@
 | 协议 | 不支持项 |
 |------|----------|
 | HTTP/1.1 | `CONNECT` 隧道（authority-form 解析期 400）；精确路由不按方法分派（静态已实现 405/OPTIONS，H1 `HEAD` 只回头部）；`Date`/`Server`（静态已带，内置路由未带）；H1 业务响应 trailers 已支持（`/api/trailers`，chunked 尾块）；单段 Range 已扩展到内置路由，但代理 H1 为透明字节桥不压缩/不二次切片 |
-| HTTP/2 | RFC 7540 完整字节比例优先级调度（当前为依赖树祖先优先/权重排序调度）；`HEADER_TABLE_SIZE` 动态调整；push 仅 `Link: rel=preload` 触发（无编程式 API，最多 2 条/响应，不递归）；SETTINGS 协商放大（trailers 已支持） |
+| HTTP/2 | RFC 7540 剩余优先级细节（当前为依赖树加权轮转调度）；`HEADER_TABLE_SIZE` 动态调整；push 仅 `Link: rel=preload` 触发（无编程式 API，最多 2 条/响应，不递归）；SETTINGS 协商放大（trailers 已支持） |
 | HTTP/3 | 本仓不实现 QPACK/QUIC 帧；native 服务端支持 0-RTT / server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）/ RFC 9218 `PRIORITY_UPDATE`；`h3://` 上游客户端不支持 0-RTT；hybrid/ngtcp2 引擎不支持 H3 WebSocket 隧道/0-RTT/推送；连接迁移/版本协商取决于引擎 |
 | TLS 1.3 | `min_version` 已移除（恒为 TLS 1.3）；SNI 分流/多证书已通过 `[[sites]]` 支持；会话恢复/0-RTT 覆盖 TCP/TLS 与 HTTP/3 下游 native 服务端终止（0-RTT 默认关闭，票据单次消费防重放；`h3://` 上游客户端未接） |
 | 通用 | 运行时插件注册（动态路由已通过 `[[routes]]` 接入） |

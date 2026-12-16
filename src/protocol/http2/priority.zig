@@ -104,6 +104,24 @@ pub fn weightOf(ctx: *ctx_mod.RequestContext, sid: u32) u16 {
     return 16;
 }
 
+/// 依赖树调度：祖先仍有可发送数据时，后代不得抢占（RFC 7540 §5.3.2）。
+/// 祖先被窗口卡住（tx_window=0）时允许后代推进；连接窗口为 0 时调度已停止。
+pub fn pendingAncestorBlocks(ctx: *ctx_mod.RequestContext, sid: u32) bool {
+    if (ctx.h2_conn_tx_window <= 0) return false;
+    var cur = parentOf(ctx, sid);
+    var steps: usize = 0;
+    while (cur != 0 and steps < MAX_DEPTH) : (steps += 1) {
+        for (&ctx.h2_streams) |*st| {
+            if (!st.active or st.stream_id != cur) continue;
+            const pending = st.pend_borrowed != null or st.pend_tx.items.len > 0;
+            if (pending and st.tx_window > 0) return true;
+            break;
+        }
+        cur = parentOf(ctx, cur);
+    }
+    return false;
+}
+
 const PathIds = struct { ids: [MAX_DEPTH]u32 = undefined, weights: [MAX_DEPTH]u16 = undefined, len: usize = 0 };
 
 fn buildPath(ctx: *ctx_mod.RequestContext, sid: u32) PathIds {

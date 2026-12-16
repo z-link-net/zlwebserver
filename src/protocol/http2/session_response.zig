@@ -380,24 +380,36 @@ pub fn sendResponseBodyTrailers(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2Stre
 
 /// WINDOW_UPDATE 驱动冲刷滞留响应体。
 pub fn flushPendingData(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState) void {
+    _ = flushPendingDataBudget(ctx, s, std.math.maxInt(usize));
+}
+
+/// 增量冲刷响应体，最多写出 max_bytes（按依赖树加权调度的单轮配额）。
+/// 返回真正成帧的字节数；未写完时保留 pend 状态供下一轮继续。
+pub fn flushPendingDataBudget(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, max_bytes: usize) usize {
     const src: []const u8 = s.pend_borrowed orelse s.pend_tx.items;
-    if (src.len == 0) return;
-    while (s.pend_off < src.len) {
-        const chunk = sendableChunk(ctx, s, src.len - s.pend_off);
-        if (chunk == 0) return;
+    if (src.len == 0 or max_bytes == 0) return 0;
+    var sent: usize = 0;
+    while (s.pend_off < src.len and sent < max_bytes) {
+        const want = @min(src.len - s.pend_off, max_bytes - sent);
+        const chunk = sendableChunk(ctx, s, want);
+        if (chunk == 0) break;
         const is_last = s.pend_fin and !s.has_trailers and s.pend_off + chunk == src.len;
         writeDataFrame(ctx, s.stream_id, src[s.pend_off .. s.pend_off + chunk], is_last);
         s.tx_window -= @intCast(chunk);
         ctx.h2_conn_tx_window -= @intCast(chunk);
         s.pend_off += chunk;
+        sent += chunk;
     }
-    if (s.pend_fin) {
-        finishBody(ctx, s, s.stream_id);
-    } else {
-        s.pend_tx.clearRetainingCapacity();
-        s.pend_borrowed = null;
-        s.pend_off = 0;
+    if (s.pend_off >= src.len) {
+        if (s.pend_fin) {
+            finishBody(ctx, s, s.stream_id);
+        } else {
+            s.pend_tx.clearRetainingCapacity();
+            s.pend_borrowed = null;
+            s.pend_off = 0;
+        }
     }
+    return sent;
 }
 
 /// 接收窗口归还（§6.1/§6.9.1）：流级与连接级独立累计，达阈值补窗。

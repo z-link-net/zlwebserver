@@ -882,7 +882,20 @@ pub fn flushAllPendingStreams(ctx: *ctx_mod.RequestContext) void {
         }
         list[j] = key;
     }
-    for (list[0..n]) |st| resp.flushPendingData(ctx, st);
+    // 加权轮转：每流每轮最多发送 weight * 1 KiB；祖先仍可发送时后代让路。
+    // 轮间持续到本轮无进展或连接窗口耗尽，从而在竞争流之间按权重分配字节。
+    const quantum: usize = 1024;
+    var progress = true;
+    while (progress and ctx.h2_conn_tx_window > 0) {
+        progress = false;
+        for (list[0..n]) |st| {
+            if (ctx.h2_conn_tx_window <= 0) break;
+            if (priority.pendingAncestorBlocks(ctx, st.stream_id)) continue;
+            const weight = priority.weightOf(ctx, st.stream_id);
+            const budget = @as(usize, weight) * quantum;
+            if (resp.flushPendingDataBudget(ctx, st, budget) > 0) progress = true;
+        }
+    }
 }
 
 test "session_frames: request header store/load roundtrip and cap" {
@@ -944,4 +957,83 @@ test "session_frames: H2 server push emits PUSH_PROMISE for Link rel=preload" {
     queuePushPromises(&ctx, 1, &headers, &ids, &cnt);
     try std.testing.expectEqual(@as(usize, 0), cnt);
     try std.testing.expectEqual(before, ctx.tx_len);
+}
+
+test "session_frames: H2 weighted scheduler shares connection window by weight" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tx_buf: [65536]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 1,
+        .arena = arena,
+        .rx_buffer = &.{},
+        .tx_buffer = tx_buf[0..],
+        .conn_gpa = arena.allocator(),
+        .h2_conn_tx_window = 20 * 1024,
+    };
+    defer ctx.deinit();
+
+    const alloc = std.testing.allocator;
+    const body = try alloc.alloc(u8, 100 * 1024);
+    defer alloc.free(body);
+    @memset(body, 'x');
+
+    const s1 = stream.openStream(&ctx, 1) orelse return error.TestUnexpectedResult;
+    s1.pend_borrowed = body;
+    s1.tx_window = 65535;
+    const s3 = stream.openStream(&ctx, 3) orelse return error.TestUnexpectedResult;
+    s3.pend_borrowed = body;
+    s3.tx_window = 65535;
+
+    // 权重 8 与 2：竞争 20 KiB 连接窗口时按 4:1 分配。
+    var p1: [5]u8 = undefined;
+    std.mem.writeInt(u32, p1[0..4], 0, .big);
+    p1[4] = 7; // 权重 = 7 + 1
+    try priority.handlePriorityFrame(&ctx, 1, &p1);
+    var p3: [5]u8 = undefined;
+    std.mem.writeInt(u32, p3[0..4], 0, .big);
+    p3[4] = 1; // 权重 = 1 + 1
+    try priority.handlePriorityFrame(&ctx, 3, &p3);
+
+    flushAllPendingStreams(&ctx);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), s1.pend_off);
+    try std.testing.expectEqual(@as(usize, 4 * 1024), s3.pend_off);
+    try std.testing.expectEqual(@as(i64, 0), ctx.h2_conn_tx_window);
+}
+
+test "session_frames: H2 dependent stream yields while ancestor is sendable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tx_buf: [65536]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 2,
+        .arena = arena,
+        .rx_buffer = &.{},
+        .tx_buffer = tx_buf[0..],
+        .conn_gpa = arena.allocator(),
+        .h2_conn_tx_window = 20 * 1024,
+    };
+    defer ctx.deinit();
+
+    const alloc = std.testing.allocator;
+    const body = try alloc.alloc(u8, 100 * 1024);
+    defer alloc.free(body);
+    @memset(body, 'y');
+
+    const s1 = stream.openStream(&ctx, 1) orelse return error.TestUnexpectedResult;
+    s1.pend_borrowed = body;
+    s1.tx_window = 65535;
+    const s3 = stream.openStream(&ctx, 3) orelse return error.TestUnexpectedResult;
+    s3.pend_borrowed = body;
+    s3.tx_window = 65535;
+
+    // 3 依赖 1：即使 3 权重更高，1 仍有可发送数据时 3 必须让路。
+    var p3: [5]u8 = undefined;
+    std.mem.writeInt(u32, p3[0..4], 1, .big);
+    p3[4] = 255;
+    try priority.handlePriorityFrame(&ctx, 3, &p3);
+
+    flushAllPendingStreams(&ctx);
+    try std.testing.expectEqual(@as(usize, 20 * 1024), s1.pend_off);
+    try std.testing.expectEqual(@as(usize, 0), s3.pend_off);
 }
