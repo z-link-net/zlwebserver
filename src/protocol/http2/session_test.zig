@@ -15,6 +15,8 @@ const MAX_FRAME_SIZE = session.MAX_FRAME_SIZE;
 const ERR_PROTOCOL = session.ERR_PROTOCOL;
 const ERR_REFUSED_STREAM = session.ERR_REFUSED_STREAM;
 const ERR_FRAME_SIZE = session.ERR_FRAME_SIZE;
+/// 服务端前言 SETTINGS 帧长度（随通告项变化，测试按实际值取偏移）。
+const settings_len = @import("session_constants.zig").SERVER_SETTINGS.len;
 
 fn writeFrameHeader(out: []u8, length: u24, ftype: u8, flags: u8, stream_id: u32) void {
     std.mem.writeInt(u24, out[0..3], length, .big);
@@ -94,18 +96,17 @@ test "session: HTTP/2 preface, settings and headers 200 response" {
     try std.testing.expectEqual(@as(u32, 1), ctx.request_count);
 
     // 服务端响应应包含：
-    // 1. 服务端 Preface SETTINGS（21B：9 字节头部 + 12 字节载荷 = 2 个 settings×6）
+    // 1. 服务端 Preface SETTINGS（9 字节头部 + 3 个 settings×6）
     // 2. SETTINGS ACK（9B）
     // 3. HEADERS 200（10B）
     // 4. DATA "Hello Final"（9 字节头部 + 11 字节 body = 20B）
-    // 总计 21 + 9 + 10 + 20 = 60 字节
-    try std.testing.expectEqual(@as(usize, 60), ctx.tx_len);
+    // 总计 settings_len + 9 + 10 + 20
+    try std.testing.expectEqual(settings_len + 39, ctx.tx_len);
     // 检查 HEADERS 帧内的状态码 200
-    // 偏移: 21(server settings) + 9(settings ack) = 30, headers payload 在 30+9=39
-    try std.testing.expectEqual(@as(u8, 0x88), ctx.tx_buffer[30 + 9]);
-    // 检查 DATA 帧内容 "Hello Final"
-    // 偏移: 30 + 10(headers frame) = 40, data payload 在 40+9=49
-    try std.testing.expectEqualStrings("Hello Final", ctx.tx_buffer[49..60]);
+    // 偏移: settings_len(server settings) + 9(settings ack) + 9(HEADERS 帧头)
+    try std.testing.expectEqual(@as(u8, 0x88), ctx.tx_buffer[settings_len + 18]);
+    // 检查 DATA 帧内容 "Hello Final"（取尾部 11 字节，避免依赖前缀帧长）
+    try std.testing.expectEqualStrings("Hello Final", ctx.tx_buffer[ctx.tx_len - 11 .. ctx.tx_len]);
 }
 
 test "session: HTTP/2 POST with DATA frame body accumulation and response" {
@@ -218,8 +219,8 @@ test "session: HTTP/2 RST_STREAM reclaims stream slot" {
     }
     try std.testing.expectEqual(@as(u32, 1), ctx.request_count);
 
-    // tx: SERVER SETTINGS(21) + HEADERS 响应(10) + DATA(20) = 51
-    try std.testing.expectEqual(@as(usize, 51), ctx.tx_len);
+    // tx: SERVER SETTINGS + HEADERS 响应(10) + DATA(20)
+    try std.testing.expectEqual(settings_len + 30, ctx.tx_len);
     try std.testing.expectEqualStrings("Hello Final", ctx.tx_buffer[ctx.tx_len - 11 .. ctx.tx_len]);
 }
 
@@ -300,12 +301,12 @@ test "session: HTTP/2 refuses stream beyond capacity with REFUSED_STREAM" {
     }
     try std.testing.expectEqual(ctx_mod.h2_max_streams, active_count);
 
-    // tx：SERVER SETTINGS(21) + RST_STREAM(13) = 34
-    try std.testing.expectEqual(@as(usize, 34), ctx.tx_len);
-    try std.testing.expectEqual(@as(u8, 0x03), ctx.tx_buffer[21 + 3]); // type = RST_STREAM
-    const rst_sid = std.mem.readInt(u32, ctx.tx_buffer[21 + 5 .. 21 + 9][0..4], .big);
+    // tx：SERVER SETTINGS + RST_STREAM(13)
+    try std.testing.expectEqual(settings_len + 13, ctx.tx_len);
+    try std.testing.expectEqual(@as(u8, 0x03), ctx.tx_buffer[settings_len + 3]); // type = RST_STREAM
+    const rst_sid = std.mem.readInt(u32, ctx.tx_buffer[settings_len + 5 .. settings_len + 9][0..4], .big);
     try std.testing.expectEqual(@as(u32, over_sid), rst_sid);
-    const rst_code = std.mem.readInt(u32, ctx.tx_buffer[21 + 9 .. 21 + 13][0..4], .big);
+    const rst_code = std.mem.readInt(u32, ctx.tx_buffer[settings_len + 9 .. settings_len + 13][0..4], .big);
     try std.testing.expectEqual(ERR_REFUSED_STREAM, rst_code);
 }
 
@@ -333,8 +334,8 @@ test "session: HTTP/2 send window stall defers body until WINDOW_UPDATE" {
     _ = try processHttp2(&ctx);
 
     // 通告窗口为 0：HEADERS 可发（不占流控），11 字节响应体滞留 pend_tx。
-    // tx: SERVER SETTINGS(21) + SETTINGS ACK(9) + HEADERS(10) = 40，无 DATA 帧
-    try std.testing.expectEqual(@as(usize, 40), ctx.tx_len);
+    // tx: SERVER SETTINGS + SETTINGS ACK(9) + HEADERS(10)，无 DATA 帧
+    try std.testing.expectEqual(settings_len + 19, ctx.tx_len);
     try std.testing.expect(ctx.h2_streams[0].active); // 等待窗口，槽位保持占用
     try std.testing.expectEqual(@as(usize, 11), ctx.h2_streams[0].pend_tx.items.len);
     try std.testing.expectEqual(@as(i64, 0), ctx.h2_stream_init_window);
@@ -343,10 +344,10 @@ test "session: HTTP/2 send window stall defers body until WINDOW_UPDATE" {
     ctx.rx_len = testPutFrame(&rx_buf, 0, 0x08, 0x00, 1, &.{ 0x00, 0x00, 0x00, 100 });
     _ = try processHttp2(&ctx);
 
-    // 追加 DATA(9+11=20B) with END_STREAM → 总 tx 60B
-    try std.testing.expectEqual(@as(usize, 60), ctx.tx_len);
+    // 追加 DATA(9+11=20B) with END_STREAM → 再追加 20B
+    try std.testing.expectEqual(settings_len + 39, ctx.tx_len);
     try std.testing.expect(!ctx.h2_streams[0].active);
-    try std.testing.expectEqualStrings("Hello Final", ctx.tx_buffer[49..60]);
+    try std.testing.expectEqualStrings("Hello Final", ctx.tx_buffer[ctx.tx_len - 11 .. ctx.tx_len]);
 }
 
 test "session: HTTP/2 stable static body borrows mmap instead of copying" {
@@ -407,9 +408,9 @@ test "session: HTTP/2 large DATA body triggers WINDOW_UPDATE credit return" {
 
     _ = try processHttp2(&ctx);
 
-    // tx 帧序列：SERVER SETTINGS(21) + WU conn(13) + WU stream(13) + HEADERS(10) + DATA(20) = 77
-    try std.testing.expectEqual(@as(usize, 77), ctx.tx_len);
-    var off: usize = 21;
+    // tx 帧序列：SERVER SETTINGS + WU conn(13) + WU stream(13) + HEADERS(10) + DATA(20)
+    try std.testing.expectEqual(settings_len + 56, ctx.tx_len);
+    var off: usize = settings_len;
     // 第一帧：连接级 WINDOW_UPDATE
     try std.testing.expectEqual(@as(u8, 0x08), ctx.tx_buffer[off + 3]);
     try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ctx.tx_buffer[off + 5 .. off + 9][0..4], .big) & 0x7FFF_FFFF);
@@ -821,4 +822,127 @@ test "session: H2 response trailers emitted as trailing HEADERS" {
     try std.testing.expectEqualStrings("0", fields[0].value);
     try std.testing.expectEqualStrings("grpc-message", fields[1].name);
     try std.testing.expectEqualStrings("ok", fields[1].value);
+}
+
+// ============================================================================
+// RFC 8441 扩展 CONNECT（WebSocket over HTTP/2）
+// ============================================================================
+
+const proxy_mod = @import("../../handler/proxy.zig");
+
+/// 构造一条扩展 CONNECT 请求帧序列（PREFACE + SETTINGS + HEADERS）。
+fn buildExtendedConnect(
+    ctx: *ctx_mod.RequestContext,
+    method: []const u8,
+    protocol: []const u8,
+    path: []const u8,
+    end_stream: bool,
+) !void {
+    var block: std.ArrayListUnmanaged(u8) = .empty;
+    defer block.deinit(std.testing.allocator);
+    try enc.appendFieldList(&block, std.testing.allocator, ":method", method);
+    if (protocol.len > 0) try enc.appendFieldList(&block, std.testing.allocator, ":protocol", protocol);
+    try enc.appendFieldList(&block, std.testing.allocator, ":scheme", "https");
+    try enc.appendFieldList(&block, std.testing.allocator, ":path", path);
+    try enc.appendFieldList(&block, std.testing.allocator, ":authority", "ws.test:443");
+    try enc.appendFieldList(&block, std.testing.allocator, "sec-websocket-version", "13");
+
+    var p: usize = 0;
+    @memcpy(ctx.rx_buffer[p..][0..PREFACE.len], PREFACE);
+    p += PREFACE.len;
+    p = testPutFrame(ctx.rx_buffer, p, 0x04, 0, 0, "");
+    p = testPutFrame(ctx.rx_buffer, p, 0x01, if (end_stream) 0x05 else 0x04, 1, block.items);
+    ctx.rx_len = p;
+}
+
+test "session: extended CONNECT websocket builds H1 upgrade and marks tunnel" {
+    proxy_mod.resetProxyConfigForTest();
+    defer proxy_mod.resetProxyConfigForTest();
+    proxy_mod.configureProxy(true, "/chat");
+
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [1024]u8 = undefined;
+    var tx_buf: [1024]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 41,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+    };
+    defer ctx.deinit();
+
+    try buildExtendedConnect(&ctx, "CONNECT", "websocket", "/chat?room=1", false);
+    _ = try processHttp2(&ctx);
+
+    const s = &ctx.h2_streams[0];
+    try std.testing.expect(s.active);
+    try std.testing.expect(s.proxy_intent);
+    try std.testing.expect(s.proxy_ws);
+    try std.testing.expect(std.mem.startsWith(u8, s.proxy_req, "GET /chat?room=1 HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, s.proxy_req, "Host: ws.test:443\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.proxy_req, "Upgrade: websocket\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.proxy_req, "Connection: Upgrade\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.proxy_req, "Sec-WebSocket-Key: ") != null);
+    // 隧道流不等 END_STREAM 就派发，否则客户端永远等不到 200。
+    try std.testing.expectEqual(@as(u32, 0), ctx.request_count);
+}
+
+test "session: :protocol on non-CONNECT method is a stream protocol error" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [1024]u8 = undefined;
+    var tx_buf: [1024]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 42,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+    };
+    defer ctx.deinit();
+
+    try buildExtendedConnect(&ctx, "GET", "websocket", "/chat", false);
+    _ = try processHttp2(&ctx);
+
+    try std.testing.expect(!ctx.h2_streams[0].active);
+    try std.testing.expect(ctx.tx_len >= 13);
+    const off = ctx.tx_len - 13;
+    try std.testing.expectEqual(@as(u8, 0x03), ctx.tx_buffer[off + 3]); // RST_STREAM
+    try std.testing.expectEqual(ERR_PROTOCOL, std.mem.readInt(u32, ctx.tx_buffer[off + 9 ..][0..4], .big));
+}
+
+test "session: plain CONNECT is refused with 501" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [1024]u8 = undefined;
+    var tx_buf: [1024]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 43,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+    };
+    defer ctx.deinit();
+
+    try buildExtendedConnect(&ctx, "CONNECT", "", "/chat", false);
+    _ = try processHttp2(&ctx);
+    try std.testing.expect(!ctx.h2_streams[0].active);
+    try std.testing.expect(!ctx.h2_streams[0].proxy_intent);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "501") != null);
+}
+
+test "session: unknown :protocol is refused with 501 and never proxied" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [1024]u8 = undefined;
+    var tx_buf: [1024]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 44,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+    };
+    defer ctx.deinit();
+
+    try buildExtendedConnect(&ctx, "CONNECT", "spdy-tunnel", "/chat", false);
+    _ = try processHttp2(&ctx);
+    try std.testing.expect(!ctx.h2_streams[0].active);
+    try std.testing.expect(!ctx.h2_streams[0].proxy_intent);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "501") != null);
 }

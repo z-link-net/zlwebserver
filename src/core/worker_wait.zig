@@ -135,7 +135,8 @@ fn quicDynamicTimeout(comptime Net: type, self: anytype, idle_count: *usize, loo
 /// 计算本轮空闲阻塞超时（代理待决优先 1ms，其次 QUIC deadline，最后按空闲轮次退避）。
 fn computeIdleTimeout(comptime Net: type, self: anytype, idle_count: *usize, quic_dynamic_timeout: ?i32) i32 {
     _ = Net;
-    return if (self.proxy_pending_count > 0)
+    return if (self.proxy_pending_count > 0 or
+        (@hasField(@TypeOf(self.*), "h3_up_count") and self.h3_up_count > 0))
         @as(i32, 1)
     else if (quic_dynamic_timeout) |qt|
         qt

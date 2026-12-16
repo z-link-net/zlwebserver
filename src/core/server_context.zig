@@ -281,6 +281,11 @@ pub const ServerContext = struct {
     timer_thread: ?std.Thread = null,
     /// 静态文件 Cache-Control max-age（秒）；仅 H1 静态响应使用。
     static_max_age_secs: u32 = port_defaults.default_static_max_age_secs,
+    /// 运行期静态资源 gzip 压缩（预压缩 sidecar 未命中时的兜底，默认关闭）。
+    runtime_compress_enabled: bool = false,
+    /// 运行期压缩的实体字节区间：过小收益不足，过大则放弃（保 CPU 与延迟）。
+    runtime_compress_min_bytes: usize = port_defaults.default_runtime_compress_min_bytes,
+    runtime_compress_max_bytes: usize = port_defaults.default_runtime_compress_max_bytes,
 
     pub fn staticCacheMaxAgeSecs(self: *const ServerContext) u32 {
         return self.static_max_age_secs;

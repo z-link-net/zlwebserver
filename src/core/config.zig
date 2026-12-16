@@ -162,6 +162,11 @@ pub const Config = struct {
     max_header_bytes: usize = types.default_max_header_bytes,
     /// 静态文件 Cache-Control max-age（秒）；仅 H1 静态响应生效，修改需重启
     static_max_age_secs: u32 = types.default_static_max_age_secs,
+    /// 运行期静态资源 gzip 压缩：预压缩 sidecar 未命中时的兜底（默认关闭）
+    static_runtime_compress: bool = false,
+    /// 运行期压缩的实体字节区间（闭区间）
+    static_runtime_compress_min_bytes: usize = types.default_runtime_compress_min_bytes,
+    static_runtime_compress_max_bytes: usize = types.default_runtime_compress_max_bytes,
     /// Alt-Svc 的 ma（秒）与 persist 标志；HTTP/3 未启用时不下发该头
     alt_svc_max_age_secs: u32 = types.default_alt_svc_max_age_secs,
     alt_svc_persist: bool = types.default_alt_svc_persist,
@@ -312,8 +317,7 @@ pub const Config = struct {
         if (self.tls.client_auth_required and !self.tls.enabled) return error.ClientAuthRequiresTls;
         if (self.tls.enabled) {
             if (self.tls.client_auth_required and self.enable_http3) {
-                std.log.warn("tls: client_auth=require 暂不支持 HTTP/3，请关闭 enable_http3", .{});
-                return error.ClientAuthRequiresHttp3Off;
+                std.log.info("tls: client_auth=require 同时作用于 HTTP/3（QUIC 客户端证书认证）", .{});
             }
             if (self.tls.cert_file.len == 0 or self.tls.key_file.len == 0) {
                 std.log.warn(
@@ -433,6 +437,14 @@ pub const Config = struct {
         if (self.max_header_bytes < 256 or self.max_header_bytes > 1024 * 1024) {
             std.log.warn("config: max_header_bytes={d} out of range [256, 1048576]", .{self.max_header_bytes});
             return error.InvalidMaxHeaderBytes;
+        }
+
+        // 运行期压缩区间：上限不得小于下限（上限在运行时另行钳制到每线程输出缓冲）。
+        if (self.static_runtime_compress_max_bytes < self.static_runtime_compress_min_bytes) {
+            std.log.warn("config: static_runtime_compress_max_bytes={d} < min_bytes={d}", .{
+                self.static_runtime_compress_max_bytes, self.static_runtime_compress_min_bytes,
+            });
+            return error.InvalidRuntimeCompressRange;
         }
 
         // QUIC 传输参数与 zlquic QuicConfig.validate 的边界保持一致。

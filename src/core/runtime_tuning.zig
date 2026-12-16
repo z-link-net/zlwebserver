@@ -14,6 +14,7 @@ const ctx_mod = @import("../pipeline/context.zig");
 const parser_gen = @import("../protocol/http1/parser_gen.zig");
 const router_gen = @import("../router/router_gen.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const runtime_compress = @import("../handler/runtime_compress.zig");
 const worker_wait = @import("worker_wait.zig");
 const log_level = @import("log_level.zig");
 
@@ -37,6 +38,11 @@ pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Confi
 
     // 静态响应 Cache-Control：头部缓存按 max-age 参与命中判断。
     server_ctx.setStaticCacheMaxAgeSecs(cfg.static_max_age_secs);
+
+    // 运行期静态压缩：上限钳制到每线程输出缓冲容量，避免请求侧再判一次。
+    server_ctx.runtime_compress_enabled = cfg.static_runtime_compress;
+    server_ctx.runtime_compress_min_bytes = cfg.static_runtime_compress_min_bytes;
+    server_ctx.runtime_compress_max_bytes = @min(cfg.static_runtime_compress_max_bytes, runtime_compress.scratch_capacity);
 
     // H2 流上限对新连接生效；头字段/头块与 H3 头条目上限对后续请求立即生效。
     const h2_cap: u16 = @intCast(ctx_mod.h2_max_streams);

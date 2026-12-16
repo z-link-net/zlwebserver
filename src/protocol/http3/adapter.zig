@@ -22,6 +22,7 @@ const std = @import("std");
 const config_types = @import("../../core/config_types.zig");
 const server_context = @import("../../core/server_context.zig");
 const http_types = @import("../../core/http_types.zig");
+const h3_proxy_hook = @import("../../core/h3_proxy_hook.zig");
 const router_gen = @import("../../router/router_gen.zig");
 // HTTP/3 帧与 QPACK 编解码经 zlcore QUIC facade 访问（不再直接依赖 zlquic）。
 const zlquic = @import("zlcore").quic;
@@ -59,7 +60,29 @@ pub fn setAltSvcPort(port: u16) void {
     setAltSvcPortFor(&server_context.global, port);
 }
 
+/// 帧内文本错误响应（业务层拒绝 CONNECT/:protocol 时同步返回）。
+fn respondPlain(h3_resp: *http3_server.Response, status: u16, body: []const u8) void {
+    h3_resp.status = status;
+    h3_resp.body = body;
+    g_default_resp_headers[0] = .{ .name = "content-type", .value = "text/plain" };
+    h3_resp.headers = g_default_resp_headers[0..1];
+}
+
 pub const Http3Adapter = struct {
+    /// RFC 9220 隧道流事件入口（由引擎经 dispatcher.tunnel 回调）：
+    /// 转发给当前 worker 线程的线程本地宿主钩子。
+    pub fn onTunnelData(_: ?*anyopaque, conn_cid: []const u8, stream_id: i64, data: []const u8) void {
+        if (h3_proxy_hook.active()) |host| host.tunnel_data(host.worker, conn_cid, stream_id, data);
+    }
+
+    pub fn onTunnelEnd(_: ?*anyopaque, conn_cid: []const u8, stream_id: i64) void {
+        if (h3_proxy_hook.active()) |host| host.tunnel_end(host.worker, conn_cid, stream_id);
+    }
+
+    pub fn onTunnelReset(_: ?*anyopaque, conn_cid: []const u8, stream_id: i64) void {
+        if (h3_proxy_hook.active()) |host| host.tunnel_reset(host.worker, conn_cid, stream_id);
+    }
+
     pub fn dispatch(
         ctx: ?*anyopaque,
         h3_req: *const http3_server.Request,
@@ -89,6 +112,10 @@ pub const Http3Adapter = struct {
             g_req_entries[n] = .{ .name = ":authority", .value = h3_req.authority };
             n += 1;
         }
+        if (h3_req.protocol.len > 0) {
+            g_req_entries[n] = .{ .name = ":protocol", .value = h3_req.protocol };
+            n += 1;
+        }
         const req_limit = @min(g_req_entries.len, server_ctx.h3_request_header_limit);
         for (h3_req.headers.items) |hd| {
             if (n >= req_limit) break;
@@ -104,6 +131,10 @@ pub const Http3Adapter = struct {
             .stream_id = 0,
             .headers = .{ .entries = g_req_entries[0..n] },
             .body = h3_req.body,
+            .h3_conn_cid = h3_req.conn_cid,
+            .h3_conn_cid_len = h3_req.conn_cid_len,
+            .h3_stream_id = h3_req.stream_id,
+            .ws = method == .CONNECT,
         };
         g_req_entry_count = n;
 
@@ -128,12 +159,30 @@ pub const Http3Adapter = struct {
             },
         }
 
+        if (method == .CONNECT) {
+            // RFC 9220：仅支持 :protocol=websocket 的扩展 CONNECT；未知协议与传统
+            // CONNECT 直接 501，避免被当作普通请求转发。
+            if (h3_req.protocol.len == 0) {
+                respondPlain(h3_resp, 501, "CONNECT tunneling not supported");
+                return;
+            }
+            if (!std.ascii.eqlIgnoreCase(h3_req.protocol, "websocket")) {
+                respondPlain(h3_resp, 501, "unsupported :protocol");
+                return;
+            }
+        }
+
         // 2. 业务派发：直接调用统一业务路由器（100% 沿用已有的 Router/Handler，零业务重写）
         var unified_resp = http_types.HttpResponse{
             .status = 200,
             .body = &.{},
         };
         router_gen.dispatchUnifiedFor(server_ctx, &unified_req, &unified_resp);
+        if (unified_resp.defer_response) {
+            h3_resp.deferred = true;
+            h3_resp.tunnel = unified_resp.tunnel;
+            return;
+        }
 
         // 3. 响应适配：P0-fix——取 handler 实际产出的响应头；未提供时给出
         //    默认模板头（形状与 zlquic isDefaultHeaders 判定一致，保留快路径）。
@@ -358,6 +407,32 @@ test "adapter: Http3Adapter firewall rejects unknown peer with 403 when configur
     try Http3Adapter.dispatch(null, &h3_req, &h3_resp, std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 403), h3_resp.status);
     try std.testing.expectEqualStrings("forbidden", h3_resp.body);
+}
+
+test "adapter: Http3Adapter rejects plain and unknown CONNECT with 501" {
+    const plain = http3_server.Request{
+        .method = "CONNECT",
+        .path = "/chat",
+        .authority = "proxy.test",
+    };
+    var r1 = http3_server.Response{};
+    try Http3Adapter.dispatch(null, &plain, &r1, std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 501), r1.status);
+    try std.testing.expectEqualStrings("CONNECT tunneling not supported", r1.body);
+    try std.testing.expect(!r1.deferred);
+
+    const unknown = http3_server.Request{
+        .method = "CONNECT",
+        .path = "/chat",
+        .scheme = "https",
+        .authority = "proxy.test",
+        .protocol = "spdy-tunnel",
+    };
+    var r2 = http3_server.Response{};
+    try Http3Adapter.dispatch(null, &unknown, &r2, std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 501), r2.status);
+    try std.testing.expectEqualStrings("unsupported :protocol", r2.body);
+    try std.testing.expect(!r2.deferred);
 }
 
 test "adapter: Http3Adapter per-IP guard rate limits 2nd request from same peer with 429" {

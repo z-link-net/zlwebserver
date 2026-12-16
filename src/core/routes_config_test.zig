@@ -140,7 +140,7 @@ test "config: mTLS require without CA fails validation" {
     try std.testing.expectError(error.ClientCaFileMissing, cfg.validate());
 }
 
-test "config: mTLS require is rejected when HTTP/3 is enabled" {
+test "config: mTLS require is allowed when HTTP/3 is enabled" {
     const tmp: [*:0]const u8 = "zig-test-mtls-h3.toml";
     const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
@@ -162,7 +162,7 @@ test "config: mTLS require is rejected when HTTP/3 is enabled" {
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();
     try cfg.load("zig-test-mtls-h3.toml");
-    try std.testing.expectError(error.ClientAuthRequiresHttp3Off, cfg.validate());
+    try cfg.validate();
 }
 
 test "config: parseUpstreamNode recognises h2 and h2c schemes" {

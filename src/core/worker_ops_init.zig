@@ -28,6 +28,8 @@ const zlcore = @import("zlcore");
 const ctx_mod = @import("../pipeline/context.zig");
 const config = @import("config.zig");
 const build_options = @import("build_options");
+const h2_proxy_mod = @import("h2_proxy.zig");
+const worker_proxy_types_mod = @import("worker_proxy_types.zig");
 const time_util = @import("../utils/time.zig");
 
 /// 服务端签发/解析 Connection ID 的固定长度。
@@ -258,6 +260,13 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                         return err;
                     };
                 }
+                // QUIC/HTTP3 mTLS：把 [tls].client_auth/client_ca_file 应用到默认与站点 provider。
+                if (cfg.tls.client_auth_required) {
+                    wrapper.setClientAuth(true, cfg.tls.client_ca_file) catch |err| {
+                        std.log.err("[WORKER_INIT] Worker {} QUIC mTLS 配置失败: {any}", .{ cpu_id, err });
+                        return err;
+                    };
+                }
 
                 const quic_params = cfg.quic;
                 const quic_cfg = zlcore.quic.config.QuicConfig{
@@ -277,6 +286,11 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                 const dispatcher = zlcore.quic.engine.Http3Dispatcher{
                     .ctx = self.server_ctx,
                     .dispatch_fn = http3_adapter.Http3Adapter.dispatch,
+                    .tunnel = .{
+                        .on_data = http3_adapter.Http3Adapter.onTunnelData,
+                        .on_end = http3_adapter.Http3Adapter.onTunnelEnd,
+                        .on_reset = http3_adapter.Http3Adapter.onTunnelReset,
+                    },
                 };
                 std.log.warn("[WORKER_INIT] Worker {} creating QUIC engine (want={s})...", .{ cpu_id, @tagName(want) });
                 self.quic_engine = zlcore.quic.createEngine(allocator, quic_cfg, want, wrapper.provider(), dispatcher) catch |err| {
@@ -343,6 +357,21 @@ fn initProxyState(comptime Net: type, self: anytype) void {
     // P2：外联槽池复位（ProxySlot 含原子字段，声明处不做数组字面量默认值）
     for (&self.proxy_slots) |*s| s.* = .{};
     self.proxy_pending_count = 0;
+    // H2 流级代理 link 表：allocator.create 不套用字段默认值，必须显式复位，
+    // 否则 h2_link_count 为未初始化值会让主循环直接遍历野指针。
+    self.h2_link_count = 0;
+    self.h2_links = [_]?*h2_proxy_mod.Link{null} ** worker_proxy_types_mod.proxy_slot_capacity;
+    // H3 下游流级代理 link 表与 id 计数（同上显式复位）。
+    self.h3_link_count = 0;
+    self.h3_links = [_]?*@import("h3_proxy.zig").Link{null} ** worker_proxy_types_mod.proxy_slot_capacity;
+    self.next_h3_link_id = 1;
+    self.h3_up_count = 0;
+    self.h3_up_tasks = [_]?*@import("worker_ops_h3_upstream.zig").Task{null} ** worker_proxy_types_mod.proxy_slot_capacity;
+    self.h3_session_count = 0;
+    self.h3_sessions = [_]?*@import("worker_ops_h3_upstream.zig").Session{null} ** @import("worker_ops_h3_upstream.zig").session_capacity;
+    // H2 回源复用连接池：同上，字段默认值不生效，逐个复位（in_use/sess 必须为空）。
+    self.h2_session_count = 0;
+    self.h2_sessions = [_]worker_proxy_types_mod.H2SessionEntry{.{}} ** worker_proxy_types_mod.h2_session_capacity;
     self.proxy_diag_enabled = std.c.getenv("ZWSPROXY_DIAG") != null;
 }
 
@@ -384,6 +413,22 @@ pub fn deinit(comptime Net: type, self: anytype) void {
             if (self.quic_tp_provider) |p| p.destroy();
         }
     }
+    // 释放 H3 上游任务与会话池（先释放会话内的交换，再销毁会话）
+    for (self.h3_up_tasks[0..self.h3_up_count]) |maybe_task| {
+        if (maybe_task) |task| {
+            if (task.exchange) |ex| {
+                if (task.session) |s| s.releaseExchange(ex);
+            }
+            task.out.deinit(task.allocator);
+            task.allocator.destroy(task);
+        }
+    }
+    self.h3_up_count = 0;
+    for (&self.h3_sessions) |*slot| {
+        if (slot.*) |s| s.destroy();
+        slot.* = null;
+    }
+    self.h3_session_count = 0;
     // 遍历释放所有连接的缓冲区池和上下文
     var it = self.conn_map.iterator();
     while (it.next()) |kv| {

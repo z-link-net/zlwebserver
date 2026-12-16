@@ -83,6 +83,14 @@ pub const H2StreamState = struct {
     /// 响应 trailers 的 HPACK 块（body 完全发出后以 trailing HEADERS 发送）。
     trailer_block: std.ArrayListUnmanaged(u8) = .empty,
     has_trailers: bool = false,
+    /// 代理回源意图：H1 请求字节已构造，等待 worker 发起异步建连。
+    proxy_intent: bool = false,
+    /// 待回源的 H1 请求字节（conn_gpa 持有；建连时所有权移交 h2_proxy.Link）。
+    proxy_req: []u8 = &.{},
+    /// RFC 8441 扩展 CONNECT(websocket)：本流是双向隧道而非一次性请求/响应。
+    proxy_ws: bool = false,
+    /// 客户端在 HEADERS 上已 END_STREAM：握手完成后关闭上游（半关闭）。
+    proxy_ws_down_end: bool = false,
 
     pub fn getPath(self: *const H2StreamState) []const u8 {
         return self.path_buf[0..self.path_len];
@@ -106,6 +114,13 @@ pub const H2StreamState = struct {
         self.trailer_block.deinit(allocator);
         self.trailer_block = .empty;
         self.has_trailers = false;
+        if (self.proxy_req.len > 0) {
+            allocator.free(self.proxy_req);
+            self.proxy_req = &.{};
+        }
+        self.proxy_intent = false;
+        self.proxy_ws = false;
+        self.proxy_ws_down_end = false;
         self.pend_borrowed = null;
         self.pend_off = 0;
         self.pend_fin = false;
@@ -349,6 +364,22 @@ pub const RequestContext = struct {
     h2_hdr_end_stream: bool = false,
     /// 连接级 HPACK 解码器（动态表跨请求保持）。惰性分配自 conn_gpa，仅 HTTP/2 连接付出。
     h2_decoder: ?*hpack.Decoder = null,
+    /// 下游 H2：按流槽下标持有的代理 link（*h2_proxy.Link，worker 侧解释，
+    /// pipeline 层只保存不透明指针以避免反向依赖 core 模块）。
+    h2_links: [h2_max_streams]?*anyopaque = [_]?*anyopaque{null} ** h2_max_streams,
+    /// 上游 H1 代理连接：指向所属 H2 流级 link 的弱指针（上游关闭时仅解绑）。
+    h2_link: ?*anyopaque = null,
+    /// H3 下游流级代理的上游连接：指向所属 h3_proxy.Link 的弱指针。
+    h3_link: ?*anyopaque = null,
+    /// H1 下游经 `h3://` 合成上游（无真实上游连接；recv 事件用于探测客户端关闭）。
+    synthetic_upstream: bool = false,
+    /// H1 下游命中 h3:// 上游且为 WebSocket 扩展 CONNECT 隧道：客户端字节需转发给上游任务。
+    synthetic_tunnel: bool = false,
+    /// H2 回源复用连接：会话指针（*client_session.Session，worker 侧解释）。
+    /// 非空表示该上游连接被多条下游流共享，事件按会话分发。
+    h2_sess: ?*anyopaque = null,
+    /// 会话所在的 worker 池槽下标（0xff = 非池化连接）。
+    h2_sess_slot: u8 = 0xff,
 
     // Timeline 采样已完全内化到 trace.zig，RequestContext 不再持有任何 timeline 数据
 
@@ -572,6 +603,8 @@ pub const RequestContext = struct {
         self.proxy_buf = "";
         self.proxy_tries = 0;
         self.proxy_started = false;
+        self.synthetic_upstream = false;
+        self.synthetic_tunnel = false;
         self.keep_alive = true;
         self.upgrade_h2c = false;
         self.trace_begin_emitted = false;

@@ -102,6 +102,15 @@ pub const HttpRequest = struct {
     headers: HeaderView = .{},
     /// 请求体切片
     body: []const u8 = &.{},
+    /// 请求尾随头（trailers）。H2 请求的 trailing HEADERS 经此暴露；
+    /// H1 请求由代理透传原始字节，不经该字段。
+    trailers: []const HeaderEntry = &.{},
+    /// H3 下游连接服务端 CID / 请求流 ID（H3 流级代理异步回写响应用）。
+    h3_conn_cid: [20]u8 = [_]u8{0} ** 20,
+    h3_conn_cid_len: u8 = 0,
+    h3_stream_id: i64 = 0,
+    /// RFC 9220 扩展 CONNECT(:protocol=websocket)：本请求需走 WebSocket 隧道代理。
+    ws: bool = false,
     /// 是否保活
     keep_alive: bool = true,
 
@@ -133,8 +142,14 @@ pub const HttpResponse = struct {
     file_payload: ?FilePayload = null,
     /// body 指向稳定生命周期内存（静态 mmap）：H2 窗口不足时可直接借用，避免整段拷贝
     body_stable: bool = false,
-    /// 响应尾随头（trailers）。H2 以 trailing HEADERS(END_STREAM) 发送；H1 暂不支持。
+    /// 响应尾随头（trailers）。H2/H3 以 trailing HEADERS(END_STREAM) 发送；
+    /// H1 无 HttpResponse 序列化路径（业务响应直接写字节），代理链路的两侧
+    /// trailers 由 h2client / response_parse 各自透传。
     trailers: []const HeaderEntry = &.{},
+    /// H3 流级代理：响应将由 Worker 异步写回，adapter 不立即编码本响应。
+    defer_response: bool = false,
+    /// H3 流级代理：本次异步响应属于 RFC 9220 双向字节隧道。
+    tunnel: bool = false,
 
     pub fn statusText(self: HttpResponse) []const u8 {
         return switch (self.status) {

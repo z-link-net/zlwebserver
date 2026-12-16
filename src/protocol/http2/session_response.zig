@@ -185,6 +185,32 @@ pub fn emitResponseHeadersEx(
     return true;
 }
 
+/// 写调用方已编码好的 HEADERS 块（代理响应头走此路径：头块由上游响应决定，
+/// 可能超过 `emitResponseHeadersEx` 的 1024B 栈上限，因此不做降级，容量不足
+/// 返回 false 交由调用方重试）。
+pub fn writeHeadersBlock(ctx: *ctx_mod.RequestContext, stream_id: u32, block: []const u8, end_stream: bool) bool {
+    if (block.len > c.MAX_FRAME_SIZE) return false;
+    if (ctx.tx_len + 9 + block.len > ctx.tx_buffer.len) return false;
+    const flags: u8 = 0x04 | if (end_stream) @as(u8, 0x01) else @as(u8, 0x00);
+    var hdr: [9]u8 = undefined;
+    writeFrameHeader(hdr[0..9], @intCast(block.len), 0x01, flags, stream_id);
+    appendBytes(ctx, hdr[0..9]);
+    appendBytes(ctx, block);
+    return true;
+}
+
+/// 写调用方已编码好的 trailing HEADERS(END_STREAM|END_HEADERS)（代理响应 trailers）。
+/// 容量/帧上限不足返回 false，调用方保留字节稍后重试。
+pub fn writeTrailersBlock(ctx: *ctx_mod.RequestContext, stream_id: u32, block: []const u8) bool {
+    if (block.len == 0 or block.len > c.MAX_FRAME_SIZE) return false;
+    if (ctx.tx_len + 9 + block.len > ctx.tx_buffer.len) return false;
+    var hdr: [9]u8 = undefined;
+    writeFrameHeader(hdr[0..9], @intCast(block.len), 0x01, 0x05, stream_id);
+    appendBytes(ctx, hdr[0..9]);
+    appendBytes(ctx, block);
+    return true;
+}
+
 // ============================================================================
 // 发送流控
 // ============================================================================
@@ -213,6 +239,30 @@ fn sendableChunk(ctx: *ctx_mod.RequestContext, s: *const ctx_mod.H2StreamState, 
     chunk = @min(chunk, stream_avail);
     chunk = @min(chunk, conn_avail);
     return chunk;
+}
+
+/// 增量写响应体：按窗口/容量逐帧写出，不置 END_STREAM。
+/// 返回真正成帧的字节数；余量由调用方保留以做背压（代理流专用）。
+pub fn streamData(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, data: []const u8) usize {
+    var off: usize = 0;
+    while (off < data.len) {
+        const chunk = sendableChunk(ctx, s, data.len - off);
+        if (chunk == 0) break;
+        writeDataFrame(ctx, s.stream_id, data[off .. off + chunk], false);
+        s.tx_window -= @intCast(chunk);
+        ctx.h2_conn_tx_window -= @intCast(chunk);
+        off += chunk;
+    }
+    return off;
+}
+
+/// 结束响应流：发空 DATA(END_STREAM) 并回收槽位。
+/// tx 容量不足返回 false（调用方保留槽位，下轮重试）。
+pub fn endStream(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState) bool {
+    if (ctx.tx_len + 9 > ctx.tx_buffer.len) return false;
+    writeDataFrame(ctx, s.stream_id, "", true);
+    stream.releaseStream(ctx, s);
+    return true;
 }
 
 fn validTrailerValue(v: []const u8) bool {
@@ -387,4 +437,73 @@ test "session_response: data frame cap honours peer MAX_FRAME_SIZE up to RFC lim
     try std.testing.expectEqual(c.MAX_FRAME_SIZE_LIMIT, dataFrameCap(0xFFFFFFFF));
     // 非法小值保守保留（发送更小帧仍合法）。
     try std.testing.expectEqual(@as(usize, 1024), dataFrameCap(1024));
+}
+
+test "session_response: writeHeadersBlock refuses overflow instead of dropping frames" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [16]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 3, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+
+    // 头块放得下：END_HEADERS 置位，END_STREAM 按参数决定。
+    try std.testing.expect(writeHeadersBlock(&ctx, 1, "abc", false));
+    try std.testing.expectEqual(@as(u8, 0x04), ctx.tx_buffer[4]);
+    try std.testing.expect(writeHeadersBlock(&ctx, 3, "de", true));
+    try std.testing.expectEqual(@as(u8, 0x05), ctx.tx_buffer[16]);
+
+    // 剩余容量不足：返回 false 且 tx_len 不变（不静默丢帧）。
+    const before = ctx.tx_len;
+    var big: [64]u8 = undefined;
+    try std.testing.expect(!writeHeadersBlock(&ctx, 5, big[0..], false));
+    try std.testing.expectEqual(before, ctx.tx_len);
+    // 超过单帧上限：同样拒绝。
+    ctx.tx_len = 0;
+    var huge: [c.MAX_FRAME_SIZE + 1]u8 = undefined;
+    try std.testing.expect(!writeHeadersBlock(&ctx, 7, huge[0..], false));
+}
+
+test "session_response: streamData writes partial window-limited frames without END_STREAM" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [16]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 4, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+    var s = ctx_mod.H2StreamState{ .active = true, .stream_id = 1, .tx_window = 10 };
+    defer s.reset(std.testing.allocator);
+
+    const data = "0123456789ABCDEF";
+    const written = streamData(&ctx, &s, data);
+    // 流窗口 10、tx 缓冲 64（首帧 9 字节头）→ 只剩 55；窗口先耗尽。
+    try std.testing.expectEqual(@as(usize, 10), written);
+    try std.testing.expectEqual(@as(i64, 0), s.tx_window);
+    try std.testing.expectEqual(@as(usize, 19), ctx.tx_len);
+    try std.testing.expectEqual(@as(u8, 0x00), ctx.tx_buffer[4]); // 无 END_STREAM
+    try std.testing.expect(s.active);
+
+    // 窗口耗尽后返回 0，余量由调用方保留。
+    try std.testing.expectEqual(@as(usize, 0), streamData(&ctx, &s, data));
+    try std.testing.expectEqual(@as(usize, 19), ctx.tx_len);
+}
+
+test "session_response: endStream emits empty DATA with END_STREAM and releases slot" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx: [16]u8 = undefined;
+    var tx: [16]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 5, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+    var s = ctx_mod.H2StreamState{ .active = true, .stream_id = 9, .tx_window = 10 };
+    defer s.reset(std.testing.allocator);
+
+    try std.testing.expect(endStream(&ctx, &s));
+    try std.testing.expectEqual(@as(usize, 9), ctx.tx_len);
+    try std.testing.expectEqual(@as(u8, 0x01), ctx.tx_buffer[4]);
+    try std.testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, ctx.tx_buffer[5..9], .big));
+    try std.testing.expect(!s.active);
+
+    // tx 容量不足时拒绝并保留槽位。
+    var s2 = ctx_mod.H2StreamState{ .active = true, .stream_id = 11, .tx_window = 10 };
+    defer s2.reset(std.testing.allocator);
+    try std.testing.expect(!endStream(&ctx, &s2));
+    try std.testing.expect(s2.active);
 }

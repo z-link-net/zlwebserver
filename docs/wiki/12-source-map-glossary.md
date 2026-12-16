@@ -49,7 +49,12 @@
 | [http_error.zig](../../src/core/http_error.zig) | 140 | 统一 H1 错误响应构造（403/404/411/413/429/500/502，含截断降级） |
 | [config_test.zig](../../src/core/config_test.zig) | 534 | 配置解析/校验/死配置告警测试（自 config.zig 拆出） |
 | [worker_ops_accept.zig](../../src/core/worker_ops_accept.zig) | 367 | accept 操作群（Phase1/2 外提；self 采用 anytype） |
-| [worker_ops_proxy.zig](../../src/core/worker_ops_proxy.zig) | 297 | 代理建桥/502/diag 转储操作群 |
+| [worker_ops_proxy.zig](../../src/core/worker_ops_proxy.zig) | 1013 | 代理建桥/502/diag 转储操作群；H2 流级代理建连/事件/推进（`startH2ProxyConnect`/`serviceH2Proxy`） |
+| [h2_proxy.zig](../../src/core/h2_proxy.zig) | 553 | H2 下游代理 Link：H1 响应解析成帧、窗口/容量背压、502/504/413 收尾；`clearLinkSlot` 维护 h2_links 弱指针不变式 |
+| [client_session.zig](../../src/protocol/http2/client_session.zig) | 1004 | H2 回源多流会话（连接复用）：共享 HPACK、每流 H1↔H2 翻译、按流/连接窗口归还、trailers、RST/GOAWAY |
+| [proxy_request.zig](../../src/handler/proxy_request.zig) | 153 | H2 请求 → H1 请求字节（伪头还原、逐跳头剥离、重算 Content-Length） |
+| [response_parse.zig](../../src/protocol/http1/response_parse.zig) | 524 | 上游 H1 响应增量解析（CL/chunked/until-close，走私与截断拒绝） |
+| [response_write.zig](../../src/protocol/http1/response_write.zig) | 191 | H1 响应序列化：有 trailers 时强制 chunked 并输出尾块，HEAD 保持 GET 等价 framing，头名/值 CRLF 注入校验 |
 | [worker_ops_send.zig](../../src/core/worker_ops_send.zig) | 269 | 发送/flush/完成操作群（含 logComplete 接线） |
 | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | 378 | 初始化/NUMA/env 超时注入/readStatsErased（引擎构造经 zlcore.quic.createEngine） |
 | [worker_ops_udp.zig](../../src/core/worker_ops_udp.zig) | 232 | UDP/QUIC 入站批处理与出站排空（路由决策已外提，符号 re-export） |
@@ -100,8 +105,8 @@
 | [http2/session.zig](../../src/protocol/http2/session.zig) | 166 | 前导码、帧循环、缓冲紧凑与对外 API re-export（帧处理/流控/流槽位已外提） |
 | [http2/session_constants.zig](../../src/protocol/http2/session_constants.zig) | 53 | 前导码、帧上限、流控阈值、错误码与 SETTINGS 帧常量 |
 | [http2/session_stream.zig](../../src/protocol/http2/session_stream.zig) | 37 | 流槽位查找、打开/复用与回收 |
-| [http2/session_response.zig](../../src/protocol/http2/session_response.zig) | 185 | 帧写出、HPACK 状态码、发送/接收窗口与滞留响应体冲刷 |
-| [http2/session_frames.zig](../../src/protocol/http2/session_frames.zig) | 389 | HEADERS 解码派发与 SETTINGS/PING/DATA/WINDOW_UPDATE/RST_STREAM 处理 |
+| [http2/session_response.zig](../../src/protocol/http2/session_response.zig) | 509 | 帧写出、HPACK 状态码、发送/接收窗口、滞留响应体冲刷与增量写帧（`writeHeadersBlock`/`streamData`/`endStream`） |
+| [http2/session_frames.zig](../../src/protocol/http2/session_frames.zig) | 579 | HEADERS 解码派发（命中代理前缀转流级回源）与 SETTINGS/PING/DATA/WINDOW_UPDATE/RST_STREAM 处理 |
 | [http2/session_test.zig](../../src/protocol/http2/session_test.zig) | 632 | HTTP/2 会话 17 个集成测试与帧构造辅助（自 session.zig 外迁） |
 | [tls/tls_engine.zig](../../src/protocol/tls/tls_engine.zig) | 235 | TlsEngine 门面：状态结构/64 分片/生命周期访问器（握手与记录层已外提，方法签名不变） |
 | [tls/tls_engine_handshake.zig](../../src/protocol/tls/tls_engine_handshake.zig) | 211 | TLS 1.3 握手状态机：setup 凭据、ClientHello、Client Finished、KeyUpdate |

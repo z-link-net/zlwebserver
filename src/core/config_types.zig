@@ -134,6 +134,13 @@ pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host
         const port_str = it.next() orelse "443";
         const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 443;
         return .{ .proto = .tcp, .host = host, .port = port, .tls = true, .h2 = true };
+    } else if (std.mem.startsWith(u8, val, "h3://")) {
+        const rest = val["h3://".len..];
+        var it = std.mem.splitScalar(u8, rest, ':');
+        const host = it.next() orelse "";
+        const port_str = it.next() orelse "443";
+        const port = std.fmt.parseUnsigned(u16, port_str, 10) catch 443;
+        return .{ .proto = .h3, .host = host, .port = port, .tls = false, .h2 = false };
     } else if (std.mem.startsWith(u8, val, "h2c://") or std.mem.startsWith(u8, val, "grpc://")) {
         const scheme_len: usize = if (std.mem.startsWith(u8, val, "h2c://")) "h2c://".len else "grpc://".len;
         const rest = val[scheme_len..];
@@ -172,6 +179,9 @@ pub const default_quic_port = port_defaults.default_quic_port;
 pub const default_alt_svc_max_age_secs = port_defaults.default_alt_svc_max_age_secs;
 pub const default_alt_svc_persist = port_defaults.default_alt_svc_persist;
 pub const default_static_max_age_secs = port_defaults.default_static_max_age_secs;
+/// 运行期静态资源压缩的默认开关与大小区间（关闭；区间 1 KiB ~ 256 KiB）。
+pub const default_runtime_compress_min_bytes = port_defaults.default_runtime_compress_min_bytes;
+pub const default_runtime_compress_max_bytes = port_defaults.default_runtime_compress_max_bytes;
 pub const default_max_header_bytes = port_defaults.default_max_header_bytes;
 pub const default_max_body_bytes = port_defaults.default_max_body_bytes;
 pub const max_quic_tx_payload = port_defaults.max_quic_tx_payload;
@@ -194,6 +204,10 @@ pub const TlsConfig = struct {
     client_auth_required: bool = false,
     /// 客户端证书 CA 文件（PEM/DER）；mTLS 必填
     client_ca_file: []const u8 = "",
+    /// TLS 1.3 0-RTT 早期数据开关（默认关闭；依赖会话票据与 PSK 恢复）
+    enable_0rtt: bool = false,
+    /// 单张票据允许的 0-RTT 早期数据上限（字节）
+    max_early_data: u32 = 16384, // allow-hardcoded: 0-RTT 默认早期数据上限
 };
 
 /// 性能调优参数配置 (可由 zlwebserver.toml [tuning] 灵活调优，改配置重启即生效)

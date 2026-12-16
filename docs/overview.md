@@ -104,10 +104,10 @@ node = "127.0.0.1:9000"
 
 ## 6. 已知限制
 
-- 反向代理默认关闭，代理桥下游仅支持 H1（H2/H3 请求仍返回 `502`）；H1 下游可回源到 H1、TLS H1、TLS H2（`h2://`/`grpcs://`）与明文 H2（`h2c://`/`grpc://`），每条上游连接仅服务一个请求。
+- 反向代理默认关闭；H1/H2/H3 下游均支持回源 H1、TLS H1、TLS H2（`h2://`/`grpcs://`）、明文 H2（`h2c://`/`grpc://`）与 `h3://` QUIC 上游（`h3://` 仅 IPv4，worker 内按节点复用 QUIC 会话；H2/H2C 回源支持会话池与建连合并；H1/H2 非 `h3://` 回源仍为每请求一条连接）。
 - 未内置鉴权 / 访问控制层。
-- WebSocket 通过代理桥字节透传；端到端 `wscat` 验证仍归双机联调。
-- gRPC 上游可经 H2/H2C 回源到达，但端到端 gRPC（H2 下游）仍为设计性搁置。
+- WebSocket：H1 `Upgrade: websocket`、H2 RFC 8441 扩展 CONNECT 与 H3 RFC 9220 扩展 CONNECT 均可经代理隧道双向透传，回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（H3 下游隧道仅 native QUIC 引擎；`h3://` 隧道复用 worker 级 QUIC 会话池）；本地回环链式验证通过，端到端 `wscat`/双机验证仍归联调。
+- gRPC：H2 下游 → H2C/TLS H2 上游已打通（请求/响应 trailers 透传，回源连接复用已支持）；其余形态与双机验证归联调。
 - `radix_router` 已接入 `[[routes]]` 动态路由；过滤插件与 `task_pool` 仍为未接线脚手架。
 - 内置 TLS 证书为 `TEST-ONLY-INSECURE`，生产必须替换。
 

@@ -38,15 +38,18 @@ pub const SERVER_SETTINGS = blk: {
         // ============================================================================
         // 帧头 (9 bytes)
         // ============================================================================
-        0x00, 0x00, 0x0C, // length = 12 (2 settings × 6 bytes)
+        0x00, 0x00, 0x12, // length = 18 (3 settings × 6 bytes)
         0x04, // type = SETTINGS
         0x00, // flags = 0
         0x00, 0x00, 0x00, 0x00, // stream_id = 0
         // ============================================================================
-        // 载荷：2 个 settings × 6 字节
+        // 载荷：3 个 settings × 6 字节
         // ============================================================================
         0x00, 0x03, 0x00, 0x00, 0x00, 0x00, // id=3 MAX_CONCURRENT_STREAMS（value 下方 comptime 填充）
         0x00, 0x04, 0x00, 0x00, 0xFF, 0xFF, // id=4 INITIAL_WINDOW_SIZE = 65535
+        // RFC 8441 §3：允许对端使用扩展 CONNECT（:protocol）建立隧道。必须在收到
+        // 扩展 CONNECT 之前通告，否则对端不能使用该能力。
+        0x00, 0x08, 0x00, 0x00, 0x00, 0x01, // id=8 SETTINGS_ENABLE_CONNECT_PROTOCOL = 1
     };
     const v: u32 = @intCast(ctx_mod.h2_max_streams);
     s[11] = @intCast((v >> 24) & 0xFF);

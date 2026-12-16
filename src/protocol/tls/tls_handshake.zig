@@ -9,10 +9,15 @@ pub const AlpnProtocol = core.AlpnProtocol;
 pub const HandshakeState = core.HandshakeState;
 pub const ContentType = core.ContentType;
 pub const HandshakeKeys = core.HandshakeKeys;
+pub const PskOffer = core.PskOffer;
+pub const PskLookupFn = core.PskLookupFn;
 pub const processClientHello = core.processClientHello;
 pub const buildServerHelloResponse = core.buildServerHelloResponse;
 pub const buildServerHelloResponseWithChain = core.buildServerHelloResponseWithChain;
 pub const verifyClientFinished = core.verifyClientFinished;
+/// 会话票据：派生恢复 PSK 与构造 NewSessionTicket 记录。
+pub const deriveResumptionPsk = core.deriveResumptionPsk;
+pub const buildNewSessionTicketRecord = core.buildNewSessionTicketRecord;
 /// 消费完整 KeyUpdate 后推进服务端接收密钥。
 pub const updateApplicationRx = core.updateApplicationRx;
 /// 完整发送 KeyUpdate 后推进服务端发送密钥。

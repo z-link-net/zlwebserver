@@ -31,6 +31,21 @@ pub fn decrypt(engine: *TlsEngine, conn_id: u64, raw_input: []const u8, plaintex
     }
 
     var total_read: usize = 0;
+    // 0-RTT：先交付握手期间已解出的早期明文，再处理后续应用记录。
+    if (conn.early_plain.items.len > 0) {
+        const n = @min(conn.early_plain.items.len, plaintext_out.len);
+        if (n == 0) return 0;
+        @memcpy(plaintext_out[0..n], conn.early_plain.items[0..n]);
+        const rest = conn.early_plain.items.len - n;
+        if (rest > 0) {
+            std.mem.copyForwards(u8, conn.early_plain.items[0..rest], conn.early_plain.items[n..]);
+            conn.early_plain.items.len = rest;
+        } else {
+            conn.early_plain.clearRetainingCapacity();
+        }
+        total_read = n;
+        if (total_read == plaintext_out.len) return total_read;
+    }
 
     // 独立 scratch 先认证/分类；输出暂满时仍可处理 KeyUpdate，但不消费应用 record。
     var scratch: [16384]u8 = undefined;

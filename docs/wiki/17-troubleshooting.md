@@ -71,7 +71,7 @@ cat /var/run/zlwebserver/metrics | head
 | 突发全 502 | `Proxy: connect 槽池已满(N)，fail-closed` | 并发外联超 `proxy_slot_capacity`（64）；降低并发或扩容 |
 | 502 且日志提示负载 | `Proxy: 请求负载缺失或超限 (len=…)` | 请求体超 `max_buffered_request`（131072B）→ fail-closed |
 | 502 但上游正常 | 启动日志 `Proxy: 后端缺少 connectAsync` | 当前后端无异步建连能力（不可用 `user-direct` 跑代理），换 `user`/`posix` |
-| 部分节点持续 502 | `Proxy: upstream x:y marked unhealthy (fail_count=n)` | 健康检查判死；查该上游 TCP 探测（间隔 5s，失败次数由 `[proxy].unhealthy_after` 控制，默认 3） |
+| 部分节点持续 502 | `Proxy: upstream x:y marked unhealthy (fail_count=n)` | 健康检查判死；查该上游探测（TCP/UDP/UDS 走同步 connect，`h3://` 走 HTTP/3 `HEAD /` 探活；间隔 5s，失败次数由 `[proxy].unhealthy_after` 控制，默认 3） |
 | 单个请求卡住后 502 | `Proxy: 连接节点 idx=… 超时，宣告放弃` | 上游握手超 `connect_timeout_ms`（默认 3000ms） |
 | 桥接态请求挂起 | `Proxy: 连接节点 idx=… 超时`、`handleConnectedCompletion failed` | 非阻塞 connect 就绪探测依赖 `poll(POLLOUT)`；posix 后端需 `rearm` 正常 |
 | 想确认桥是否真的双向通 | `ZWSPROXY_DIAG=1` 输出 + proc `metrics` 的 rx/tx 增长 | 桥接流量不经过 HTTP 管线，只有字节计数 |

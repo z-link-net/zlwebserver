@@ -52,7 +52,7 @@ pub const Flag = struct {
     pub const priority: u8 = 0x20;
 };
 
-const BodyMode = enum { none, length, chunked };
+const BodyMode = enum { none, length, chunked, tunnel };
 const ChunkPhase = enum { size, data, crlf, trailers, done };
 
 pub const Client = struct {
@@ -105,6 +105,11 @@ pub const Client = struct {
     resp_content_length: ?usize = null,
     resp_body_written: usize = 0,
     error_state: bool = false,
+    /// RFC 8441：H1 下游 Upgrade: websocket 经 H2/H2C 上游扩展 CONNECT 隧道回源。
+    ws: bool = false,
+    ws_established: bool = false,
+    ws_key_buf: [64]u8 = undefined,
+    ws_key_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, scheme: []const u8, default_authority: []const u8) !Client {
         var self = Client{
@@ -193,10 +198,16 @@ pub const Client = struct {
 
         var names: [64][]const u8 = undefined;
         var values: [64][]const u8 = undefined;
+        // H1 头名大小写不敏感，H2 要求全小写（RFC 9113 §8.2.1）；在此统一小写化，
+        // 避免下游 H1 请求的 `Content-Length`/`Accept-Encoding` 触发上游协议错误。
+        var name_buf: [64][64]u8 = undefined;
         var count: usize = 0;
         var authority: []const u8 = "";
         var content_length: ?usize = null;
         var chunked = false;
+        var want_ws = false;
+        var ws_version_seen = false;
+        var ws_key_slice: []const u8 = "";
         while (lines.next()) |line| {
             if (line.len == 0) continue;
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
@@ -206,14 +217,25 @@ pub const Client = struct {
                 authority = value;
                 continue;
             }
+            if (std.ascii.eqlIgnoreCase(name, "upgrade") and std.ascii.eqlIgnoreCase(value, "websocket")) {
+                want_ws = true;
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
+                ws_key_slice = value;
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(name, "sec-websocket-version")) ws_version_seen = true;
             if (std.ascii.eqlIgnoreCase(name, "content-length")) {
                 content_length = std.fmt.parseUnsigned(usize, value, 10) catch null;
             } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
                 chunked = std.mem.indexOf(u8, value, "chunked") != null;
             }
             if (isHopHeader(name)) continue;
-            if (count < names.len) {
-                names[count] = name;
+            if (!validHeaderName(name) or !validHeaderValue(value)) continue;
+            if (count < names.len and name.len <= name_buf[0].len) {
+                for (name, 0..) |ch, i| name_buf[count][i] = std.ascii.toLower(ch);
+                names[count] = name_buf[count][0..name.len];
                 values[count] = value;
                 count += 1;
             }
@@ -226,6 +248,35 @@ pub const Client = struct {
                 authority = target[scheme_end..slash];
             }
             target = if (slash < target.len) target[slash..] else "/";
+        }
+
+        if (want_ws) {
+            if (!std.mem.eql(u8, method, "GET") or target.len == 0 or target[0] != '/' or authority.len == 0) {
+                return error.MalformedRequest;
+            }
+            if (ws_key_slice.len > 0 and ws_key_slice.len <= self.ws_key_buf.len) {
+                @memcpy(self.ws_key_buf[0..ws_key_slice.len], ws_key_slice);
+                self.ws_key_len = ws_key_slice.len;
+            }
+            var ws_block: std.ArrayListUnmanaged(u8) = .empty;
+            defer ws_block.deinit(self.allocator);
+            try enc.appendFieldList(&ws_block, self.allocator, ":method", "CONNECT");
+            try enc.appendFieldList(&ws_block, self.allocator, ":protocol", "websocket");
+            try enc.appendFieldList(&ws_block, self.allocator, ":scheme", self.scheme);
+            try enc.appendFieldList(&ws_block, self.allocator, ":path", target);
+            try enc.appendFieldList(&ws_block, self.allocator, ":authority", authority);
+            for (0..count) |i| {
+                try enc.appendFieldList(&ws_block, self.allocator, names[i], values[i]);
+            }
+            if (!ws_version_seen) {
+                try enc.appendFieldList(&ws_block, self.allocator, "sec-websocket-version", "13");
+            }
+            try writeHeaderBlock(&self.out, self.allocator, 1, ws_block.items, false, self.peer_max_frame_size);
+            self.ws = true;
+            self.body_mode = .tunnel;
+            self.req_remaining = 0;
+            self.req_sent_end = false;
+            return;
         }
 
         var fields: [64]enc.Field = undefined;
@@ -257,6 +308,9 @@ pub const Client = struct {
             .chunked => {
                 try self.chunk_buf.appendSlice(self.allocator, data);
                 try self.pumpChunked();
+            },
+            .tunnel => {
+                try self.queueData(data, false);
             },
         }
     }
@@ -583,8 +637,17 @@ pub const Client = struct {
                     status = std.fmt.parseUnsigned(u16, h.value, 10) catch 502;
                 }
             }
-            if (status >= 100 and status < 200) return; // 跳过信息性响应
+            if (status >= 100 and status < 200 and !(self.ws and status == 101)) return; // 跳过信息性响应
+            if (self.ws and (status == 200 or status == 101)) {
+                try self.beginWsResponse(headers[0..n]);
+                if (end_stream) try self.finishResponse();
+                return;
+            }
             try self.beginResponse(status, headers[0..n]);
+            if (end_stream) try self.finishResponse();
+            return;
+        }
+        if (self.ws_established) {
             if (end_stream) try self.finishResponse();
             return;
         }
@@ -657,6 +720,39 @@ pub const Client = struct {
         self.resp_head_sent = true;
     }
 
+    /// RFC 8441 隧道建立：上游 200/101 转为 H1 下游期望的 101 握手响应，
+    /// 按原下游 Sec-WebSocket-Key 重算 Sec-WebSocket-Accept，并回带子协议。
+    fn beginWsResponse(self: *Client, headers: []const hpack.HeaderField) !void {
+        var accept_buf: [32]u8 = undefined;
+        var accept_len: usize = 0;
+        if (self.ws_key_len > 0) {
+            const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            var h = std.crypto.hash.Sha1.init(.{});
+            h.update(self.ws_key_buf[0..self.ws_key_len]);
+            h.update(guid);
+            var digest: [20]u8 = undefined;
+            h.final(&digest);
+            const encoded = std.base64.standard.Encoder.encode(&accept_buf, &digest);
+            accept_len = encoded.len;
+        }
+        try self.response.appendSlice(self.allocator, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
+        if (accept_len > 0) {
+            try self.response.appendSlice(self.allocator, "Sec-WebSocket-Accept: ");
+            try self.response.appendSlice(self.allocator, accept_buf[0..accept_len]);
+            try self.response.appendSlice(self.allocator, "\r\n");
+        }
+        for (headers) |h| {
+            if (!std.ascii.eqlIgnoreCase(h.name, "sec-websocket-protocol")) continue;
+            if (!validHeaderValue(h.value)) continue;
+            try appendHeaderLine(&self.response, self.allocator, "sec-websocket-protocol", h.value);
+        }
+        try self.response.appendSlice(self.allocator, "\r\n");
+        self.resp_head_sent = true;
+        self.resp_chunked = false;
+        self.resp_no_body = false;
+        self.ws_established = true;
+    }
+
     fn onResponseData(self: *Client, data: []const u8) !void {
         if (!self.resp_head_sent) {
             self.error_state = true;
@@ -664,6 +760,11 @@ pub const Client = struct {
             return;
         }
         if (self.resp_no_body or data.len == 0) return;
+        if (self.ws_established) {
+            try self.response.appendSlice(self.allocator, data);
+            self.resp_body_written += data.len;
+            return;
+        }
         if (self.resp_chunked) {
             var size_buf: [20]u8 = undefined;
             const size = std.fmt.bufPrint(&size_buf, "{x}\r\n", .{data.len}) catch return error.OutOfMemory;
@@ -687,6 +788,10 @@ pub const Client = struct {
         if (self.resp_ended) return;
         if (!self.resp_head_sent) {
             try self.emitBadGateway();
+            return;
+        }
+        if (self.ws_established) {
+            self.resp_ended = true;
             return;
         }
         if (self.resp_chunked and !self.resp_no_body) {
@@ -717,7 +822,7 @@ pub const Client = struct {
     }
 };
 
-fn writeFrame(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, ftype: u8, flags: u8, sid: u32, payload: []const u8) !void {
+pub fn writeFrame(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, ftype: u8, flags: u8, sid: u32, payload: []const u8) !void {
     if (payload.len > 0xFFFFFF) return error.FrameTooLarge;
     var head: [9]u8 = undefined;
     head[0] = @intCast((payload.len >> 16) & 0xFF);
@@ -730,7 +835,7 @@ fn writeFrame(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, ft
     try out.appendSlice(allocator, payload);
 }
 
-fn writeHeaderBlock(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, sid: u32, block: []const u8, end_stream: bool, max_frame: usize) !void {
+pub fn writeHeaderBlock(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, sid: u32, block: []const u8, end_stream: bool, max_frame: usize) !void {
     var off: usize = 0;
     var first = true;
     while (off < block.len or first) {
@@ -745,7 +850,7 @@ fn writeHeaderBlock(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocat
     }
 }
 
-fn validHeaderName(name: []const u8) bool {
+pub fn validHeaderName(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |ch| {
         if (ch <= 0x20 or ch >= 0x7f) return false;
@@ -757,14 +862,14 @@ fn validHeaderName(name: []const u8) bool {
     return true;
 }
 
-fn validHeaderValue(value: []const u8) bool {
+pub fn validHeaderValue(value: []const u8) bool {
     for (value) |ch| {
         if (ch == 0 or ch == '\r' or ch == '\n') return false;
     }
     return true;
 }
 
-fn appendHeaderLine(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, name: []const u8, value: []const u8) !void {
+pub fn appendHeaderLine(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, name: []const u8, value: []const u8) !void {
     if (!validHeaderName(name) or !validHeaderValue(value)) return error.InvalidResponseHeader;
     try out.appendSlice(allocator, name);
     try out.appendSlice(allocator, ": ");
@@ -772,7 +877,7 @@ fn appendHeaderLine(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocat
     try out.appendSlice(allocator, "\r\n");
 }
 
-fn isHopHeader(name: []const u8) bool {
+pub fn isHopHeader(name: []const u8) bool {
     const hop = [_][]const u8{
         "connection",          "keep-alive",        "proxy-connection", "proxy-authenticate",
         "proxy-authorization", "transfer-encoding", "upgrade",          "te",
@@ -784,7 +889,7 @@ fn isHopHeader(name: []const u8) bool {
     return false;
 }
 
-fn reasonPhrase(status: u16) []const u8 {
+pub fn reasonPhrase(status: u16) []const u8 {
     return switch (status) {
         200 => "OK",
         201 => "Created",

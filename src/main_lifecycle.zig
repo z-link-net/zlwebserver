@@ -423,5 +423,10 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
     // 线程 detach 运行，退出前最后一轮探测由进程回收，不阻断优雅关闭）
     health_mod.requestStop();
 
+    // 先停后台维护/指标线程：它每轮经 readStatsErased 读取 Worker 指针，
+    // 若与 shutdownWorkers 内的 w.deinit() 并发即为 UAF（干净 SIGTERM 可复现
+    // 段错误）。join 后 timer_thread 置空，defer 里的同调用是幂等 no-op。
+    stopTimerThread(&instance.ctx);
+
     shutdownWorkers(Net, allocator, handles, cpu_count);
 }

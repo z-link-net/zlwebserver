@@ -8,7 +8,7 @@
 
 | 入口 | 默认 | 开关 | 说明 |
 |------|------|------|------|
-| HTTP/1.1 + HTTP/2 | `:8080` | `port` / `ZLWEBSERVER_PORT` | 明文；H2 仅 prior knowledge（无 h2c Upgrade） |
+| HTTP/1.1 + HTTP/2 | `:8080` | `port` / `ZLWEBSERVER_PORT` | 明文；H2 支持 prior knowledge 与 h2c Upgrade（无请求体 + `HTTP2-Settings`） |
 | HTTPS（TLS 1.3，ALPN h2/http1.1） | `:8443` | `[tls].enabled` + `port` + `cert_file/key_file` | 实际出示配置证书；未配置或不可读时启动被 `validate()` 阻断，见 [20](20-security-hardening.md) §3 |
 | HTTP/3（QUIC） | `:9443`（仓库 toml） | 编译期 `-Dhttp3` | 由 zlquic 承载；端口仅用于 Alt-Svc 通告 |
 | Alt-Svc 通告 | `h3=":<quic_port>"; ma=86400; persist=1` | `quic_port` | 只注入在路由模板响应上（见 §3） |
@@ -20,11 +20,14 @@
 | 1 | 精确 `/` | 200 `Hello Final` | H1 / H2 / H3 |
 | 1 | 精确 `/api/status` | 200 `UP-AND-OK` | H1 / H2 / H3 |
 | 1 | 精确 `/echo` | 200 回显请求体（空则 `echo`） | H1 / H2 / H3 |
-| 2 | `[proxy].path_prefix`（默认 `/api`）**且按 `/` 段边界命中** | H1：异步建桥转发；H2/H3：同步 **502** | H1 完整；H2/H3 仅 502 |
-| 3 | 静态根下存在的文件 | 200 文件内容 | H1：`StaticHandler` 流式；H2/H3：`getFileData` 整块 |
-| 4 | 其余 | 404 | H1 / H2 / H3 |
+| 1 | 精确 `/api/trailers` | 200 `trailers-ok` + 响应 trailers（H1 chunked 尾块 / H2 trailing HEADERS） | H1 / H2 / H3 |
+| 2 | `[[routes]]` 动态路由（radix，`:name` 段参数） | 配置的静态状态/正文 | H1 / H2 / H3 |
+| 2 | `[[redirects]]` 前缀重定向 | 3xx + `Location` | H1 / H2 / H3 |
+| 3 | `[proxy].path_prefix`（默认 `/api`）或 `[[sites]].proxy_prefix` **且按 `/` 段边界命中** | H1：异步字节桥（支持 H1/TLS H1/H2/H2C 上游）；H2：流级异步回源（支持 H1/TLS H1/H2C/TLS H2 上游 + `h3://` QUIC 上游，前者会话池 + 建连合并）；H3：流级异步回源（H1/TLS H1/H2C/TLS H2 + `h3://`，响应流式写回并转发 trailers）；H1：代理桥 + `h3://` 非阻塞 H3 任务（合成响应分块写出） | H1 / H2 / H3 均完整（H3 下游上游侧无会话池；`h3://` 仅 IPv4、worker 内会话池按节点复用 QUIC 连接） |
+| 4 | 静态根下存在的文件 | 200 文件内容（条件请求 304、单段 Range 206/416、压缩协商） | H1：`StaticHandler` 流式；H2/H3：`getFileData` 整块 |
+| 5 | 其余 | 404 | H1 / H2 / H3 |
 
-段边界规则：`/api/users` 命中 `/api` 前缀；`/apifile` **不命中**（防前缀劫持）。
+段边界规则：`/api/users` 命中 `/api` 前缀；`/apifile` **不命中**（防前缀劫持）。优先顺序：精确路由 → 动态路由 → 重定向 → 代理 → 静态 → 404。
 
 ## 3. 逐接口响应契约（HTTP/1.1 精确字节）
 
@@ -61,29 +64,61 @@ Connection: keep-alive | close
 
 body 为空时回 `echo`（4 字节）。`Connection` 由请求决定。H1 下 body 超过 tx 缓冲（约 4KB）时，头部留在 `tx_buffer`、body 经 `tx_file_data` 分片发送，不再返回 413 或静默丢弃；请求体上限仍受 `max_body_bytes`（默认 1MB）约束。
 
-### 3.4 静态文件（路由未命中且文件存在）
+### 3.4 `GET /api/trailers`（响应 trailers 样例）
+
+H1（`curl --http1.1 --raw -D-`，chunked 尾块是 trailers 的唯一合法 H1 表达）：
 
 ```http
 HTTP/1.1 200 OK
-Content-Type: text/html | text/css | application/javascript | application/octet-stream
-Content-Length: <size>
-ETag: "<mtime_hex>-<size_hex>"
-Cache-Control: public, max-age=3600
-Connection: keep-alive | close
+content-type: text/plain
+Transfer-Encoding: chunked
+Connection: keep-alive
 
-<文件内容>
+b
+trailers-ok
+0
+x-checksum: abc123
+x-duration-ms: 42
+
 ```
 
-- **不带 `Alt-Svc`**（与路由模板不同，客户端不会从静态响应获知 H3 端口）。
-- MIME 仅识别 `.html` / `.css` / `.js`，其余全为 `application/octet-stream`。
-- 无 `Last-Modified`，**不支持条件请求（不会返回 304）**；`ETag` 仅作标识。
+H2/H3 走 trailing HEADERS(END_STREAM)：`HEADERS(:status 200)` → `DATA("trailers-ok")` → `HEADERS(x-checksum, x-duration-ms)`。实现见 [response_write.zig](../../src/protocol/http1/response_write.zig)：`trailers` 非空即强制 chunked，HEAD 只回头部但 framing 与 GET 等价，头名/头值经 CRLF 注入校验。
 
-### 3.5 404 两种形态
+### 3.5 静态文件（路由未命中且文件存在）
+
+```http
+HTTP/1.1 200 OK
+Date: <HTTP-date>
+Server: zlwebserver
+ETag: "<mtime>-<size>"
+Last-Modified: <HTTP-date>
+Cache-Control: public, max-age=<static_cache_max_age_secs>
+Accept-Ranges: bytes
+Content-Type: <按扩展名>
+Content-Length: <size 或 Range 区间长度>
+[Content-Encoding: gzip | br | zstd]
+[Content-Range: bytes <start>-<end>/<total>]
+Vary: Accept-Encoding
+[[[headers]] 注入头]
+Connection: keep-alive | close
+
+<文件内容（HEAD/304 为空，416 为空体）>
+```
+
+- **Alt-Svc**：H1 静态响应不带；H2/H3 统一静态路径（`fillStaticHeaders`）带 `alt-svc`，并带相同实体头（date/server/etag/last-modified/cache-control/accept-ranges/vary）。
+- MIME 覆盖 `.html/.htm/.css/.js/.mjs/.json/.map/.xml/.txt/.svg/.png/.jpg/.jpeg/.gif/.webp/.ico/.woff/.woff2/.ttf/.wasm/.pdf/.mp4` 等，未知回落 `application/octet-stream`。
+- **条件请求 / Range**（三协议一致）：`If-None-Match` 优先，其次 `If-Modified-Since` → **304**；单段 `Range: bytes=` → **206**（带 `Content-Range`）或 **416**（`Content-Range: bytes */<size>`，空体）。仅静态资源支持。
+- **压缩**：按 `Accept-Encoding` 优先发送已有预压缩 sidecar（`.gz/.br/.zst`）；`static_runtime_compress=true` 时 sidecar 未命中可现场编码 br/zstd/gzip（同时接受多种时优先 br→zstd→gzip，大小区间/MIME 白名单、跳过 Range、每线程 4 槽 LRU 缓存按编码分别缓存）；br/zstd 依赖运行期动态库，缺失时自动跳过；`Content-Length` 与 `ETag` 按所选表示计算。
+- **方法语义**：静态命中时非 GET/HEAD → **405** + `Allow`；`OPTIONS`（含 `OPTIONS *`）→ `Allow`（静态 OPTIONS 为 204）。
+- 静态根下文件不存在 → 404；静态根为空或路径畸形时走旧式 404 模板（带 Alt-Svc）。
+
+### 3.5.1 404 形态
 
 | 场景 | 响应 | 带 Alt-Svc |
 |------|------|-----------|
-| 静态根已启用、文件不存在 | `HTTP/1.1 404 Not Found` + `Content-Length: 0` | ❌ |
-| 静态根为空 / 路径畸形（空或非 `/` 开头） | `HTTP/1.1 404 Not Found` + `Content-Length: 0` + `Alt-Svc: …` | ✅ |
+| H1 静态根已启用、文件不存在 | `HTTP/1.1 404 Not Found` + `Content-Length: 0` | ❌ |
+| H1 静态根为空 / 路径畸形（空或非 `/` 开头） | `HTTP/1.1 404 Not Found` + `Content-Length: 0` + `Alt-Svc: …` | ✅ |
+| H2/H3 未命中静态文件 | `404` + body `Not Found`（默认模板头含 alt-svc） | ✅ |
 
 ### 3.6 安全与错误响应
 
@@ -95,7 +130,7 @@ Connection: keep-alive | close
 | 411 | `HTTP/1.1 411 Length Required` / `Content-Length: 0` / `Connection: close` | 出现非 chunked 或重复 `Transfer-Encoding`（精确 chunked 已支持） |
 | 417 | `HTTP/1.1 417 Expectation Failed` / `Content-Length: 0` / `Connection: close` | `Expect` 值不是 `100-continue` |
 | 400 | `HTTP/1.1 400 Bad Request` / `Content-Length: 0` / `Connection: close` | 其他解析错误：obs-fold 折行头、多 `Content-Length` 值不一致、TE+CL 并存、重复/非法 `Host`、非法字段名、绝对 URI 目标、方法/路径含控制字符 |
-| 502 | `HTTP/1.1 502 Bad Gateway` / `Content-Type: text/plain` / `Content-Length: 11` / `Connection: close` / body `Bad Gateway` | 代理全节点失败、连接超时、请求缓存超限、H2/H3 命中代理前缀 |
+| 502 | `HTTP/1.1 502 Bad Gateway` / `Content-Type: text/plain` / `Content-Length: 11` / `Connection: close` / body `Bad Gateway` | 代理全节点失败、连接超时、请求缓存超限、H3 上游响应/入队失败 |
 
 H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forbidden` / 429 `rate limited`），无 `Connection` 头概念。
 
@@ -103,16 +138,22 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 
 | 码 | 是否会出现 | 说明 |
 |----|-----------|------|
+| 101 | ✅ | h2c Upgrade 切换、代理透传上游 WebSocket 101 |
 | 200 | ✅ | 路由 / 静态命中 |
+| 204 | ✅ | 静态 `OPTIONS` |
+| 206 | ✅ | 静态单段 Range |
+| 304 | ✅ | 静态条件请求 |
 | 400 | ✅ | 其他解析失败（obs-fold / CL 冲突 / TE+CL / 非法字符）；H2 协议错误不降级为 400，而是 RST/GOAWAY |
-| 411 | ✅ | 非 chunked / 重复 `Transfer-Encoding`；精确 chunked 正常解析 |
 | 403 | ✅ | 防火墙（需 posix 后端或 H3 透传身份） |
 | 404 | ✅ | 未命中 |
+| 405 | ✅ | 静态非 GET/HEAD |
+| 411 | ✅ | 非 chunked / 重复 `Transfer-Encoding`；精确 chunked 正常解析 |
 | 413 | ✅ | 超限 |
+| 416 | ✅ | 静态 Range 越界 |
 | 417 | ✅ | 未知 `Expect`（仅支持 `100-continue`） |
 | 429 | ✅ | 限流 |
-| 502 | ✅ | 代理失败 / H2·H3 代理前缀 |
-| 500 / 503 / 304 / 101（主动） | ❌ | 代码中无生成路径；101 仅在代理透传上游响应时出现 |
+| 502 | ✅ | 代理失败（含 H3 上游失败） |
+| 500 / 503 | ❌ | 代码中无生成路径 |
 
 ## 5. 请求约束（实测）
 
@@ -123,7 +164,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 | 请求体定界 | `Content-Length` 与精确 `chunked` | 非 chunked/重复 TE → **411**；TE+CL 并存 → 400 |
 | 头折行 | 禁止（obs-fold） | 400 |
 | 多 `Content-Length` 不一致 | 禁止 | 400 |
-| 方法 | **任意方法均按 path 路由** | `HEAD /` 会返回 body；`CONNECT` 无隧道；无 405 |
+| 方法 | 精确路由/动态路由按 path 路由；静态资源实现 405/OPTIONS 语义 | `HEAD` 三协议只回头部（保留 `Content-Length`）；`CONNECT` 无隧道（authority-form 400） |
 | 版本 | 不校验请求行版本 | 响应恒 `HTTP/1.1` |
 | Keep-Alive | `Connection: close` 关闭（大小写不敏感） | `keepalive.max_requests` 达上限后关闭 |
 | Pipelining | 顺序处理 | 无并行 |
@@ -132,21 +173,22 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 
 | 维度 | HTTP/1.1 | HTTP/2 | HTTP/3 |
 |------|----------|--------|--------|
-| 路由 | 3 精确 + 代理 + 静态 | 3 精确 + 代理(502) + 静态(整块) | 同 H2 |
+| 路由 | 精确 + 动态 + 重定向 + 代理 + 静态 | 同左 | 同左（代理仍回 502） |
 | 静态大文件 | `StaticHandler` 零拷贝流式 | `getFileData` 整块进响应体 | 同 H2 |
-| 代理 | 异步建桥，完整转发 | 同步 502 | 同步 502 |
+| 代理 | 异步字节桥，支持 H1/TLS H1/H2/H2C 上游 | 流级异步回源，支持 H1/TLS H1/H2C/TLS H2 上游（会话池 + 建连合并） | 同步 502 |
 | 安全拒绝 | 明文 403/429 + 关连接 | 帧内 403/429 | 帧内 403/429 |
-| `Alt-Svc` | 路由模板带；静态响应不带 | 不注入 | handler 未给头时由 adapter 默认模板注入 |
-| `ETag`/`Cache-Control` | 静态响应带 | 不经过 `StaticHandler`，**无此二头** | 同 H2 |
+| `Alt-Svc` | 路由模板带；静态响应不带 | 统一静态路径带；handler 未给头时默认模板含 alt-svc | handler 未给头时由 adapter 默认模板注入；静态头带 alt-svc |
+| `ETag`/`Last-Modified`/`Cache-Control`/`304`/`Range` | 静态响应带 | 静态响应带（同语义） | 静态响应带（同语义） |
 | 并发流 | 1 请求/连接（KA 复用） | 16（`h2_max_streams`） | `max_concurrent_streams`（默认 16384） |
 
 ## 7. 与客户端/CDN 的兼容性提醒
 
-1. **无 `Date` / `Server` / `Vary` 头**：依赖这些头的缓存层需自行补齐。
-2. **无 304**：静态资源每次返回全量 body（`Cache-Control: max-age=3600` 仍可让客户端本地缓存）。
-3. **HEAD 与 GET 返回相同 body**：部分客户端/探针会读到 body，需注意。
-4. **静态响应无 `Alt-Svc`**：H3 发现依赖先访问路由路径。
-5. **H2/H3 不支持反向代理**：网关型用法必须走 H1（或前置 L7 代理）。
+1. **内置精确路由（`/`、`/api/status`、`/echo`）为手写模板**，不带 `Date`/`Server`/`Vary`/`ETag`/`Last-Modified`；静态响应带全套实体头。
+2. **304 / Range 仅限静态资源**：达 304 的静态请求无 body；代理与内置路由无 Range 语义。
+3. **HEAD 三协议均只回头部**：`Content-Length`（或 trailers 时的 chunked framing）与 GET 等价，但无 body。
+4. **H1 静态响应不带 `Alt-Svc`**；H2/H3 静态响应与 H1 路由模板带 `Alt-Svc`，H3 发现可先访问路由路径。
+5. **代理能力**：H1/H2/H3 下游均已支持反向代理（支持 H1/TLS H1/H2C/TLS H2 上游，以及 `h3://` QUIC 上游，仅 IPv4、响应流式回源（支持 >1 MiB 与响应 trailers）、worker 内按节点复用 QUIC 会话）；H3 下游为每流一条上游连接、响应流式写回（有界待发缓冲背压，支持 >1 MiB 与响应 trailers），并支持 RFC 9220 扩展 CONNECT WebSocket 隧道（仅 native QUIC 引擎；H1/H2/H3 下游均可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游，`h3://` 隧道复用 worker 级 QUIC 会话池）。
+6. **压缩**：静态 sidecar（`.gz/.br/.zst`）三协议一致；`static_runtime_compress` 开启后 sidecar 未命中可现场编码 br/zstd/gzip（优先 br→zstd→gzip，含每线程 LRU 缓存；br/zstd 依赖运行期动态库，缺失时自动跳过）。
 
 ## 8. 验证命令
 
@@ -155,9 +197,14 @@ curl -s  localhost:8080/                      # Hello Final
 curl -si localhost:8080/ | grep -i alt-svc    # h3=":9443"
 curl -s  localhost:8080/api/status            # UP-AND-OK
 curl -s -d ping localhost:8080/echo           # ping
-curl -si localhost:8080/style.css             # 200 + ETag + Cache-Control，无 Alt-Svc
-curl -si localhost:8080/missing.zzz           # 404，无 Alt-Svc
-curl -sI localhost:8080/                      # HEAD 仍带 body 长度
+curl -si localhost:8080/style.css             # 200 + ETag/Last-Modified/Date/Server/Vary，无 Alt-Svc
+curl -si -H 'Range: bytes=0-3' localhost:8080/style.css   # 206 + Content-Range
+curl -si -H 'If-None-Match: "<etag>"' localhost:8080/style.css # 304
+curl -si -H 'Accept-Encoding: gzip' localhost:8080/style.css  # 命中 sidecar 或运行期 gzip
+curl -s --compressed -H 'Accept-Encoding: br' localhost:8080/style.css   # 运行期 br
+curl -s --compressed -H 'Accept-Encoding: zstd' localhost:8080/style.css # 运行期 zstd
+curl -si localhost:8080/missing.zzz           # 404
+curl -sI localhost:8080/                      # HEAD 只回头部，Content-Length 与 GET 一致
 curl --http2-prior-knowledge -s localhost:8080/echo -d x
 ```
 

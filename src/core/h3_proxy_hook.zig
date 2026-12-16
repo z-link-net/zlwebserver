@@ -1,0 +1,49 @@
+//! HTTP/3 下游代理线程本地钩子。
+// ============================================================================
+// zlquic 的 H3 dispatcher 同步调用业务层；当下游 H3 请求命中代理前缀时，
+// adapter/router 通过本钩子把请求交给当前 Worker 线程异步建连/回源，并把响应
+// 标记 deferred，稍后由 Worker 调引擎 http3Respond 分片写回 H3 响应字节（末片带 fin）。
+// ============================================================================
+const std = @import("std");
+const http_types = @import("http_types.zig");
+const server_context = @import("server_context.zig");
+
+/// 交给 Worker 的 H3 代理意图（切片在同步回调期间有效，Worker 立即拷贝）。
+pub const ProxyIntent = struct {
+    conn_cid: [20]u8,
+    conn_cid_len: u8,
+    stream_id: i64,
+    method: []const u8,
+    path: []const u8,
+    authority: []const u8,
+    headers: []const http_types.HeaderEntry,
+    body: []const u8,
+    trailers: []const http_types.HeaderEntry,
+    /// RFC 9220 扩展 CONNECT(:protocol=websocket) 双向隧道意图。
+    ws: bool = false,
+};
+
+/// 当前 worker 线程的宿主描述；enqueue 返回 false 表示拒绝（同步回 502）。
+/// 隧道事件（on_data/on_end/on_reset）由引擎在收到下游 QUIC 流数据/END/RESET 时回调。
+pub const Host = struct {
+    server_ctx: *server_context.ServerContext,
+    worker: *anyopaque,
+    enqueue: *const fn (worker: *anyopaque, intent: ProxyIntent) bool,
+    tunnel_data: *const fn (worker: *anyopaque, conn_cid: []const u8, stream_id: i64, data: []const u8) void,
+    tunnel_end: *const fn (worker: *anyopaque, conn_cid: []const u8, stream_id: i64) void,
+    tunnel_reset: *const fn (worker: *anyopaque, conn_cid: []const u8, stream_id: i64) void,
+};
+
+threadlocal var g_host: ?Host = null;
+
+pub fn install(host: Host) void {
+    g_host = host;
+}
+
+pub fn clear() void {
+    g_host = null;
+}
+
+pub fn active() ?Host {
+    return g_host;
+}

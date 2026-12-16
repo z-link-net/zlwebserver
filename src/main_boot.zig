@@ -401,6 +401,7 @@ pub fn initTlsEngine(allocator: std.mem.Allocator, cfg: *const config.Config, se
         const ocsp_path: ?[]const u8 = if (cfg.tls.ocsp_file.len > 0) cfg.tls.ocsp_file else null;
         try eng.setup(cfg.tls.cert_file, cfg.tls.key_file, ocsp_path, cfg.tls.port, cfg.tls.cipher_suite);
         try eng.setClientAuth(cfg.tls.client_auth_required, cfg.tls.client_ca_file);
+        eng.setEarlyData(cfg.tls.enable_0rtt, cfg.tls.max_early_data);
         var site_specs: [server_context.max_sites]tls_engine_mod.SiteCertSpec = undefined;
         var site_count: usize = 0;
         for (cfg.sites.items) |site| {

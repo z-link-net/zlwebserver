@@ -395,6 +395,129 @@ test "static_conn: unified path negotiates gzip sidecar (H2/H3)" {
     try std.testing.expectEqualStrings("6", headerValue(res.headers, "content-length").?);
 }
 
+/// 用 std 解压器校验 gzip 实体，断言与原文一致。
+fn expectGunzip(plain: []const u8, encoded: []const u8) !void {
+    var reader: std.Io.Reader = .fixed(encoded);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var d = std.compress.flate.Decompress.init(&reader, .gzip, &window);
+    var out: [8192]u8 = undefined;
+    const n = try d.reader.readSliceShort(&out);
+    try std.testing.expectEqualStrings(plain, out[0..n]);
+}
+
+test "static_conn: runtime gzip compresses sidecar-less asset (H1)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "console.log('runtime gzip');\n" ** 64;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rt.js", .data = payload });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.runtime_compress_enabled = true;
+    sc.runtime_compress_min_bytes = 1;
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    var rx_buf: [64]u8 = undefined;
+    var tx_buf: [4096]u8 = undefined;
+    var ctx = makeCtx(sc, &arena, rx_buf[0..], tx_buf[0..]);
+    defer ctx.deinit();
+    ctx.path = "/rt.js";
+    ctx.accept_encoding = "gzip, deflate";
+
+    StaticHandler.handle(&ctx, root);
+    try std.testing.expect(headerHas(&ctx, "Content-Encoding: gzip"));
+    try std.testing.expect(headerHas(&ctx, "Vary: Accept-Encoding"));
+    const split = std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "\r\n\r\n").?;
+    const body = if (ctx.tx_file_data.len != 0) ctx.tx_file_data[ctx.tx_file_off..] else ctx.tx_buffer[split + 4 .. ctx.tx_len];
+    try std.testing.expect(body.len < payload.len);
+    try expectGunzip(payload, body);
+}
+
+test "static_conn: runtime compression skipped when client accepts no supported coding (H1)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "console.log('runtime gzip');\n" ** 64;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rt2.js", .data = payload });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.runtime_compress_enabled = true;
+    sc.runtime_compress_min_bytes = 1;
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    var rx_buf: [64]u8 = undefined;
+    var tx_buf: [4096]u8 = undefined;
+    var ctx = makeCtx(sc, &arena, rx_buf[0..], tx_buf[0..]);
+    defer ctx.deinit();
+    ctx.path = "/rt2.js";
+    ctx.accept_encoding = "deflate";
+
+    StaticHandler.handle(&ctx, root);
+    try std.testing.expect(!headerHas(&ctx, "Content-Encoding:"));
+    const split = std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "\r\n\r\n").?;
+    const body = if (ctx.tx_file_data.len != 0) ctx.tx_file_data[ctx.tx_file_off..] else ctx.tx_buffer[split + 4 .. ctx.tx_len];
+    try std.testing.expectEqualStrings(payload, body);
+}
+
+test "static_conn: unified path runtime gzip marks body not stable (H2/H3)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "body { color: #333; }\n" ** 96;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rt.css", .data = payload });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.setStaticRoot(root);
+    sc.runtime_compress_enabled = true;
+    sc.runtime_compress_min_bytes = 1;
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    const entries = [_]http_types.HeaderEntry{.{ .name = "accept-encoding", .value = "gzip" }};
+    var req = http_types.HttpRequest{
+        .method = .GET,
+        .uri = "/rt.css",
+        .version = .http2,
+        .headers = .{ .entries = &entries },
+    };
+    var res = http_types.HttpResponse{};
+    router_gen.dispatchUnifiedFor(sc, &req, &res);
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expect(!res.body_stable);
+    try std.testing.expectEqualStrings("gzip", headerValue(res.headers, "content-encoding").?);
+    try std.testing.expect(res.body.len < payload.len);
+    try expectGunzip(payload, res.body);
+
+    // 304 走同一套编码协商：压缩表示的 ETag 与 identity 不同，不应误命中。
+    const meta = StaticHandler.getFileMetaFor(sc, root, "/rt.css").?;
+    var etag_buf: [64]u8 = undefined;
+    const etag = static_meta.makeEtag(meta.mtime, meta.size, &etag_buf);
+    const cond = [_]http_types.HeaderEntry{
+        .{ .name = "accept-encoding", .value = "gzip" },
+        .{ .name = "if-none-match", .value = etag },
+    };
+    req.headers = .{ .entries = &cond };
+    var res_if = http_types.HttpResponse{};
+    router_gen.dispatchUnifiedFor(sc, &req, &res_if);
+    try std.testing.expectEqual(@as(u16, 200), res_if.status);
+}
+
 test "static_conn: unified path serves configured redirect with location" {
     const a = std.testing.allocator;
     const sc = try a.create(server_context.ServerContext);

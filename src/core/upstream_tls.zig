@@ -13,7 +13,7 @@ const ctx_mod = @import("../pipeline/context.zig");
 const h2client = @import("../protocol/http2/client.zig");
 const tls_async = @import("zlcore").impl.tls_client_async;
 
-const Mode = enum { tls_h1, tls_h2, plain_h2 };
+const Mode = enum { tls_h1, tls_h2, plain_h2, tls_h2_session };
 
 /// 回源 mTLS 凭据所有者：证书凭据 + Certificate 消息体 + 绑定签名回调的 ClientAuth。
 /// 由启动期构建并持有至进程退出；`auth.sign_ctx` 与 `cert_chain` 均指向本结构内稳定存储。
@@ -108,6 +108,38 @@ pub fn attach(
     ctx.upstream_tls_deinit = deinitHandle;
 }
 
+/// 池化 H2 会话的 TLS 传输层：ALPN 只协商 h2，应用层字节由调用方（H2 会话）
+/// 自己成帧，本 Handle 只负责加解密与收发缓冲（handle.h2 为空）。
+pub fn attachSession(
+    allocator: std.mem.Allocator,
+    ctx: *ctx_mod.RequestContext,
+    host: []const u8,
+    initial: []const u8,
+    verify_tls: bool,
+    ca_file: []const u8,
+    trust: ?*const tls_async.TrustStore,
+    client_auth: ?tls_async.ClientAuth,
+) !void {
+    const handle = try allocator.create(Handle);
+    errdefer allocator.destroy(handle);
+    handle.* = .{ .allocator = allocator, .mode = .tls_h2_session };
+    errdefer handle.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    handle.tls = try tls_async.Client.init(allocator, io, .{
+        .server_name = host,
+        .alpn = "h2",
+        .ca_file = if (ca_file.len > 0) ca_file else null,
+        .verify_tls = verify_tls,
+        .trust = trust,
+        .client_auth = client_auth,
+    });
+    // 必须真正协商到 h2：回落到 http/1.1 会让后续帧被上游误判。
+    handle.tls.?.tls.require_alpn = true;
+    try handle.tls.?.start(host, initial);
+    ctx.upstream_tls = handle;
+    ctx.upstream_tls_deinit = deinitHandle;
+}
+
 fn deinitHandle(raw: ?*anyopaque, _: std.mem.Allocator) void {
     const handle: *Handle = @ptrCast(@alignCast(raw orelse return));
     const allocator = handle.allocator;
@@ -188,6 +220,14 @@ pub fn consumePlaintext(ctx: *ctx_mod.RequestContext, n: usize) void {
     handle.tls.?.consumePlaintext(n);
 }
 
+/// H2/H2C 上游的 WS 隧道是否已结束（上游 END_STREAM 或连接错误），
+/// 用于把上游关闭传播为 H1 下游连接的关闭。
+pub fn wsTunnelEnded(ctx: *ctx_mod.RequestContext) bool {
+    const handle = handleFor(ctx) orelse return false;
+    const c = if (handle.h2) |*v| v else return false;
+    return c.ws and c.ws_established and c.isFinished();
+}
+
 test "upstream_tls: wrapper handshake, request encryption, response decryption" {
     const testing = std.testing;
     const handshake = @import("zlcore").impl.tls_handshake;
@@ -205,7 +245,7 @@ test "upstream_tls: wrapper handshake, request encryption, response decryption" 
     defer ctx.deinit();
 
     const request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    try attach(testing.allocator, &ctx, "localhost", request, false, "", null, true, false);
+    try attach(testing.allocator, &ctx, "localhost", request, false, "", null, null, true, false);
     const ch = output(&ctx);
     try testing.expect(ch.len > 5 and ch[0] == 0x16);
 
@@ -260,7 +300,7 @@ test "upstream_tls: plain h2c upstream translates both directions" {
     };
     defer ctx.deinit();
 
-    try attach(testing.allocator, &ctx, "plain.test", "GET /h2 HTTP/1.1\r\nHost: plain.test\r\n\r\n", false, "", null, false, true);
+    try attach(testing.allocator, &ctx, "plain.test", "GET /h2 HTTP/1.1\r\nHost: plain.test\r\n\r\n", false, "", null, null, false, true);
     const out = output(&ctx);
     try testing.expect(std.mem.startsWith(u8, out, h2client.PREFACE));
     try testing.expect(std.mem.indexOf(u8, out, "\x00\x00\x00\x04") != null);

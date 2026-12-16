@@ -9,6 +9,7 @@
 // - 支持 Keep-Alive 和 Connection: close 两种响应头部
 // - 自动生成 ETag（基于 mtime 和 size）和 Cache-Control 头部
 // - MIME 类型自动识别（html/css/js/octet-stream）
+// - 预压缩 sidecar 协商与运行期 br/zstd/gzip 兜底（runtime_compress.zig）
 // - 404/500 错误响应
 //
 // 工作流程：
@@ -26,6 +27,7 @@ const server_context = @import("../core/server_context.zig");
 const static_meta = @import("static_meta.zig");
 const static_fs = @import("static_fs.zig");
 const response_headers = @import("response_headers.zig");
+const runtime_compress = @import("runtime_compress.zig");
 const build_options = @import("build_options");
 
 /// 小文件内联到 tx 缓冲的阈值（-Dstatic-inline-max-bytes）：命中时头部与正文
@@ -132,10 +134,13 @@ pub const StaticHandler = struct {
         if (cache_mod.cacheFor(ctx.server_ctx)) |cache| {
             if (cache.getOrLoadFromFd(target_file, safe_fd, opened.stx)) |cf| {
                 // 头部的 MIME 依据原始请求路径，正文来自所选编码变体。
-                sendResponse(ctx, clean_path, cf.data, cf.size, cf.mtime, variant.coding);
+                const body = maybeCompress(ctx, clean_path, cf.data[0..cf.size], cf.mtime, variant.coding);
+                const compressed = body.data.ptr != cf.data.ptr;
+                sendResponse(ctx, clean_path, body.data, body.data.len, cf.mtime, body.coding);
                 // 明文 h1 大文件：保留已按 openat+O_NOFOLLOW 验证的 fd，发送阶段用
                 // sendfile(2) 代替 mmap 拷贝；fd 由 ctx 在响应完成/重置时关闭。
-                if (ctx.isPosix() and !ctx.is_tls and ctx.tx_file_data.len > 0) {
+                // 运行期压缩后正文在 arena 中，与文件偏移无对应关系，必须走普通 send。
+                if (!compressed and ctx.isPosix() and !ctx.is_tls and ctx.tx_file_data.len > 0) {
                     ctx.tx_file_fd = safe_fd;
                     fd_owned = false;
                 }
@@ -170,7 +175,25 @@ pub const StaticHandler = struct {
             read_len += @intCast(n);
         }
         const st_mtime: i128 = @as(i128, opened.stx.mtime.sec) * std.time.ns_per_s + opened.stx.mtime.nsec;
-        sendResponse(ctx, clean_path, data[0..read_len], read_len, st_mtime, variant.coding);
+        const body = maybeCompress(ctx, clean_path, data[0..read_len], st_mtime, variant.coding);
+        sendResponse(ctx, clean_path, body.data, body.data.len, st_mtime, body.coding);
+    }
+
+    /// 运行期压缩（sidecar 未命中时的兜底）。
+    /// 返回实体与内容编码：压缩命中时实体改写为 arena 中的压缩字节，长度同时
+    /// 参与 Content-Length 与 ETag（故压缩表示与 identity 表示的 ETag 不同）。
+    const Body = struct { data: []const u8, coding: []const u8 };
+
+    fn maybeCompress(ctx: *ctx_mod.RequestContext, path: []const u8, data: []const u8, mtime: i128, coding_in: []const u8) Body {
+        if (coding_in.len != 0) return .{ .data = data, .coding = coding_in };
+        const got = runtime_compress.encodeOwned(ctx.arena.allocator(), ctx.server_ctx, .{
+            .accept_encoding = ctx.accept_encoding,
+            .mime = getMimeType(path),
+            .size = data.len,
+            .has_range = ctx.range.len != 0,
+            .key = .{ .ptr = @intFromPtr(data.ptr), .size = data.len, .mtime = mtime },
+        }, data) orelse return .{ .data = data, .coding = coding_in };
+        return .{ .data = got.data, .coding = got.coding };
     }
 
     /// 获取静态文件内容（用于统一路由如 HTTP/2、HTTP/3 分发）。

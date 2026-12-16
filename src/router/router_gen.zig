@@ -2,8 +2,10 @@
 const std = @import("std");
 const config_types = @import("../core/config_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
+const h1_response = @import("../protocol/http1/response_write.zig");
 const static_mod = @import("../handler/static.zig");
 const static_meta = @import("../handler/static_meta.zig");
+const runtime_compress = @import("../handler/runtime_compress.zig");
 const redirects_mod = @import("../handler/redirects.zig");
 const response_headers = @import("../handler/response_headers.zig");
 const rewrites_mod = @import("../handler/rewrites.zig");
@@ -14,6 +16,7 @@ const h2c_upgrade = @import("../protocol/http2/upgrade.zig");
 const proxy_mod = @import("../handler/proxy.zig");
 const http_error = @import("../core/http_error.zig");
 const server_context = @import("../core/server_context.zig");
+const h3_proxy_hook = @import("../core/h3_proxy_hook.zig");
 
 /// C 层 Comptime 特化：Wyhash 编译期静态路由匹配
 /// 所有路由 hash 在编译期计算，运行时仅一次 switch 跳转
@@ -31,6 +34,7 @@ const route_table = [_]RouteEntry{
     .{ .hash = std.hash.Wyhash.hash(0, "/"), .handler = &indexHandler },
     .{ .hash = std.hash.Wyhash.hash(0, "/api/status"), .handler = &statusHandler },
     .{ .hash = std.hash.Wyhash.hash(0, "/echo"), .handler = &echoHandler },
+    .{ .hash = std.hash.Wyhash.hash(0, "/api/trailers"), .handler = &trailersHandler },
 };
 
 /// 编译期静态路由匹配函数（保留向后兼容）
@@ -40,6 +44,7 @@ pub fn matchRoute(comptime path: []const u8) HandlerFn {
         std.hash.Wyhash.hash(0, "/") => &indexHandler,
         std.hash.Wyhash.hash(0, "/api/status") => &statusHandler,
         std.hash.Wyhash.hash(0, "/echo") => &echoHandler,
+        std.hash.Wyhash.hash(0, "/api/trailers") => &trailersHandler,
         else => &notFoundHandler,
     };
 }
@@ -107,6 +112,27 @@ fn echoHandler(ctx: *ctx_mod.RequestContext) void {
     ctx.tx_len = head.len;
     ctx.tx_file_data = body_str;
     ctx.tx_file_off = 0;
+}
+
+/// "/api/trailers" 的尾随头示例字段（H1 chunked trailer 段 / H2 trailing HEADERS）。
+const demo_trailers = [_]http_types.HeaderEntry{
+    .{ .name = "x-checksum", .value = "abc123" },
+    .{ .name = "x-duration-ms", .value = "42" },
+};
+
+const demo_trailer_headers = [_]http_types.HeaderEntry{
+    .{ .name = "content-type", .value = "text/plain" },
+};
+
+/// "/api/trailers"：演示业务响应 trailers 的生产路径（H1 走 chunked 尾块）。
+fn trailersHandler(ctx: *ctx_mod.RequestContext) void {
+    const res = http_types.HttpResponse{
+        .status = 200,
+        .headers = &demo_trailer_headers,
+        .body = "trailers-ok",
+        .trailers = &demo_trailers,
+    };
+    if (!h1_response.write(ctx, &res)) writeServerError(ctx);
 }
 
 /// 404 未找到处理器（接线点）：优先回退到静态文件服务。
@@ -237,6 +263,37 @@ test "router_gen: matchRouteByPath dispatches api status" {
     const handler = matchRouteByPath("/api/status");
     handler(&ctx);
     try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "UP-AND-OK") != null);
+}
+
+test "router_gen: /api/trailers emits chunked trailer section on H1" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rx_storage: [64]u8 = undefined;
+    var tx_storage: [256]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 3,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+    };
+    defer ctx.deinit();
+
+    matchRouteByPath("/api/trailers")(&ctx);
+    const wire = ctx.tx_buffer[0..ctx.tx_len];
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Transfer-Encoding: chunked\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "\r\nb\r\ntrailers-ok\r\n0\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "x-checksum: abc123\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, wire, "\r\n\r\n"));
+}
+
+test "router_gen: /api/trailers response carries trailers for H2/H3 unified path" {
+    var req = http_types.HttpRequest{ .method = .GET, .uri = "/api/trailers", .version = .http2 };
+    var res = http_types.HttpResponse{};
+    dispatchUnifiedFor(&server_context.global, &req, &res);
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expectEqualStrings("trailers-ok", res.body);
+    try std.testing.expectEqual(@as(usize, 2), res.trailers.len);
+    try std.testing.expectEqualStrings("x-checksum", res.trailers[0].name);
 }
 
 test "router_gen: matchRouteByPath dispatches echo" {
@@ -374,6 +431,31 @@ pub fn dispatchUnified(req: *const http_types.HttpRequest, resp: *http_types.Htt
 }
 
 pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const http_types.HttpRequest, resp: *http_types.HttpResponse) void {
+    // RFC 9220 扩展 CONNECT(websocket)：隧道请求不按内置路由/静态回退处理，
+    // 直接交给 H3 流级代理建连（与 H2 扩展 CONNECT 语义一致）。
+    if (req.version == .http3 and req.ws) {
+        if (h3_proxy_hook.active()) |host| {
+            if (host.enqueue(host.worker, .{
+                .conn_cid = req.h3_conn_cid,
+                .conn_cid_len = req.h3_conn_cid_len,
+                .stream_id = req.h3_stream_id,
+                .method = req.method.asString(),
+                .path = req.uri,
+                .authority = req.host() orelse "",
+                .headers = req.headers.entries,
+                .body = req.body,
+                .trailers = req.trailers,
+                .ws = true,
+            })) {
+                resp.defer_response = true;
+                resp.tunnel = true;
+                return;
+            }
+        }
+        resp.status = 502;
+        resp.body = "Bad Gateway";
+        return;
+    }
     const p = req.path();
     const h = std.hash.Wyhash.hash(0, p);
     switch (h) {
@@ -388,6 +470,12 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
         std.hash.Wyhash.hash(0, "/echo") => {
             resp.status = 200;
             resp.body = if (req.body.len > 0) req.body else "echo";
+        },
+        std.hash.Wyhash.hash(0, "/api/trailers") => {
+            resp.status = 200;
+            resp.body = "trailers-ok";
+            resp.headers = &demo_trailer_headers;
+            resp.trailers = &demo_trailers;
         },
         else => {
             if (dynamic_routes_mod.matchFor(server_ctx, p)) |route| {
@@ -407,6 +495,26 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
             if (proxy_mod.isEnabledFor(server_ctx) and
                 (sites_mod.proxyMatchFor(server_ctx, req.host() orelse "", p) or proxy_mod.routeMatchFor(server_ctx, p)))
             {
+                if (req.version == .http3) {
+                    if (h3_proxy_hook.active()) |host| {
+                        if (host.enqueue(host.worker, .{
+                            .conn_cid = req.h3_conn_cid,
+                            .conn_cid_len = req.h3_conn_cid_len,
+                            .stream_id = req.h3_stream_id,
+                            .method = req.method.asString(),
+                            .path = req.uri,
+                            .authority = req.host() orelse "",
+                            .headers = req.headers.entries,
+                            .body = req.body,
+                            .trailers = req.trailers,
+                            .ws = req.ws,
+                        })) {
+                            resp.defer_response = true;
+                            resp.tunnel = req.ws;
+                            return;
+                        }
+                    }
+                }
                 resp.status = 502;
                 resp.body = "Bad Gateway";
                 return;
@@ -435,43 +543,63 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
                 const sp = rewrites_mod.applyFor(server_ctx, p, &rw_buf) orelse p;
                 if (static_mod.StaticHandler.getFileMetaVariantFor(server_ctx, static_root, sp, req.headers.get("accept-encoding") orelse "")) |variant| {
                     const meta = variant.meta;
+                    // 运行期压缩（sidecar 未命中兜底）：正文落线程本地缓冲，长度参与
+                    // ETag，故 gzip 表示与 identity 表示的校验器不同；此时必须置
+                    // body_stable=false，由 H2/H3 在本次调用内拷贝走缓冲。
+                    const accept = req.headers.get("accept-encoding") orelse "";
+                    const encoded = if (variant.coding.len == 0)
+                        runtime_compress.encodeShared(server_ctx, .{
+                            .accept_encoding = accept,
+                            .mime = static_mod.StaticHandler.getMimeType(sp),
+                            .size = meta.size,
+                            .has_range = req.headers.get("range") != null,
+                            .key = .{ .ptr = @intFromPtr(meta.data.ptr), .size = meta.size, .mtime = meta.mtime },
+                        }, meta.data[0..meta.size])
+                    else
+                        null;
+                    const body_meta: static_mod.StaticHandler.FileMeta = if (encoded) |g|
+                        .{ .data = g.data, .size = g.data.len, .mtime = meta.mtime }
+                    else
+                        meta;
+                    const coding = if (encoded) |g| g.coding else variant.coding;
                     var etag_buf: [64]u8 = undefined;
-                    const etag = static_meta.makeEtag(meta.mtime, meta.size, &etag_buf);
-                    const mtime_secs: i64 = @intCast(@divFloor(meta.mtime, std.time.ns_per_s));
+                    const etag = static_meta.makeEtag(body_meta.mtime, body_meta.size, &etag_buf);
+                    const mtime_secs: i64 = @intCast(@divFloor(body_meta.mtime, std.time.ns_per_s));
                     if (requestNotModified(req, etag, mtime_secs)) {
                         resp.status = 304;
                         resp.body = "";
-                        fillStaticHeaders(server_ctx, resp, sp, meta, false, 0, "", variant.coding);
+                        fillStaticHeaders(server_ctx, resp, sp, body_meta, false, 0, "", coding);
                         return;
                     }
                     // 单段 Range（H2/H3 与 H1 语义一致）：206/416，否则整文件 200。
                     // 注意：编码变体下 Range 作用于所选（压缩后）表示。
                     var status: u16 = 200;
-                    var body: []const u8 = meta.data[0..meta.size];
-                    var content_length: usize = meta.size;
+                    var body: []const u8 = body_meta.data[0..body_meta.size];
+                    var content_length: usize = body_meta.size;
                     var content_range: []const u8 = "";
                     if (req.headers.get("range")) |range_val| {
-                        switch (static_meta.parseRange(range_val, meta.size)) {
+                        switch (static_meta.parseRange(range_val, body_meta.size)) {
                             .none => {},
                             .unsatisfiable => {
-                                const cr = std.fmt.bufPrint(&g_static_cr, "bytes */{d}", .{meta.size}) catch "";
+                                const cr = std.fmt.bufPrint(&g_static_cr, "bytes */{d}", .{body_meta.size}) catch "";
                                 resp.status = 416;
                                 resp.body = "";
-                                fillStaticHeaders(server_ctx, resp, sp, meta, false, 0, cr, variant.coding);
+                                fillStaticHeaders(server_ctx, resp, sp, body_meta, false, 0, cr, coding);
                                 return;
                             },
                             .satisfiable => |r| {
                                 status = 206;
-                                body = meta.data[r.start..r.end_exclusive];
+                                body = body_meta.data[r.start..r.end_exclusive];
                                 content_length = r.end_exclusive - r.start;
-                                content_range = std.fmt.bufPrint(&g_static_cr, "bytes {d}-{d}/{d}", .{ r.start, r.end_exclusive - 1, meta.size }) catch "";
+                                content_range = std.fmt.bufPrint(&g_static_cr, "bytes {d}-{d}/{d}", .{ r.start, r.end_exclusive - 1, body_meta.size }) catch "";
                             },
                         }
                     }
                     resp.status = status;
                     resp.body = body;
-                    resp.body_stable = true;
-                    fillStaticHeaders(server_ctx, resp, sp, meta, true, content_length, content_range, variant.coding);
+                    // 运行期压缩缓冲只在本线程存活到下一次压缩，不能跨事件等待流控。
+                    resp.body_stable = encoded == null;
+                    fillStaticHeaders(server_ctx, resp, sp, body_meta, true, content_length, content_range, coding);
                     return;
                 }
             }

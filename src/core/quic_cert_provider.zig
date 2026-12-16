@@ -28,6 +28,25 @@ pub const SwappableProvider = struct {
     inner: ?*QuicTlsHandshakeProvider = null,
     sites: [server_context.max_sites]SiteProvider = undefined,
     site_count: usize = 0,
+    client_auth_required: bool = false,
+    client_ca_buf: [std.fs.max_path_bytes]u8 = undefined,
+    client_ca_len: usize = 0,
+
+    fn applyClientAuth(self: *const SwappableProvider, p: *QuicTlsHandshakeProvider) !void {
+        if (!self.client_auth_required) return;
+        try p.setClientAuth(true, self.client_ca_buf[0..self.client_ca_len]);
+    }
+
+    /// 配置 QUIC mTLS 客户端证书认证，并应用到当前默认/站点 provider。
+    pub fn setClientAuth(self: *SwappableProvider, required: bool, ca_file: []const u8) !void {
+        self.client_auth_required = required;
+        const n = @min(ca_file.len, self.client_ca_buf.len);
+        if (n > 0) @memcpy(self.client_ca_buf[0..n], ca_file[0..n]);
+        self.client_ca_len = n;
+        if (!required) return;
+        if (self.inner) |p| try self.applyClientAuth(p);
+        for (self.sites[0..self.site_count]) |site| try self.applyClientAuth(site.provider);
+    }
 
     pub fn init(allocator: std.mem.Allocator, initial: *QuicTlsHandshakeProvider) SwappableProvider {
         return .{ .allocator = allocator, .inner = initial };
@@ -64,6 +83,7 @@ pub const SwappableProvider = struct {
         errdefer self.allocator.free(owned_key);
         const owned_ocsp = try self.allocator.dupe(u8, ocsp_path);
         errdefer self.allocator.free(owned_ocsp);
+        try self.applyClientAuth(next);
         self.sites[self.site_count] = .{
             .host = owned_host,
             .cert_path = owned_cert,
@@ -85,6 +105,12 @@ pub const SwappableProvider = struct {
                 for (rebuilt[0..rebuilt_count]) |p| p.destroy();
                 return;
             };
+            self.applyClientAuth(next) catch |err| {
+                std.log.err("QUIC 站点 mTLS 配置应用失败 host={s}: {s}，继续使用旧集合", .{ site.host, @errorName(err) });
+                next.destroy();
+                for (rebuilt[0..rebuilt_count]) |p| p.destroy();
+                return;
+            };
             rebuilt[rebuilt_count] = next;
             rebuilt_count += 1;
         }
@@ -97,6 +123,11 @@ pub const SwappableProvider = struct {
 
     /// 替换默认凭据提供者并销毁旧的。调用方保证当前没有握手回调在栈上。
     pub fn replace(self: *SwappableProvider, next: *QuicTlsHandshakeProvider) void {
+        self.applyClientAuth(next) catch |err| {
+            std.log.err("QUIC 默认证书 mTLS 配置应用失败: {s}，保留旧凭据", .{@errorName(err)});
+            next.destroy();
+            return;
+        };
         const previous = self.inner;
         self.inner = next;
         if (previous) |p| p.destroy();

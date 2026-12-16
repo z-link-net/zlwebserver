@@ -11,10 +11,14 @@
 //   符合数据面禁阻塞纪律（connect 自旋等待发生在本线程，可接受）。
 // ============================================================================
 const std = @import("std");
+const zlcore = @import("zlcore");
 const proxy = @import("../handler/proxy.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
 const swallowed = @import("swallowed.zig");
 const server_context = @import("server_context.zig");
+const upstream_tls = @import("upstream_tls.zig");
+const time_util = @import("../utils/time.zig");
+const h3_up = zlcore.quic.zlquic.http3.upstream_client;
 
 /// 模块级停止标志：requestStop() 后当前 sleep 分片结束即退出循环。
 var should_stop = std.atomic.Value(bool).init(false);
@@ -49,7 +53,7 @@ pub fn HealthChecker(comptime Net: type) type {
             var i: usize = 0;
             while (i < proxy.upstreamCountFor(self.server_ctx) and !should_stop.load(.acquire)) : (i += 1) {
                 const node = proxy.upstreamAtFor(self.server_ctx, i) orelse break;
-                if (check(node)) {
+                if (self.check(node)) {
                     // 探测恢复：清零失败计数并复活（半开 → 全开）
                     node.markHealthy();
                 } else {
@@ -79,8 +83,9 @@ pub fn HealthChecker(comptime Net: type) type {
             std.log.info("[HEALTH] 健康检查线程已停止", .{});
         }
 
-        /// 对单个节点执行握手探测（支持 TCP/UDP/UDS，并定期刷新 DNS 域名解析缓存）
-        fn check(node: *proxy.UpstreamNode) bool {
+        /// 对单个节点执行握手探测（支持 TCP/UDP/UDS 与 `h3://` QUIC，并定期刷新 DNS 域名解析缓存）
+        fn check(self: *Self, node: *proxy.UpstreamNode) bool {
+            if (node.proto == .h3) return self.checkH3(node);
             // 定期异步刷新 DNS 域名缓存（Dynamic TTL Refresh，支持 IPv4 与 IPv6）
             if (node.proto == .tcp or node.proto == .udp) {
                 if (node.isIpv6()) {
@@ -103,14 +108,57 @@ pub fn HealthChecker(comptime Net: type) type {
                 return true;
             }
         }
+
+        /// H3/QUIC 节点探活：在健康检查线程内同步驱动一次 HEAD / 请求，
+        /// 收到完整 HTTP/3 响应（任意状态码）即视为节点存活；超时或握手失败返回 false。
+        fn checkH3(self: *Self, node: *proxy.UpstreamNode) bool {
+            const ip4 = node.resolved_ip.load(.acquire);
+            if (ip4 == 0) return false;
+            const cfg = self.server_ctx.proxy;
+            const ca_str = cfg.caFile();
+            const ca_opt: ?[]const u8 = if (ca_str.len > 0) ca_str else null;
+            const timeout_ns: u64 = @intCast(@max(proxy.paramsFor(self.server_ctx).connect_timeout_ns, 1));
+            const allocator = std.heap.page_allocator;
+            const start_ns = time_util.monotonicNowNs();
+            const client = h3_up.Client.init(
+                allocator,
+                ip4,
+                node.port,
+                node.host,
+                cfg.upstream_verify_tls,
+                ca_opt,
+                upstream_tls.clientAuthFrom(cfg.upstream_client_creds),
+                timeout_ns,
+                start_ns,
+                .{ .method = "HEAD", .path = "/", .authority = node.host },
+            ) catch return false;
+            const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = 1_000_000 }; // allow-hardcoded: H3 探活轮询间隔 1ms
+            while (!client.isDone()) {
+                client.service(time_util.monotonicNowNs());
+                if (client.isDone()) break;
+                _ = std.os.linux.nanosleep(&sleep_ts, null);
+            }
+            var ok = false;
+            if (client.getError() == null) {
+                var resp = client.takeResponse();
+                if (resp) |*r| {
+                    ok = true;
+                    r.deinit(allocator);
+                }
+            }
+            client.destroy();
+            return ok;
+        }
     };
 }
 
 const MockCheckNet = struct {
     var probe_ok: bool = true;
     var closes: usize = 0;
+    var connect_calls: usize = 0;
 
     pub fn connectWithProto(_: u8, _: []const u8, _: u16) !u64 {
+        connect_calls += 1;
         if (!probe_ok) return error.ConnectionRefused;
         return 0x5150;
     }
@@ -128,15 +176,15 @@ test "health_check: successful probe closes connection, failed probe reports fal
 
     try std.testing.expect(proxy.addUpstream("127.0.0.1", 9));
     const node = proxy.upstreamAt(0).?;
-    const Checker = HealthChecker(MockCheckNet);
+    var checker = HealthChecker(MockCheckNet){};
 
     MockCheckNet.probe_ok = true;
     MockCheckNet.closes = 0;
-    try std.testing.expect(Checker.check(node));
+    try std.testing.expect(checker.check(node));
     try std.testing.expectEqual(@as(usize, 1), MockCheckNet.closes);
 
     MockCheckNet.probe_ok = false;
-    try std.testing.expect(!Checker.check(node));
+    try std.testing.expect(!checker.check(node));
     try std.testing.expectEqual(@as(usize, 1), MockCheckNet.closes);
 }
 
@@ -162,6 +210,21 @@ test "health_check: three failed rounds mark node unhealthy, next success recove
     checker.runOnce();
     try std.testing.expect(node.is_alive.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), node.fail_count.load(.monotonic));
+}
+
+test "health_check: h3 node probe skips TCP connect and fails without resolved IPv4" {
+    proxy.resetUpstreamsForTest();
+    defer proxy.resetUpstreamsForTest();
+    should_stop.store(false, .release);
+    defer should_stop.store(false, .release);
+
+    try std.testing.expect(proxy.addUpstreamWithProto(.h3, "127.0.0.1", 18444));
+    const node = proxy.upstreamAt(0).?;
+    node.resolved_ip.store(0, .release);
+    var checker = HealthChecker(MockCheckNet){};
+    MockCheckNet.connect_calls = 0;
+    try std.testing.expect(!checker.check(node));
+    try std.testing.expectEqual(@as(usize, 0), MockCheckNet.connect_calls);
 }
 
 test "health_check: requestStop is observable" {

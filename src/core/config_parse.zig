@@ -267,6 +267,8 @@ fn parseTlsSection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"cipher_suite"}, .field = "cipher_suite", .kind = .string },
         .{ .names = &.{"client_ca_file"}, .field = "client_ca_file", .kind = .string },
         .{ .names = &.{"client_auth"}, .custom = setClientAuth },
+        .{ .names = &.{"enable_0rtt"}, .field = "enable_0rtt", .kind = .boolean },
+        .{ .names = &.{"max_early_data"}, .field = "max_early_data", .kind = .u32 },
     };
     if (!try applyKey(self, "tls", &self.tls, specs, key, val)) warnUnknownKey("tls", key);
 }
@@ -630,6 +632,9 @@ fn parseTopLevelKey(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"max_body_bytes"}, .field = "max_body_bytes", .kind = .usize },
         .{ .names = &.{"max_header_bytes"}, .field = "max_header_bytes", .kind = .usize },
         .{ .names = &.{"static_max_age_secs"}, .field = "static_max_age_secs", .kind = .u32 },
+        .{ .names = &.{"static_runtime_compress"}, .field = "static_runtime_compress", .kind = .boolean },
+        .{ .names = &.{"static_runtime_compress_min_bytes"}, .field = "static_runtime_compress_min_bytes", .kind = .usize },
+        .{ .names = &.{"static_runtime_compress_max_bytes"}, .field = "static_runtime_compress_max_bytes", .kind = .usize },
         .{ .names = &.{"alt_svc_max_age_secs"}, .field = "alt_svc_max_age_secs", .kind = .u32 },
         .{ .names = &.{"alt_svc_persist"}, .field = "alt_svc_persist", .kind = .boolean },
     };

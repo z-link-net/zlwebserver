@@ -31,11 +31,14 @@
 | `max_body_bytes` | usize | 1048576 | —（同默认） | H1/H2 请求体上限 |
 | `max_header_bytes` | usize | 16384 | —（同默认） | H1 请求行 + 头部字节上限，取值必须在 `[256, 1048576]`，超限 413；支持 SIGHUP 热加载 |
 | `static_max_age_secs` | u32 | 3600 | —（同默认） | H1 静态响应的 `Cache-Control: max-age`；SIGHUP 热加载 |
+| `static_runtime_compress` | bool | false | —（关闭） | 静态资源运行期压缩开关：预压缩 sidecar 未命中且客户端接受可用编码（br/zstd/gzip，优先 br→zstd→gzip）时现场编码；SIGHUP 热加载 |
+| `static_runtime_compress_min_bytes` | usize | 1024 | —（同默认） | 运行期压缩的实体下限（字节）；小响应压缩收益不抵 CPU 固定开销 |
+| `static_runtime_compress_max_bytes` | usize | 262144 | —（同默认） | 运行期压缩的实体上限（字节），运行时再钳制到 256 KiB 每线程输出缓冲；上限小于下限时启动校验失败 |
 | `alt_svc_max_age_secs` | u32 | 86400 | —（同默认） | Alt-Svc 的 `ma`（秒）；HTTP/3 关闭时不下发该头 |
 | `alt_svc_persist` | bool | true | —（同默认） | Alt-Svc 是否携带 `persist=1` |
 | `driver` | string | auto（按构建取 user-direct / kernel） | —（注释） | 后端选择：`user` / `user-direct` / `kernel`（`posix` 等价 `kernel`）；无法识别时启动 fail-closed。配置优先，未被配置时才回退旧环境变量 `ZLWEBSERVER_DRIVER` |
 
-> 静态预压缩（无需配置）：静态根下若存在与请求文件同名的 `<file>.gz` / `<file>.br` / `<file>.zst`，且客户端 `Accept-Encoding` 接受，则按 gzip→br→zstd 优先级直接发送该变体并回 `Content-Encoding` / `Vary`；运行期不做压缩，变体由运维旁路生成。
+> 静态预压缩（无需配置）：静态根下若存在与请求文件同名的 `<file>.gz` / `<file>.br` / `<file>.zst`，且客户端 `Accept-Encoding` 接受，则按 gzip→br→zstd 优先级直接发送该变体并回 `Content-Encoding` / `Vary`。sidecar 缺失时是否现场压缩由 `static_runtime_compress` 决定：开启后对 `static_runtime_compress_min_bytes`～`static_runtime_compress_max_bytes` 区间内、MIME 可压缩（文本/JS/JSON/XML/SVG/WASM/非 woff 字体）、且客户端接受 `br`/`zstd`/`gzip` 之一的实体现场编码（同时接受多种时按 br→zstd→gzip 选择）。br 与 zstd 通过运行期动态加载 `libbrotlienc.so.1` / `libzstd.so.1` 调用，动态库缺失时对应编码自动跳过（客户端只接受缺失编码则回落 identity），gzip 由 `std.compress.flate` 提供；带 `Range` 的请求不压缩（Range 作用于所选表示），`HEAD` 与 GET 使用同一表示（只发头部）。压缩后不小于原文时回落 identity；压缩表示的 `Content-Length` 与 `ETag` 按压缩后字节计算（与 identity 表示以及其它编码表示的校验器均不同）。压缩结果按线程做 4 槽 LRU 缓存（键：文件映射地址 + 实体大小 + mtime + 编码），重复请求直接拷贝压缩字节，文件更新（mtime 变化）自动失效。
 
 ### 2.1 `[quic]`（QUIC 传输参数）
 
@@ -79,8 +82,10 @@
 | `prefer_hardware_offload` | — | — | **已移除**：加密卸载未接线；旧配置出现时按未知键告警 |
 | `client_auth` | `"off"` | — | `off` / `none` / `require`；`require` 时服务端发送 CertificateRequest 并强制客户端证书 |
 | `client_ca_file` | `""` | — | 客户端证书 CA（PEM，可含多张）；`client_auth=require` 时必填且须可读 |
+| `enable_0rtt` | bool | false | —（关闭） | TLS 1.3 0-RTT 早期数据开关：开启后票据携带 `early_data` 扩展，命中票据且 ClientHello 请求时接受早期数据；票据单次消费（binder 校验后原子核销，重放/并发回落完整握手），仍建议仅对幂等请求启用 |
+| `max_early_data` | u32 | 16384 | —（同默认） | 单张票据允许的 0-RTT 早期数据上限（字节），运行时钳制 ≤65535 |
 
-mTLS 当前仅覆盖 TCP/TLS；`client_auth=require` 与 `enable_http3=true` 互斥（QUIC 未接入客户端认证）。客户端证书支持 X.509 EC/RSA/Ed25519，ML-DSA 客户端证书暂不支持；CertificateRequest 不携带 CA 名称提示。CA 在启动期预加载为信任库，握手只做内存校验；mTLS 模式/CA 变更需重启。
+mTLS 同时覆盖 TCP/TLS 与 HTTP/3/QUIC（`client_auth=require` 可与 `enable_http3=true` 同时开启；QUIC 侧在 EE 后发送 CertificateRequest，校验客户端 Certificate/CertificateVerify/Finished）。客户端证书支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65（ML-DSA 走 `client_ca_file` 锚点路径）；CertificateRequest 不携带 CA 名称提示。CA 在启动期预加载为信任库，握手只做内存校验；mTLS 模式/CA 变更需重启（QUIC 站点证书热加载会保留 mTLS 配置）。
 
 段名兼容 `[server.tls]`（config.zig `parseLine`）。
 
@@ -103,7 +108,7 @@ mTLS 当前仅覆盖 TCP/TLS；`client_auth=require` 与 `enable_http3=true` 互
 | `enabled` | false | 总开关：false 时路由不挂载、健康检查不启动 |
 | `path_prefix` | `"/api"` | 代理前缀；匹配含段边界（`/apifile` 不劫持） |
 | `connect_timeout_ms` | 3000 | 上游 connect 上限，超时换下一节点 |
-| `bridge_idle_timeout_ms` | 300000 | 已建桥长连接空闲上限（WS 友好） |
+| `bridge_idle_timeout_ms` | 300000 | 已建桥长连接空闲上限（WS 友好）；同时作为 H2 回源复用会话的空闲回收与卡死判定上限 |
 | `max_buffered_request` | 131072 | 请求字节缓存上限，超限 fail-closed |
 | `health_check_interval_ms` | 5000 | 主动健康检查间隔 |
 | `dns_timeout_ms` | 5000 | 上游域名 DNS 解析超时，取值 `[1, 60000]`；同时作用于健康检查与上游注册 |
@@ -114,10 +119,10 @@ mTLS 当前仅覆盖 TCP/TLS；`client_auth=require` 与 `enable_http3=true` 互
 | `lb` | `round_robin` | 负载均衡策略：`round_robin`（按节点 `weight` 加权轮询）/ `least_conn`（最少活跃桥接，计数建桥 +1、关闭 -1）/ `ip_hash`（同客户端 IP 固定落点，未知对端退回轮询） |
 | `upstream_verify_tls` | true | TLS 回源是否校验证书链/主机名；关闭仅用于受控内网调试 |
 | `upstream_ca_file` | `""` | TLS 回源 CA 文件（PEM，可含多张）；启动期预加载，空串使用系统信任库 |
-| `upstream_client_cert_file` | `""` | 回源 mTLS 客户端证书（PEM）；与 `upstream_client_key_file` 需同时配置，仅对 TLS/H2 上游生效 |
+| `upstream_client_cert_file` | `""` | 回源 mTLS 客户端证书（PEM）；与 `upstream_client_key_file` 需同时配置，对 TLS/H2 与 `h3://` QUIC 上游均生效 |
 | `upstream_client_key_file` | `""` | 回源 mTLS 客户端私钥（PEM；EC P-256 或实验性 ML-DSA-65） |
 
-`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80；`tls://` / `https://` 前缀启用 TLS 回源，port 缺省 443；`h2://` / `grpcs://` 启用 TLS + ALPN `h2`，port 缺省 443；`h2c://` / `grpc://` 启用明文 HTTP/2，port 缺省 80），可选 `weight = N`（≥1，须写在对应 `node` 之后，`round_robin` 时生效）；运行时上限由 `max_upstreams` 控制（编译期容量 64）。TLS 回源使用纯 Zig TLS 1.3 客户端，认证遵循 `upstream_verify_tls` / `upstream_ca_file`，并可通过 `upstream_client_cert_file` / `upstream_client_key_file` 出示客户端证书（回源 mTLS）；当前代理桥下游仅支持 H1（H2/H3 命中代理前缀仍回 502），但 H1 下游可回源到 H2/H2C 上游：请求头/体翻译为 stream 1 的 HEADERS/DATA，响应帧翻译回 H1（无 `Content-Length` 时用 chunked，trailers 仅在 chunked 下透传；请求侧的 chunked trailers 以 trailing HEADERS 透传到 H2 上游）。限制：每条上游连接只服务一个请求（响应带 `Connection: close`）；不支持服务端推送；未支持上游 H3。**热加载不支持，变更需重启**（V1 决策）。
+`[[upstreams]]` 段：`node = "host:port"`（port 缺省 80；`tls://` / `https://` 前缀启用 TLS 回源，port 缺省 443；`h2://` / `grpcs://` 启用 TLS + ALPN `h2`，port 缺省 443；`h2c://` / `grpc://` 启用明文 HTTP/2，port 缺省 80；`h3://` 启用 HTTP/3 over QUIC 回源，port 缺省 443，H1/H2/H3 下游均支持、仅 IPv4、worker 内按节点复用 QUIC 会话（单会话最多 16 并发流，空闲按 `bridge_idle_timeout_ms` 回收）、响应流式回源（支持 >1 MiB 与响应 trailers）），可选 `weight = N`（≥1，须写在对应 `node` 之后，`round_robin` 时生效）；运行时上限由 `max_upstreams` 控制（编译期容量 64）。TLS 回源使用纯 Zig TLS 1.3 客户端，认证遵循 `upstream_verify_tls` / `upstream_ca_file`，并可通过 `upstream_client_cert_file` / `upstream_client_key_file` 出示客户端证书（回源 mTLS，TLS/H2 与 `h3://` QUIC 上游均支持）；下游 H1 与 H2 均可命中代理前缀：H1 走字节级异步桥并可回源 H2/H2C 上游（请求头/体翻译为 stream 1 的 HEADERS/DATA，响应帧翻译回 H1），H2 下游走流级代理并支持 H1 / TLS H1 / H2C / TLS H2 / `h3://` 上游（请求体聚集后构造 H1 请求；H2/H2C 上游经回源会话池多流复用，TLS H1 经 `upstream_tls` 编解码，响应还原为 H1 明文再增量解析成 HEADERS/DATA/END_STREAM；`h3://` 上游由 zlquic 非阻塞 H3 会话池异步回源（同节点复用 QUIC 连接），响应事件流式合成为 H1 chunked 并分块送入 stage，支持 >1 MiB 与响应 trailers）；H3 下游经 zlquic 延迟响应接口（`Response.deferred`/`http3Respond` 分片 `fin`）走流级异步代理，上游支持 H1/TLS H1/H2C/TLS H2 与 `h3://`，每流一条上游连接、响应增量编码为 H3 帧并经受背压的有界待发缓冲流式写回（支持 >1 MiB 与响应 trailers；支持 RFC 9220 扩展 CONNECT WebSocket 隧道，仅 native QUIC 引擎，H1/H2/H3 下游均可经 `h3://` 上游的扩展 CONNECT 隧道回源）；H1 下游回源 `h3://` 同样由该非阻塞 H3 会话完成，合成 H1 响应按 tx 缓冲可用空间经 `bridgeForward` 分块写出（`Connection: close` 后关闭下游）。H2/H2C 回源连接复用为**自动**行为，不新增配置键：池容量与 `[tuning].h2_max_streams` 对齐，空闲回收复用 `bridge_idle_timeout_ms`；`h3://` 回源连接复用同为自动行为：worker 内最多 32 条会话、单会话最多 16 并发流，空闲回收同样使用 `bridge_idle_timeout_ms`。限制：同一节点建连在途期间的并发流会自动合并到同一次建连（connect coalescing；发起者节点失败时等待者随新 `tries` 轮换，发起者下游提前断开时等待者直接 502）；TLS H1 与明文 H1 回源仍是每请求一条连接（响应带 `Connection: close`）；不支持服务端推送；上游 H3 在 H1/H2/H3 下游统一支持（`h3://`，见上）；H2 下游代理会把上游 chunked 响应 trailers 透传为 trailing HEADERS(END_STREAM)，请求 trailers 也已透传（H2 下游 `HttpRequest.trailers` → H1 chunked 或 H2 trailing HEADERS）。WebSocket：H2 下游扩展 CONNECT 可回源 H1/TLS H1 与 H2/H2C（后者走扩展 CONNECT 客户端）；H3 下游扩展 CONNECT（RFC 9220，native QUIC 引擎）可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游；H1/H2 下游 WS 同样支持 `h3://` 上游隧道；H1 下游 `Upgrade: websocket` 支持 H1/TLS H1 与 H2/H2C 上游（后者由 `client.zig` tunnel 模式翻译为扩展 CONNECT 并合成 101）。**热加载不支持，变更需重启**（V1 决策）。
 
 ### 6.1 `[[redirects]]`（静态重定向，P1 指令化）
 
@@ -153,7 +158,7 @@ to = "/static"
 
 ### 6.4 `[[sites]]`（多站点，P2）
 
-按请求 Host（H1 `Host`，H2/H3 `:authority`）选择静态根目录和站点级代理前缀，未命中回退顶层 `static_root`。键：`host`（须先出现；匹配忽略大小写并剥离端口，IPv6 保留方括号）、`root`、`proxy_prefix`（可选，须以 `/` 开头，尾部 `/` 会被归一化）、`cert_file`/`key_file`/`ocsp_file`（可选，三者成组）。站点代理前缀仅在 `[proxy].enabled=true` 时生效，且与全局 `[proxy].path_prefix` 取并集；H1 走异步桥，H2/H3 仍按既有代理限制回 502。`root` 与 `proxy_prefix` 至少配置一个。配置站点证书后，TCP/TLS 与 HTTP/3 均按 ClientHello SNI 选择对应凭据（未命中/无 SNI 回退 `[tls]` 默认证书）。`[tls]` 默认证书与 TCP/TLS 站点证书可 SIGHUP 热加载（站点增删随配置重放）；HTTP/3 站点证书集合在启动期确定，SIGHUP 仅按原路径轮换内容，增删站点/改路径需重启。**重启生效**。
+按请求 Host（H1 `Host`，H2/H3 `:authority`）选择静态根目录和站点级代理前缀，未命中回退顶层 `static_root`。键：`host`（须先出现；匹配忽略大小写并剥离端口，IPv6 保留方括号）、`root`、`proxy_prefix`（可选，须以 `/` 开头，尾部 `/` 会被归一化）、`cert_file`/`key_file`/`ocsp_file`（可选，三者成组）。站点代理前缀仅在 `[proxy].enabled=true` 时生效，且与全局 `[proxy].path_prefix` 取并集；H1/H2/H3 下游均走异步回源（H2/H3 为流级代理，H3 响应流式写回并支持 trailers）。`root` 与 `proxy_prefix` 至少配置一个。配置站点证书后，TCP/TLS 与 HTTP/3 均按 ClientHello SNI 选择对应凭据（未命中/无 SNI 回退 `[tls]` 默认证书）。`[tls]` 默认证书与 TCP/TLS 站点证书可 SIGHUP 热加载（站点增删随配置重放）；HTTP/3 站点证书集合在启动期确定，SIGHUP 仅按原路径轮换内容，增删站点/改路径需重启。**重启生效**。
 
 ```toml
 [[sites]]
@@ -273,6 +278,7 @@ allow_unknown_peer = false
 | `max_body_bytes` | ✅ | main_lifecycle.zig `applyHotReload` |
 | `max_header_bytes` | ✅ | main_lifecycle.zig `applyHotReload` |
 | `static_max_age_secs` / `alt_svc_*` | ✅ | `runtime_tuning.apply` 重写 `ServerContext` 与 Alt-Svc 模板，后续响应生效 |
+| `static_runtime_compress` / `static_runtime_compress_{min,max}_bytes` | ✅ | `runtime_tuning.apply` 写入 `ServerContext`（上限钳制到每线程 256 KiB 输出缓冲），后续静态响应立即生效 |
 | `[tuning]` 的 `h2_max_headers` / `h2_max_header_block_bytes` / `h3_max_*` / `h2_max_streams` | ✅ | 同上；`h2_max_streams` 只影响新连接 SETTINGS |
 | `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、DNS 超时与轮询间隔 | ✅ | `runtime_tuning.apply` 更新 `ProxyParams` 与 DNS 运行参数 |
 | `[proxy].upstream_verify_tls` / `upstream_ca_file` | ❌ | 启动期快照进 `ProxyState`，变更需重启 |
@@ -309,6 +315,7 @@ done
 | `max_body_bytes` | `parser_gen.max_body_bytes`（`runtime_tuning.apply`，启动与热加载共用） | ✅ |
 | `max_header_bytes` | `parser_gen.max_header_bytes`（`runtime_tuning.apply`，启动与热加载共用） | ✅ |
 | `static_max_age_secs` | `runtime_tuning.apply` → `server_context.setStaticCacheMaxAgeSecs` → `static.zig` 头部构造 | ✅（含热加载） |
+| `static_runtime_compress` / `static_runtime_compress_{min,max}_bytes` | `runtime_tuning.apply` → `ServerContext` → [runtime_compress.zig](../../src/handler/runtime_compress.zig)（H1 [static.zig](../../src/handler/static.zig) 与 H2/H3 [router_gen.zig](../../src/router/router_gen.zig) 共用策略） | ✅（含热加载） |
 | `alt_svc_max_age_secs` / `alt_svc_persist` | `router_gen.configureAltSvcFor` / H3 `adapter.configureAltSvcFor`（启动与热加载共用 `runtime_tuning.apply`） | ✅（含热加载） |
 | `[quic]` 6 键 | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) `initHttp3Resources` → `QuicConfig`；`initial_ptu` 受 worker `QUIC_TX_MTU` 上限约束 | ✅（需重启） |
 | `[keepalive]` 两项 | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | ✅ |

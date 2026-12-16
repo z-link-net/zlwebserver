@@ -36,7 +36,7 @@ zlwebserver 是基于 **zlcore** 抽象层构建的 Web 服务器：网络后端
 摘自 [../../README.md](../../README.md)「功能接入状态」表，接线状态以 `router_gen.zig` 的 `route_table` 与 handler 生产调用方为唯一事实来源：
 
 - ✅ 已接入：HTTP/1.1、HTTP/2、HTTP/3/QUIC、TLS 1.3、三条精确路由、静态文件回退、反向代理 P1–P4（默认 `proxy.enabled=false`）
-- 🚧 部分接入：WebSocket = 字节透明透传桥（与 HTTP 同一条桥，101 后裸帧天然通过，端到端 wscat 验证归双机联调）；主动健康检查已接线（P3）；gRPC 设计性搁置（见 [../08_proxy_wiring_design.md](../08_proxy_wiring_design.md) §6）
+- ✅ WebSocket 代理隧道：H1 `Upgrade: websocket`、H2 RFC 8441 扩展 CONNECT、H3 RFC 9220 扩展 CONNECT 均支持双向字节隧道，可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（H3 下游隧道仅 native QUIC 引擎；`h3://` 隧道复用 worker 级 QUIC 会话池）；未知 `:protocol` 与传统 CONNECT 回 501（详见 [07-routing-handlers.md](07-routing-handlers.md) §5、[14-protocol-compliance.md](14-protocol-compliance.md) §4）。主动健康检查已接线；gRPC H2 下游 → H2C/TLS H2 上游已打通（trailers 透传）
 - 📌 已实现未接线（保留作后续能力脚手架）：[filter/plugins.zig](../../src/filter/plugins.zig)（Auth/Compression 演示）、[core/task_pool.zig](../../src/core/task_pool.zig)（异步任务池骨架）。路径参数路由已通过 `[[routes]]` 接入（见 [07](07-routing-handlers.md) §5）。完整负面清单（死配置、协议边界、文档漂移）见 [15-限制与路线图](15-limitations-roadmap.md)
 
 ## 4. 快速开始

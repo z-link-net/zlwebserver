@@ -28,6 +28,8 @@ pub const UpstreamProtocol = enum(u8) {
     udp = 1,
     unix_stream = 2,
     unix_dgram = 3,
+    /// HTTP/3 over QUIC 上游（h3://host:port；zlquic 客户端回源）。
+    h3 = 4,
 };
 
 /// 负载均衡策略（[proxy].lb）：默认轮询，行为与接线前一致。

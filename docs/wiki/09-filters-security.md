@@ -55,7 +55,7 @@ firewall(403) → guard(429) → 路由/处理器
 | guard per-IP | 默认槽表 4096、冲突探测 16 次后放弃（可配；新 IP 可能被误合并/放行，非安全承诺） |
 | firewall | 黑名单仅 IPv4；未知来源默认放行、可配置拒绝，zlstack 后端可能全部被拒绝 |
 | chunked 请求体 | 支持精确 `chunked` 解码（trailer 接受但不转发）；非 chunked/重复 TE → **411**，TE+CL → **400**；chunk 大小/终止符/总长严格校验 |
-| TLS 客户端认证（mTLS） | 未见实现（TlsEngine 仅有服务端 handshake 路径） |
+| TLS 客户端认证（mTLS） | 已实现：`[tls].client_auth = "require"` + `client_ca_file`，覆盖 TCP/TLS 与 HTTP/3/QUIC（QUIC 握手 provider 校验客户端 Certificate/CertificateVerify/Finished） |
 | 请求头直通上限 | H3 dispatch 64 条（超出截断丢弃，防御性） |
 
 ## 相关页面

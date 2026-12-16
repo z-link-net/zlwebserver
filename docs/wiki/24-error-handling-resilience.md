@@ -72,7 +72,7 @@
 |----------|------|
 | firewall 拒绝 | 帧内 403 |
 | guard 限流 | 帧内 429 |
-| 代理前缀命中 | 同步 502（不建桥） |
+| 代理前缀命中 | H3 下游已走流级异步代理（`Response.deferred` + `http3Respond`）；构造失败/拒绝时同步 502，上游失败/超时帧内 502/504 |
 | 头数量超 64 | 截断丢弃（防御性） |
 
 ## 3. 代理层错误处理
@@ -80,7 +80,7 @@
 | 错误场景 | 处置 | 日志/计数 |
 |----------|------|-----------|
 | 全节点失败 | 502 + Connection: close | `Proxy: 建桥失败` |
-| 外联槽池满（64） | fail-closed 502 | `Proxy: connect 槽池已满(N)，fail-closed` |
+| 外联槽池满（1024） | fail-closed 502 | `Proxy: connect 槽池已满(N)，fail-closed` |
 | 请求体超 max_buffered_request(128KB) | fail-closed 502 | `Proxy: 请求负载缺失或超限` |
 | connect 超时（3000ms） | 换下一节点 | `Proxy: 连接节点 idx=… 超时` |
 | 后端无 connectAsync | 502 | `Proxy: 后端缺少 connectAsync` |
@@ -95,7 +95,7 @@
 | rx_pool / tx_pool（8192 槽位） | `Net.close` + `error.OutOfMemory` | worker_ops_accept.zig 的取池失败路径 |
 | conn_map（8192 门限） | `backpressure: conn_map full`（debug 级）→ 拒绝新连接 | worker_ops_accept.zig |
 | task_queue（65536） | `task_queue push failed, dropping conn`（warn） | worker.zig |
-| proxy_slot_capacity（64） | fail-closed 502 | worker_ops_proxy.zig |
+| proxy_slot_capacity（1024） | fail-closed 502 | worker_ops_proxy.zig |
 | H2 流槽位（16） | `REFUSED_STREAM` | session.zig |
 | incoming_event_queue（65536） | 计 `incoming_drops` + warn | decouple_events.zig |
 | pending_incoming_event_queue | 计 pending_drops + warn | decouple_events.zig |

@@ -430,6 +430,27 @@ test "config: transport limits and [quic] section parse with historical defaults
     try cfg.validate();
 }
 
+test "config: runtime static compression keys parse and validate" {
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    // 默认关闭：未配置时行为与 sidecar 方案一致。
+    try std.testing.expect(!cfg.static_runtime_compress);
+    try std.testing.expectEqual(@as(usize, 1024), cfg.static_runtime_compress_min_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), cfg.static_runtime_compress_max_bytes);
+
+    var sections = Config.SectionState{};
+    try cfg.parseLine("static_runtime_compress = true", &sections);
+    try cfg.parseLine("static_runtime_compress_min_bytes = 2048", &sections);
+    try cfg.parseLine("static_runtime_compress_max_bytes = 131072", &sections);
+    try std.testing.expect(cfg.static_runtime_compress);
+    try std.testing.expectEqual(@as(usize, 2048), cfg.static_runtime_compress_min_bytes);
+    try std.testing.expectEqual(@as(usize, 131072), cfg.static_runtime_compress_max_bytes);
+    try cfg.validate();
+
+    cfg.static_runtime_compress_max_bytes = 1024;
+    try std.testing.expectError(error.InvalidRuntimeCompressRange, cfg.validate());
+}
+
 test "config: cleanup intervals parse and validate" {
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();

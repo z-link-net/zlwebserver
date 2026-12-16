@@ -25,6 +25,23 @@ const HandshakeKeys = handshake.HandshakeKeys;
 const tls_handshake = @import("tls_engine_handshake.zig");
 const tls_io = @import("tls_engine_io.zig");
 
+/// 会话票据缓存容量与默认票据生命期（24h）。
+pub const session_cache_capacity: usize = 256;
+pub const session_ticket_lifetime_secs: u32 = 24 * 60 * 60;
+
+/// 服务端会话票据缓存条目（stateful PSK 恢复）。
+pub const SessionTicket = struct {
+    valid: bool = false,
+    id: [32]u8 = [_]u8{0} ** 32,
+    psk: [48]u8 = [_]u8{0} ** 48,
+    psk_len: u8 = 0,
+    cipher: CipherSuite = .aes_128_gcm_sha256,
+    expires_ns: u64 = 0,
+    max_early_data: u32 = 0,
+    age_add: u32 = 0,
+    issued_ms: u64 = 0,
+};
+
 /// 每连接 TLS 状态
 pub const TlsConn = struct {
     state: HandshakeState = .initial,
@@ -36,6 +53,9 @@ pub const TlsConn = struct {
     // 只接受五字节 KeyUpdate；跨 record 碎片不能使缓存无界增长。
     post_handshake: [5]u8 = undefined,
     post_handshake_len: usize = 0,
+    /// 0-RTT 早期数据：已解出的明文（握手完成后交给 HTTP 解析）与早期记录序号。
+    early_plain: std.ArrayListUnmanaged(u8) = .empty,
+    early_rx_seq: u64 = 0,
 };
 
 pub const NUM_SHARDS = 64;
@@ -79,6 +99,14 @@ pub const TlsEngine = struct {
     client_ca_len: usize = 0,
     client_trust: ?*TrustStore = null,
     shards: [NUM_SHARDS]TlsShard = undefined,
+
+    // 会话票据缓存（SIGHUP 不清理；跨连接共享，互斥锁保护）。
+    session_lock: Mutex = .{},
+    sessions: [session_cache_capacity]SessionTicket = [_]SessionTicket{.{}} ** session_cache_capacity,
+    session_cursor: usize = 0,
+    /// 0-RTT：是否在票据中开放 early_data 及单票上限。
+    early_data_enabled: bool = false,
+    max_early_data: u32 = 0,
 
     // 凭据切换与引用计数串行化；握手仅短暂持锁取引用，不覆盖密码学运算。
     cred_lock: Mutex = .{},
@@ -142,6 +170,7 @@ pub const TlsEngine = struct {
             var it = shard.conns.iterator();
             while (it.next()) |entry| {
                 entry.value_ptr.rx_buffer.deinit(self.allocator);
+                entry.value_ptr.early_plain.deinit(self.allocator);
             }
             shard.conns.deinit();
         }
@@ -153,6 +182,12 @@ pub const TlsEngine = struct {
             self.allocator.destroy(trust);
             self.client_trust = null;
         }
+    }
+
+    /// 0-RTT 早期数据策略（启动期设置；关闭时票据不携带 early_data 扩展）。
+    pub fn setEarlyData(self: *TlsEngine, enabled: bool, max_bytes: u32) void {
+        self.early_data_enabled = enabled;
+        self.max_early_data = if (enabled) @min(max_bytes, 65535) else 0; // allow-hardcoded: 0-RTT 上限防御值
     }
 
     /// mTLS 凭据快照（启动期设置；当前不支持热切换模式）。
@@ -408,6 +443,7 @@ pub const TlsEngine = struct {
         if (shard.conns.fetchRemove(conn_id)) |kv| {
             var conn = kv.value;
             conn.rx_buffer.deinit(self.allocator);
+            conn.early_plain.deinit(self.allocator);
         }
     }
 };

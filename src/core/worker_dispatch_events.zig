@@ -11,6 +11,7 @@ const ctx_mod = @import("../pipeline/context.zig");
 const build_options = @import("build_options");
 const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
 const worker_bridge = @import("worker_bridge.zig");
+const upstream_tls = @import("upstream_tls.zig");
 const swallowed = @import("swallowed.zig");
 const worker_stats = @import("worker_stats.zig");
 const tasks = @import("worker_dispatch_tasks.zig");
@@ -179,6 +180,7 @@ fn handleLateAccept(comptime Net: type, self: anytype, id: u64, ev: socket_trait
 fn driveLateAcceptedRecv(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.RequestContext, now: i128) void {
     if (ctx.req_t0_ns == 0) ctx.req_t0_ns = @intCast(now);
     if (!self.stepPipeline(id, ctx, "late-accept-recv")) return;
+    if (ctx.is_http2 and ctx.state != .Close) self.startPendingH2Proxies(id, ctx);
     if (ctx.state == .WriteTxBuffer) {
         if (isTlsConn(ctx, id)) {
             if (!self.stepPipelineTls(id, ctx, "late-accept-write")) return;
@@ -213,9 +215,24 @@ fn driveLateAcceptedRecv(comptime Net: type, self: anytype, id: u64, ctx: *ctx_m
     }
 }
 
-/// 已定位上下文的事件分发（桥接态优先）。
+/// 已定位上下文的事件分发（H2 流级代理 > 桥接态 > 标准）。
 fn dispatchConnEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.RequestContext, ev: socket_traits.SocketEvent, now: i128) void {
     ctx.last_active = now; // 更新活跃时间
+    // H2 回源复用连接：一条上游连接承载多条下游流，事件先交给会话分发。
+    if (ctx.h2_sess != null) {
+        self.h2SessionOnEvent(id, ctx, ev);
+        return;
+    }
+    // H2 下游代理的上游连接：不设 peer_id（否则会走字节透传），单独分流。
+    if (ctx.h2_link != null) {
+        self.h2ProxyOnEvent(id, ctx, ev);
+        return;
+    }
+    // H3 下游代理的上游连接。
+    if (ctx.h3_link != null) {
+        self.h3ProxyOnEvent(id, ctx, ev);
+        return;
+    }
     if (ctx.peer_id) |peer_id| {
         handleBridgedEvent(Net, self, id, ctx, peer_id, ev);
     } else {
@@ -262,7 +279,21 @@ fn handleBridgedEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.
         if (self.conn_map.get(id)) |owned_ctx| owned_ctx.close_reason = .bridge_error;
         self.closeConnection(id);
         self.closeConnection(peer_id);
+        return;
     };
+    // H2/H2C 上游 WS 隧道结束：同步关闭桥接两侧，让 H1 下游观察到连接关闭。
+    if (upstream_tls.wsTunnelEnded(ctx)) {
+        self.closeConnection(id);
+        self.closeConnection(peer_id);
+        return;
+    }
+    if (self.conn_map.get(peer_id)) |peer_ctx| {
+        if (upstream_tls.wsTunnelEnded(peer_ctx)) {
+            self.closeConnection(id);
+            self.closeConnection(peer_id);
+            return;
+        }
+    }
 }
 
 /// 标准连接事件分发。
@@ -296,7 +327,57 @@ fn handleStandardEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod
 }
 
 /// recv_ready：驱动 Pipeline、TLS 响应发送与发送队列。
+/// H1 下游 + `h3://` 合成上游：主动读取并丢弃客户端响应写出期间的额外数据，
+/// 以便 recv 返回 0/错误时立即感知对端关闭并取消上游任务（无需等到超时或写事件）。
+fn handleSyntheticDownstreamRecv(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.RequestContext) void {
+    var buf: [4096]u8 = undefined; // allow-hardcoded: 下行隧道读缓冲
+    var peer_closed = false;
+    while (true) {
+        const n = Net.recv(id, &buf) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => {
+                peer_closed = true;
+                break;
+            },
+        };
+        if (n == 0) {
+            peer_closed = true;
+            break;
+        }
+        if (ctx.synthetic_tunnel) {
+            if (@import("worker_ops_h3_upstream.zig").queueTunnelDataForOwner(self, @ptrCast(ctx), buf[0..n]) != n) {
+                ctx.close_reason = .bridge_error;
+                self.closeConnection(id);
+                return;
+            }
+        }
+    }
+    if (peer_closed) {
+        if (ctx.synthetic_tunnel) {
+            @import("worker_ops_h3_upstream.zig").queueTunnelEndForOwner(self, @ptrCast(ctx));
+        }
+        ctx.close_reason = .completion_closed;
+        self.closeConnection(id);
+        return;
+    }
+    if (ctx.tx_len > 0) {
+        worker_bridge.bridgeForward(Net, ctx, id, &[_]u8{}) catch |err| {
+            std.log.warn("Proxy(H3-up/H1): 下游续发失败 conn={}: {s}", .{ id, @errorName(err) });
+            ctx.close_reason = .bridge_error;
+            self.closeConnection(id);
+            return;
+        };
+    }
+    if (comptime @hasDecl(Net, "rearm")) Net.rearm(id);
+}
+
 fn handleRecvReadyEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.RequestContext, now: i128) void {
+    if (ctx.synthetic_upstream and ctx.peer_id == null and
+        (ctx.state == .Bridged or ctx.state == .ProxyConnecting))
+    {
+        handleSyntheticDownstreamRecv(Net, self, id, ctx);
+        return;
+    }
     self.local_stats.completion_recv_ready += 1;
     self.local_stats.stage_rx_from_shm += 1;
     // Phase 8 / Task 12.5 埋点：req_t0 = 事件感知时刻
@@ -306,6 +387,7 @@ fn handleRecvReadyEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mo
     // 驱动 HTTP Pipeline 处理请求
     self.path_diag.pipeline_calls.raw += 1;
     if (!self.stepPipeline(id, ctx, "recv_ready")) return;
+    if (ctx.is_http2 and ctx.state != .Close) self.startPendingH2Proxies(id, ctx);
     if (ctx.state == .ProxyConnecting and !ctx.proxy_started) {
         // P2: A 层 beginProxy 标记待建桥 → 缓存请求并发起异步外联
         self.onProxyIntent(id, ctx);

@@ -4,7 +4,7 @@
 //
 // 自 handler/static.zig 内聚拆分（P1 压缩）：逐级 openat + O_NOFOLLOW 的安全
 // 打开（防软链逃逸/非常规文件），以及按 Accept-Encoding 选择预压缩 sidecar
-// （`<file>.gz`/`.br`/`.zst`）。运行期不做压缩，保持零拷贝。
+// （`<file>.gz`/`.br`/`.zst`）。运行期 br/zstd/gzip 兜底见 runtime_compress.zig。
 // ============================================================================
 const std = @import("std");
 const static_encoding = @import("static_encoding.zig");

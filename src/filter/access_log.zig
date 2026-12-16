@@ -195,6 +195,27 @@ fn writeLineFor(server_ctx: *server_context.ServerContext, line: []const u8) voi
     }
 }
 
+/// 对端 IPv4 文本化（网络序低字节在前）；未知来源输出 "-"。
+fn formatPeer(buf: []u8, ip4: u32, known: bool) []const u8 {
+    if (!known) return "-";
+    return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+        @as(u8, @truncate(ip4)),
+        @as(u8, @truncate(ip4 >> 8)),
+        @as(u8, @truncate(ip4 >> 16)),
+        @as(u8, @truncate(ip4 >> 24)),
+    }) catch "-";
+}
+
+/// 从 H1 响应缓冲区首行提取状态码；非 H1 报文或未就绪返回 0。
+fn responseStatus(ctx: *const ctx_mod.RequestContext) u16 {
+    const wire = ctx.tx_buffer[0..@min(ctx.tx_len, ctx.tx_buffer.len)];
+    if (!std.mem.startsWith(u8, wire, "HTTP/")) return 0;
+    const sp = std.mem.indexOfScalar(u8, wire, ' ') orelse return 0;
+    const rest = wire[sp + 1 ..];
+    const end = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    return std.fmt.parseUnsigned(u16, rest[0..end], 10) catch 0;
+}
+
 pub const AccessLogFilter = struct {
     /// 记录一次请求已到达 worker 的事实。
     pub fn logIngress(ctx: *ctx_mod.RequestContext) void {
@@ -203,12 +224,14 @@ pub const AccessLogFilter = struct {
         const method = if (ctx.method.len == 0) "-" else ctx.method;
         const path = if (ctx.path.len == 0) "-" else ctx.path;
         const req_seq = ctx.request_count + 1;
+        var peer_buf: [16]u8 = undefined;
+        const peer = formatPeer(&peer_buf, ctx.peer_ip4, ctx.peer_known);
 
-        var buf: [512]u8 = undefined;
+        var buf: [640]u8 = undefined;
         const line = std.fmt.bufPrint(
             &buf,
-            "ts={d} phase=ingress conn={d} req_seq={d} method={s} path={s} keep_alive={} rx_len={} tx_len={}\n",
-            .{ now, ctx.id, req_seq, method, path, ctx.keep_alive, ctx.rx_len, ctx.tx_len },
+            "ts={d} phase=ingress conn={d} req_seq={d} peer={s} method={s} path={s} keep_alive={} rx_len={} tx_len={}\n",
+            .{ now, ctx.id, req_seq, peer, method, path, ctx.keep_alive, ctx.rx_len, ctx.tx_len },
         ) catch return;
 
         writeLineFor(ctx.server_ctx, line);
@@ -227,12 +250,15 @@ pub const AccessLogFilter = struct {
         const method = if (ctx.method.len == 0) "-" else ctx.method;
         const path = if (ctx.path.len == 0) "-" else ctx.path;
         const req_seq = ctx.request_count + 1;
+        var peer_buf: [16]u8 = undefined;
+        const peer = formatPeer(&peer_buf, ctx.peer_ip4, ctx.peer_known);
+        const status = responseStatus(ctx);
 
-        var buf: [512]u8 = undefined;
+        var buf: [640]u8 = undefined;
         const line = std.fmt.bufPrint(
             &buf,
-            "ts={d} phase=complete conn={d} req_seq={d} method={s} path={s} keep_alive={} rx_len={} tx_len={} duration_ns={}\n",
-            .{ now, ctx.id, req_seq, method, path, ctx.keep_alive, ctx.rx_len, ctx.tx_len, duration_ns },
+            "ts={d} phase=complete conn={d} req_seq={d} peer={s} status={d} method={s} path={s} keep_alive={} rx_len={} tx_len={} duration_ns={}\n",
+            .{ now, ctx.id, req_seq, peer, status, method, path, ctx.keep_alive, ctx.rx_len, ctx.tx_len, duration_ns },
         ) catch return;
 
         writeLineFor(ctx.server_ctx, line);
@@ -319,4 +345,59 @@ test "access_log: size-based rotation creates rotated files" {
 
     try std.testing.expect(fileExistsZ(path));
     try std.testing.expect(fileExistsZ(p1));
+}
+
+fn readFileZ(p: []const u8, out: []u8) ?[]const u8 {
+    var b: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (p.len == 0 or p.len > std.fs.max_path_bytes) return null;
+    @memcpy(b[0..p.len], p);
+    b[p.len] = 0;
+    const fd = std.os.linux.open(&b, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(fd) != .SUCCESS) return null;
+    defer _ = std.os.linux.close(@intCast(fd));
+    const n = std.os.linux.read(@intCast(fd), out.ptr, out.len);
+    if (std.os.linux.errno(n) != .SUCCESS) return null;
+    return out[0..@intCast(n)];
+}
+
+test "access_log: peer and response status are recorded" {
+    var peer_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("-", formatPeer(&peer_buf, 0, false));
+    const ip_bytes = [_]u8{ 10, 1, 2, 3 };
+    const ip4 = std.mem.readInt(u32, &ip_bytes, .little);
+    try std.testing.expectEqualStrings("10.1.2.3", formatPeer(&peer_buf, ip4, true));
+
+    const a = std.testing.allocator;
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    defer a.destroy(sc);
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/zlw_access_fields_{d}.log", .{std.os.linux.getpid()});
+    unlinkZ(path);
+    defer {
+        configureFor(sc, false, path);
+        unlinkZ(path);
+    }
+    configureFor(sc, true, path);
+
+    const arena = std.heap.ArenaAllocator.init(a);
+    var rx: [32]u8 = undefined;
+    var tx: [64]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 7, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..], .server_ctx = sc };
+    defer ctx.deinit();
+    ctx.method = "GET";
+    ctx.path = "/x";
+    ctx.peer_ip4 = ip4;
+    ctx.peer_known = true;
+    const resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    @memcpy(ctx.tx_buffer[0..resp.len], resp);
+    ctx.tx_len = resp.len;
+    try std.testing.expectEqual(@as(u16, 200), responseStatus(&ctx));
+
+    AccessLogFilter.logComplete(&ctx);
+    var out: [512]u8 = undefined;
+    const line = readFileZ(path, &out) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, line, "peer=10.1.2.3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "status=200") != null);
 }

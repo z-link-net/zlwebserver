@@ -13,6 +13,13 @@ pub fn findStream(ctx: *ctx_mod.RequestContext, stream_id: u32) ?*ctx_mod.H2Stre
     return null;
 }
 
+/// 流槽位在 `ctx.h2_streams` 中的下标：`ctx.h2_links` 与槽位一一对应，
+/// 协议层据此取回 worker 挂的代理 Link（扩展 CONNECT 隧道的数据转发需要）。
+pub fn slotIndex(ctx: *ctx_mod.RequestContext, s: *const ctx_mod.H2StreamState) usize {
+    const base = @intFromPtr(&ctx.h2_streams[0]);
+    return (@intFromPtr(s) - base) / @sizeOf(ctx_mod.H2StreamState);
+}
+
 /// 打开（或复用）流槽位。槽位满返回 null，由调用方回 REFUSED_STREAM。
 pub fn openStream(ctx: *ctx_mod.RequestContext, stream_id: u32) ?*ctx_mod.H2StreamState {
     if (findStream(ctx, stream_id)) |s| return s;

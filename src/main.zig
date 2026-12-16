@@ -76,6 +76,8 @@ test {
     _ = @import("core/http_error.zig");
     _ = @import("protocol/http1/parser_gen.zig");
     _ = @import("protocol/http1/upgrade_parse_test.zig");
+    _ = @import("protocol/http1/response_parse.zig");
+    _ = @import("protocol/http1/response_write.zig");
     _ = @import("pipeline/pipeline.zig");
     _ = @import("pipeline/pipeline_test.zig");
     _ = @import("pipeline/context.zig");
@@ -83,11 +85,13 @@ test {
     _ = @import("protocol/http2/session_test.zig");
     _ = @import("protocol/http2/client.zig");
     _ = @import("protocol/http2/client_test.zig");
+    _ = @import("protocol/http2/client_session.zig");
     _ = @import("filter/guard.zig");
     _ = @import("handler/static.zig");
     _ = @import("handler/static_conn_test.zig");
     _ = @import("handler/proxy.zig");
     _ = @import("handler/proxy_test.zig");
+    _ = @import("handler/proxy_request.zig");
     _ = @import("router/radix_router.zig");
     _ = @import("router/router_gen.zig");
     _ = @import("filter/rate_limit.zig");
@@ -123,6 +127,7 @@ test {
     _ = @import("core/worker_ops_test.zig");
     _ = @import("core/worker_ops_send.zig");
     _ = @import("core/worker_ops_accept.zig");
+    _ = @import("core/h2_proxy.zig");
     if (build_options.enable_zlstack) {
         _ = @import("core/decouple_test.zig");
     }

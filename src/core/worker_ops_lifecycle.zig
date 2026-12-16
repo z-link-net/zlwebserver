@@ -93,6 +93,14 @@ pub fn stepPipelineTls(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod
     return true;
 }
 
+/// 是否存在 H2 下游代理 Link（关闭路径的 O(h2_max_streams) 预检）。
+fn hasH2Links(ctx: *const ctx_mod.RequestContext) bool {
+    for (ctx.h2_links) |slot| {
+        if (slot != null) return true;
+    }
+    return false;
+}
+
 /// 关闭连接：从 conn_map 移除，释放缓冲区，归还到池，更新统计计数器
 pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
     const server_ctx = if (@hasField(@TypeOf(self.*), "server_ctx")) self.server_ctx else &server_context.global;
@@ -108,6 +116,18 @@ pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
         _ = shared.global_state.connections_destroyed.fetchAdd(1, .monotonic);
         const ctx = kv.value;
         const self_peer = ctx.peer_id; // 级联回收需在 ctx 销毁前捕获对端（P1）
+        // H2 下游代理：上游侧解绑，下游侧标记 Link 并关闭其上游（Link 延迟回收）。
+        if (ctx.h2_link != null or hasH2Links(ctx)) {
+            @import("worker_ops_proxy.zig").detachH2LinksOnClose(Net, self, id, ctx);
+        }
+        // H3 下游代理：上游连接关闭时按响应 EOF 收尾 Link。
+        if (ctx.h3_link != null) {
+            @import("worker_ops_h3_proxy.zig").detachH3LinkOnClose(Net, self, id, ctx);
+        }
+        // H1 下游 H3 上游任务：连接关闭时取消并释放，避免悬垂 owner。
+        if (@hasField(@TypeOf(self.*), "h3_up_count") and self.h3_up_count > 0) {
+            @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(ctx));
+        }
         // least_conn 计数回收：上游桥端关闭时对命中节点 active_conns -1。
         if (ctx.role == .upstream) {
             if (ctx.proxy_node) |np| {

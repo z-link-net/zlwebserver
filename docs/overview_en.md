@@ -109,12 +109,21 @@ Exact response bytes, status codes and per-protocol differences:
 
 ## 6. Known limitations
 
-- Reverse proxy is disabled by default and proxy bridging is H1-only; H2/H3 proxy
-  requests return `502`.
+- Reverse proxy is disabled by default. H1/H2/H3 downstream clients can proxy to
+  H1, TLS H1, H2C/TLS H2 and `h3://` QUIC upstreams (`h3://` is IPv4-only and
+  reuses worker-level QUIC sessions; H2/H2C upstreams use a session pool with
+  connect coalescing; non-`h3://` H1/H2 upstreams still open one connection per
+  request).
 - No authentication / access-control layer is built in.
-- WebSocket is byte-transparent pass-through over the proxy bridge; end-to-end
-  `wscat` verification still belongs to dual-host integration.
-- gRPC proxying is intentionally shelved.
+- WebSocket: H1 `Upgrade: websocket`, H2 RFC 8441 extended CONNECT and H3
+  RFC 9220 extended CONNECT are supported as bidirectional proxy tunnels to
+  H1/TLS H1/H2C/TLS H2 and `h3://` QUIC upstreams (H3 downstream tunnels require
+  the native QUIC engine; `h3://` tunnels reuse the worker QUIC session pool).
+  Loopback chain tests pass; end-to-end `wscat`/dual-host verification still
+  belongs to integration.
+- gRPC: H2 downstream to H2C/TLS H2 upstream works (request/response trailers
+  pass through; upstream session reuse is supported); other combinations and
+  dual-host verification remain integration work.
 - `radix_router` now backs runtime `[[routes]]`; filter plugins and `task_pool` remain unwired scaffolding.
 - The bundled TLS certificate is `TEST-ONLY-INSECURE` and must be replaced for
   production.

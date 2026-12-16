@@ -15,10 +15,43 @@ const router_gen = @import("../../router/router_gen.zig");
 const hpack = @import("hpack.zig");
 const parser_gen = @import("../http1/parser_gen.zig");
 const preflight = @import("../../filter/preflight.zig");
+const proxy_request = @import("../../handler/proxy_request.zig");
+const proxy_mod = @import("../../handler/proxy.zig");
+const h2_proxy = @import("../../core/h2_proxy.zig");
 
 const c = @import("session_constants.zig");
 const resp = @import("session_response.zig");
 const stream = @import("session_stream.zig");
+
+/// 请求 trailers 字段校验：合法 token 名 + 头值不得含 CR/LF/NUL。
+fn validTrailerField(name: []const u8, value: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or switch (ch) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    for (value) |ch| {
+        if (ch == 0 or ch == '\r' or ch == '\n') return false;
+    }
+    return true;
+}
+
+/// trailers 中不得透传的字段：逐跳头与消息定界/路由头（RFC 9113 §8.1.2）。
+fn isDroppedTrailer(name: []const u8) bool {
+    const dropped = [_][]const u8{
+        "connection",          "keep-alive",          "proxy-connection",
+        "proxy-authenticate",  "proxy-authorization", "te",
+        "trailer",             "transfer-encoding",   "upgrade",
+        "host",                "content-length",
+    };
+    for (dropped) |d| {
+        if (std.ascii.eqlIgnoreCase(name, d)) return true;
+    }
+    return false;
+}
 
 /// 从 :method 伪头字面量映射到内部 Method（未知一律 GET，与旧行为一致）。
 fn methodFromPseudo(v: []const u8) http_types.Method {
@@ -28,6 +61,7 @@ fn methodFromPseudo(v: []const u8) http_types.Method {
     if (std.mem.eql(u8, v, "HEAD")) return .HEAD;
     if (std.mem.eql(u8, v, "OPTIONS")) return .OPTIONS;
     if (std.mem.eql(u8, v, "PATCH")) return .PATCH;
+    if (std.mem.eql(u8, v, "CONNECT")) return .CONNECT;
     return .GET;
 }
 
@@ -135,11 +169,23 @@ fn dispatchHeaderBlock(
             stream.releaseStream(ctx, existing);
             return;
         }
+        var trailer_entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
+        var tcnt: usize = 0;
         for (hp_headers[0..n]) |h| {
             if (h.name.len > 0 and h.name[0] == ':') {
                 resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
                 stream.releaseStream(ctx, existing);
                 return;
+            }
+            if (!validTrailerField(h.name, h.value)) {
+                resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+                stream.releaseStream(ctx, existing);
+                return;
+            }
+            if (isDroppedTrailer(h.name)) continue;
+            if (tcnt < trailer_entries.len) {
+                trailer_entries[tcnt] = .{ .name = h.name, .value = h.value };
+                tcnt += 1;
             }
         }
         if (existing.expect_len) |want| {
@@ -151,18 +197,43 @@ fn dispatchHeaderBlock(
         }
         var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
         const held = loadRequestHeaders(existing, entries[0..]);
-        respondStream(ctx, existing, stream_id, existing.method, existing.getPath(), existing.body.items, held);
+        respondStream(ctx, existing, stream_id, existing.method, existing.getPath(), existing.body.items, held, trailer_entries[0..tcnt]);
         return;
     }
 
     var req_path: []const u8 = "/";
     var req_method: http_types.Method = .GET;
+    var req_protocol: []const u8 = "";
+    var req_scheme: []const u8 = "";
+    var req_authority: []const u8 = "";
+    var method_raw: []const u8 = "";
+    var has_path = false;
     for (hp_headers[0..n]) |h| {
         if (std.mem.eql(u8, h.name, ":path")) {
             req_path = h.value;
+            has_path = true;
         } else if (std.mem.eql(u8, h.name, ":method")) {
+            method_raw = h.value;
             req_method = methodFromPseudo(h.value);
+        } else if (std.mem.eql(u8, h.name, ":protocol")) {
+            req_protocol = h.value;
+        } else if (std.mem.eql(u8, h.name, ":scheme")) {
+            req_scheme = h.value;
+        } else if (std.mem.eql(u8, h.name, ":authority")) {
+            req_authority = h.value;
         }
+    }
+    const is_connect = std.mem.eql(u8, method_raw, "CONNECT");
+    // RFC 8441 §4：`:protocol` 只能随 CONNECT 出现，其它方法带该伪头一律 PROTOCOL_ERROR。
+    if (req_protocol.len > 0 and !is_connect) {
+        resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+        return;
+    }
+    const ws = req_protocol.len > 0 and std.ascii.eqlIgnoreCase(req_protocol, "websocket");
+    // 扩展 CONNECT 必须带 :scheme 与 :path（RFC 8441 §4），否则协议错误。
+    if (req_protocol.len > 0 and (!has_path or req_scheme.len == 0)) {
+        resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
+        return;
     }
 
     // P0：槽位满回 REFUSED_STREAM（避免客户端悬挂）
@@ -174,6 +245,20 @@ fn dispatchHeaderBlock(
     slot.setPath(req_path);
     slot.body.clearRetainingCapacity();
     slot.expect_len = null;
+    if (req_protocol.len > 0 and !ws) {
+        // 不认识的扩展协议：按 RFC 8441 §4 用 501 拒绝（而不是当成普通请求转发）。
+        emitSimpleResponse(ctx, slot, stream_id, 501, "unsupported :protocol");
+        return;
+    }
+    if (is_connect and req_protocol.len == 0) {
+        // 传统 CONNECT（隧道到任意主机）不在代理语义内：501，避免被误当作 GET 转发。
+        emitSimpleResponse(ctx, slot, stream_id, 501, "CONNECT tunneling not supported");
+        return;
+    }
+    if (ws) {
+        startWsProxyStream(ctx, slot, stream_id, req_path, req_authority, hp_headers[0..n], end_stream);
+        return;
+    }
     for (hp_headers[0..n]) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
             slot.expect_len = std.fmt.parseUnsigned(usize, h.value, 10) catch null;
@@ -193,7 +278,7 @@ fn dispatchHeaderBlock(
         for (hp_headers[0..n], 0..) |h, i| {
             entries[i] = .{ .name = h.name, .value = h.value };
         }
-        respondStream(ctx, slot, stream_id, req_method, req_path, &.{}, entries[0..n]);
+        respondStream(ctx, slot, stream_id, req_method, req_path, &.{}, entries[0..n], &.{});
     }
     // 无 END_STREAM：等待后续 DATA 汇聚请求体
 }
@@ -207,6 +292,7 @@ fn respondStream(
     path: []const u8,
     body: []const u8,
     hdr_entries: []const http_types.HeaderEntry,
+    trailers: []const http_types.HeaderEntry,
 ) void {
     // WAF L3/L4 + 令牌桶限流：判定顺序收敛到 filter/preflight.zig（H2 是 TCP 连接，
     // ctx.peer_ip4/peer_known 在 accept 已填）。命中回**帧内** 403/429：
@@ -240,7 +326,13 @@ fn respondStream(
         .stream_id = stream_id,
         .headers = .{ .entries = hdr_entries },
         .body = body,
+        .trailers = trailers,
     };
+    // 下游 H2 命中 [proxy] 前缀：转为流级异步回源，不再同步回 502。
+    if (h2_proxy.isProxyHit(ctx, &req)) {
+        startProxyStream(ctx, s, stream_id, &req);
+        return;
+    }
     var res = http_types.HttpResponse{};
     router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
 
@@ -258,6 +350,89 @@ fn respondStream(
     }
     ctx.request_count += 1;
     hot.responseComplete();
+}
+
+/// 帧内简易响应（错误/拒绝）：写完头与体后回收槽位。
+fn emitSimpleResponse(
+    ctx: *ctx_mod.RequestContext,
+    s: *ctx_mod.H2StreamState,
+    stream_id: u32,
+    status: u16,
+    msg: []const u8,
+) void {
+    if (!resp.emitResponseHeaders(ctx, stream_id, status, msg.len > 0)) {
+        stream.releaseStream(ctx, s);
+        return;
+    }
+    if (msg.len == 0) {
+        stream.releaseStream(ctx, s);
+        return;
+    }
+    resp.sendResponseBody(ctx, s, stream_id, msg, false);
+}
+
+/// RFC 8441 扩展 CONNECT(websocket)：构造 H1 升级请求并标记 WS 隧道意图。
+/// 与普通请求不同，**立即派发**（不等 END_STREAM）：隧道流在会话期间一直开着，
+/// 后续 DATA 由 `handleDataFrame` 直接转进 Link 的上游待发队列。
+fn startWsProxyStream(
+    ctx: *ctx_mod.RequestContext,
+    s: *ctx_mod.H2StreamState,
+    stream_id: u32,
+    path: []const u8,
+    authority: []const u8,
+    hp_headers: []const hpack.HeaderField,
+    end_stream: bool,
+) void {
+    var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
+    var cnt: usize = 0;
+    for (hp_headers) |h| {
+        if (h.name.len == 0 or h.name[0] == ':') continue;
+        if (cnt >= entries.len) break;
+        entries[cnt] = .{ .name = h.name, .value = h.value };
+        cnt += 1;
+    }
+    const out = proxy_request.buildWsUpgradeRequest(ctx.conn_gpa, path, authority, entries[0..cnt]) catch {
+        emitSimpleResponse(ctx, s, stream_id, h2_proxy.status_bad_gateway, "websocket upgrade build failed");
+        return;
+    };
+    s.body.clearAndFree(ctx.conn_gpa);
+    s.proxy_req = out;
+    s.proxy_ws = true;
+    // 客户端已在 HEADERS 上半关闭：握手后即关闭上游（由 worker 读该标记）。
+    s.proxy_ws_down_end = end_stream;
+    s.proxy_intent = true;
+}
+
+/// H2 流级代理：构造 H1 请求字节并标记 intent，建连由 worker 在下一轮完成。
+/// 构造失败/超限按帧内错误响应收尾（不能把 502 留给 router_gen，否则会
+/// 与服务端「H2 一律 502」的限制混淆）。
+fn startProxyStream(
+    ctx: *ctx_mod.RequestContext,
+    s: *ctx_mod.H2StreamState,
+    stream_id: u32,
+    req: *const http_types.HttpRequest,
+) void {
+    const out = proxy_request.buildH1Request(
+        ctx.conn_gpa,
+        req.method.asString(),
+        req.uri,
+        req.host() orelse "",
+        req.headers.entries,
+        req.body,
+        req.trailers,
+    ) catch {
+        h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_bad_gateway);
+        return;
+    };
+    if (out.len > proxy_mod.paramsFor(ctx.server_ctx).max_buffered_request) {
+        ctx.conn_gpa.free(out);
+        h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_payload_too_large);
+        return;
+    }
+    // 请求体已并入 H1 请求字节，释放流槽里的副本，避免峰值 2×body。
+    s.body.clearAndFree(ctx.conn_gpa);
+    s.proxy_req = out;
+    s.proxy_intent = true;
 }
 
 /// SETTINGS 帧（RFC 7540 §6.5）。
@@ -421,6 +596,31 @@ pub fn handleDataFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_flags
     }
     const is_end_stream = (frame_flags & 0x01) != 0;
     if (stream.findStream(ctx, stream_id)) |s| {
+        if (s.proxy_ws) {
+            // RFC 8441 隧道：DATA 负载逐帧转给上游连接，不做请求体汇聚。
+            resp.accountRx(ctx, s, data.len);
+            const idx = stream.slotIndex(ctx, s);
+            const raw = if (idx < ctx.h2_links.len) ctx.h2_links[idx] else null;
+            const link: ?*h2_proxy.Link = if (raw) |p| @ptrCast(@alignCast(p)) else null;
+            if (data.len > 0) {
+                const ok = if (link) |l| h2_proxy.queueWsPayload(l, ctx.conn_gpa, data) else false;
+                if (!ok) {
+                    resp.writeRstStream(ctx, stream_id, c.ERR_CANCEL);
+                    stream.releaseStream(ctx, s);
+                    return;
+                }
+            }
+            if (is_end_stream) {
+                if (link) |l| {
+                    h2_proxy.markWsDownEnd(l);
+                } else {
+                    // 上游 Link 已回收：直接重置下游流
+                    resp.writeRstStream(ctx, stream_id, c.ERR_CANCEL);
+                    stream.releaseStream(ctx, s);
+                }
+            }
+            return;
+        }
         // P2-config：请求体上限沿用 max_body_bytes（与 H1 同一配置）
         if (s.body.items.len + data.len > parser_gen.max_body_bytes) {
             resp.writeRstStream(ctx, stream_id, c.ERR_CANCEL);
@@ -456,7 +656,7 @@ pub fn handleDataFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_flags
             }
             var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
             const held = loadRequestHeaders(s, entries[0..]);
-            respondStream(ctx, s, stream_id, s.method, s.getPath(), s.body.items, held);
+            respondStream(ctx, s, stream_id, s.method, s.getPath(), s.body.items, held, &.{});
         }
     } else {
         // 已重置/从未打开的僵尸流：不缓存数据，但必须归还连接级窗口 (§6.1)

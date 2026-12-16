@@ -496,3 +496,110 @@ test "h2 client: stalled send window bounds queued body" {
     try testing.expectError(error.UpstreamBodyBacklog, c.writeRequestBody(body));
     try testing.expect(c.isFinished());
 }
+
+test "h2 client: request header names are lowercased for HTTP/2" {
+    var c = try Client.init(testing.allocator, "http", "up.test");
+    defer c.deinit();
+    try c.writeRequest(
+        "POST /p HTTP/1.1\r\nHost: up.test\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\n\r\nhi",
+    );
+
+    var off: usize = 0;
+    const out = c.pendingOutput();
+    try testing.expect(std.mem.startsWith(u8, out, PREFACE));
+    off += PREFACE.len;
+    _ = nextFrame(out, &off).?; // SETTINGS
+    const headers = nextFrame(out, &off).?;
+    try testing.expectEqual(FrameType.headers, headers.ftype);
+
+    var decoder = hpack.Decoder.init(testing.allocator);
+    defer decoder.reset();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    decoder.beginRequest(arena.allocator());
+    var decoded: [16]hpack.HeaderField = undefined;
+    const n = try decoder.decode(headers.payload, &decoded);
+
+    var saw_cl = false;
+    var saw_ae = false;
+    for (decoded[0..n]) |h| {
+        for (h.name) |ch| try testing.expect(!std.ascii.isUpper(ch));
+        if (std.mem.eql(u8, h.name, "content-length")) saw_cl = true;
+        if (std.mem.eql(u8, h.name, "accept-encoding")) saw_ae = true;
+    }
+    try testing.expect(saw_cl);
+    try testing.expect(saw_ae);
+}
+
+test "h2 client: H1 websocket upgrade translated to extended CONNECT tunnel" {
+    var c = try Client.init(testing.allocator, "http", "plain.test");
+    defer c.deinit();
+    const req = "GET /chat HTTP/1.1\r\nHost: ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: echo\r\n\r\n";
+    try c.writeRequest(req);
+
+    var off: usize = PREFACE.len;
+    const settings = nextFrame(c.pendingOutput(), &off).?;
+    try testing.expectEqual(FrameType.settings, settings.ftype);
+    const headers = nextFrame(c.pendingOutput(), &off).?;
+    try testing.expectEqual(FrameType.headers, headers.ftype);
+    try testing.expect(headers.flags & Flag.end_stream == 0);
+
+    var decoder = hpack.Decoder.init(testing.allocator);
+    defer decoder.reset();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    decoder.beginRequest(arena.allocator());
+    var decoded: [16]hpack.HeaderField = undefined;
+    const n = try decoder.decode(headers.payload, &decoded);
+    var saw_method = false;
+    var saw_proto = false;
+    var saw_path = false;
+    var saw_auth = false;
+    var saw_sp = false;
+    for (decoded[0..n]) |h| {
+        if (std.mem.eql(u8, h.name, ":method") and std.mem.eql(u8, h.value, "CONNECT")) saw_method = true;
+        if (std.mem.eql(u8, h.name, ":protocol") and std.mem.eql(u8, h.value, "websocket")) saw_proto = true;
+        if (std.mem.eql(u8, h.name, ":path") and std.mem.eql(u8, h.value, "/chat")) saw_path = true;
+        if (std.mem.eql(u8, h.name, ":authority") and std.mem.eql(u8, h.value, "ws.test")) saw_auth = true;
+        if (std.mem.eql(u8, h.name, "sec-websocket-protocol") and std.mem.eql(u8, h.value, "echo")) saw_sp = true;
+        try testing.expect(!std.mem.eql(u8, h.name, "sec-websocket-key"));
+        try testing.expect(!std.mem.eql(u8, h.name, "upgrade"));
+        try testing.expect(!std.mem.eql(u8, h.name, "connection"));
+    }
+    try testing.expect(saw_method and saw_proto and saw_path and saw_auth and saw_sp);
+
+    // 后续下行字节直接作为隧道 DATA 帧（无 END_STREAM）。
+    c.consumeOutput(c.pendingOutput().len);
+    try c.writeRequest("PING-0");
+    var pos: usize = 0;
+    const df = nextFrame(c.pendingOutput(), &pos).?;
+    try testing.expectEqual(FrameType.data, df.ftype);
+    try testing.expectEqualStrings("PING-0", df.payload);
+    try testing.expect(df.flags & Flag.end_stream == 0);
+
+    // 上游 200 + 隧道载荷 → 合成 H1 101（按下游 key 重算 Accept）+ 原始字节。
+    var block: std.ArrayListUnmanaged(u8) = .empty;
+    defer block.deinit(testing.allocator);
+    try encodeServerHeaders(&block, &.{
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "sec-websocket-protocol", .value = "echo" },
+    });
+    var fbuf: [512]u8 = undefined;
+    var stream: std.ArrayListUnmanaged(u8) = .empty;
+    defer stream.deinit(testing.allocator);
+    try stream.appendSlice(testing.allocator, frameBytes(FrameType.headers, Flag.end_headers, 1, block.items, &fbuf));
+    try stream.appendSlice(testing.allocator, frameBytes(FrameType.data, 0, 1, "PONG-0", &fbuf));
+    try stream.appendSlice(testing.allocator, frameBytes(FrameType.data, Flag.end_stream, 1, "PONG-1", &fbuf));
+    try c.feed(stream.items);
+
+    const plain = c.plaintext();
+    try testing.expect(std.mem.startsWith(u8, plain, "HTTP/1.1 101 Switching Protocols\r\n"));
+    try testing.expect(std.mem.indexOf(u8, plain, "Upgrade: websocket\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "Connection: Upgrade\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "sec-websocket-protocol: echo\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, plain, "\r\n\r\nPONG-0PONG-1"));
+    try testing.expect(std.mem.indexOf(u8, plain, "Transfer-Encoding") == null);
+    try testing.expect(c.isFinished());
+}
