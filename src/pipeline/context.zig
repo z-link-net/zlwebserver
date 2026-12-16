@@ -48,6 +48,15 @@ pub const h2_max_streams: usize = @max(1, @min(build_options.h2_max_streams, 128
 /// 不再静默截断为 64 —— fail-closed，防御畸形/超大头部块）。
 pub const h2_max_headers: usize = 128;
 
+/// HTTP/2 优先级节点（RFC 7540 §5.3 依赖树）：仅记录最近 PRIORITY/HEADERS
+/// 声明的依赖、权重；存在活跃流集合的上限以内，超出后按最近使用淘汰。
+pub const H2PriorityEntry = struct {
+    stream_id: u32 = 0,
+    parent: u32 = 0,
+    weight: u16 = 16,
+    used_seq: u32 = 0,
+};
+
 /// HTTP/2 聚合头部块（HEADERS + CONTINUATION）总字节上限，防无界 CONTINUATION 灌注。
 pub const h2_max_header_block_bytes: usize = 64 * 1024;
 
@@ -358,6 +367,17 @@ pub const RequestContext = struct {
     h2_hdr_block: std.ArrayListUnmanaged(u8) = .empty,
     /// 聚合中的头部块所属流 ID（h2_hdr_pending=true 时有效）
     h2_hdr_stream_id: u32 = 0,
+    /// HTTP/2 优先级树表（PRIORITY 帧/HEADERS 优先级标志，按最近使用排序）。
+    h2_priorities: [h2_max_streams + 8]H2PriorityEntry = [_]H2PriorityEntry{.{}} ** (h2_max_streams + 8),
+    h2_priority_count: usize = 0,
+    h2_priority_seq: u32 = 0,
+    /// 服务端推送：对端 SETTINGS_ENABLE_PUSH（默认允许）与下一个推送流 ID（偶数）。
+    h2_peer_enable_push: bool = true,
+    h2_next_push_id: u32 = 2,
+    /// 当前请求的 :authority / :scheme（推送 PUSH_PROMISE 复用）。
+    h2_authority_buf: [128]u8 = undefined,
+    h2_authority_len: usize = 0,
+    h2_scheme_https: bool = false,
     /// 是否存在进行中的头部块聚合（收到无 END_HEADERS 的 HEADERS 后置 true）
     h2_hdr_pending: bool = false,
     /// 聚合块的 END_STREAM 标志（仅出现在 HEADERS 帧，CONTINUATION 不携带）

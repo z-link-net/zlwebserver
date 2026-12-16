@@ -27,6 +27,7 @@ const preflight = @import("../filter/preflight.zig");
 const ctx_mod = @import("context.zig");
 const http_error = @import("../core/http_error.zig");
 const parser = @import("../protocol/http1/parser_gen.zig");
+const h2_frames = @import("../protocol/http2/session_frames.zig");
 const pipeline_parse_error = @import("pipeline_parse_error.zig");
 const pipeline_continue = @import("pipeline_continue.zig");
 const simd_parser = @import("../protocol/http1/simd_parser.zig").SimdParser;
@@ -735,6 +736,16 @@ fn finishResponse(ctx: *ctx_mod.RequestContext) StateFlow {
         return .loop;
     }
     ctx.resetForNextRequest();
+    if (ctx.is_http2) {
+        // H2：tx_buffer 排空只代表本批帧发出；把窗口允许的滞留响应体继续灌入
+        // tx_buffer 并保持 WriteTxBuffer 状态继续发送（大静态文件不再停在 4KB）。
+        h2_frames.flushAllPendingStreams(ctx);
+        if (ctx.tx_len > 0) {
+            ctx.tx_off = 0;
+            ctx.state = .WriteTxBuffer;
+            return .loop;
+        }
+    }
     if (ctx.rx_len > 0) {
         ctx.state = .ParseComptime;
         return .loop;

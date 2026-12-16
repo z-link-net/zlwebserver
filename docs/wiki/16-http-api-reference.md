@@ -23,8 +23,8 @@
 | 1 | 精确 `/api/trailers` | 200 `trailers-ok` + 响应 trailers（H1 chunked 尾块 / H2 trailing HEADERS） | H1 / H2 / H3 |
 | 2 | `[[routes]]` 动态路由（radix，`:name` 段参数） | 配置的静态状态/正文 | H1 / H2 / H3 |
 | 2 | `[[redirects]]` 前缀重定向 | 3xx + `Location` | H1 / H2 / H3 |
-| 3 | `[proxy].path_prefix`（默认 `/api`）或 `[[sites]].proxy_prefix` **且按 `/` 段边界命中** | H1：异步字节桥（支持 H1/TLS H1/H2/H2C 上游）；H2：流级异步回源（支持 H1/TLS H1/H2C/TLS H2 上游 + `h3://` QUIC 上游，前者会话池 + 建连合并）；H3：流级异步回源（H1/TLS H1/H2C/TLS H2 + `h3://`，响应流式写回并转发 trailers）；H1：代理桥 + `h3://` 非阻塞 H3 任务（合成响应分块写出） | H1 / H2 / H3 均完整（H3 下游上游侧无会话池；`h3://` 仅 IPv4、worker 内会话池按节点复用 QUIC 连接） |
-| 4 | 静态根下存在的文件 | 200 文件内容（条件请求 304、单段 Range 206/416、压缩协商） | H1：`StaticHandler` 流式；H2/H3：`getFileData` 整块 |
+| 3 | `[proxy].path_prefix`（默认 `/api`）或 `[[sites]].proxy_prefix` **且按 `/` 段边界命中** | H1：异步字节桥（支持 H1/TLS H1/H2/H2C 上游）；H2：流级异步回源（支持 H1/TLS H1/H2C/TLS H2 上游 + `h3://` QUIC 上游，H2/H2C/TLS H2 走会话池 + 建连合并）；H3：流级异步回源（H1/TLS H1/H2C/TLS H2 + `h3://`，H2/H2C/TLS H2 走会话池 + 建连合并，响应流式写回并转发 trailers、支持响应压缩）；H1 另有代理桥 + `h3://` 非阻塞 H3 任务（合成响应分块写出） | H1 / H2 / H3 均完整（H1/TLS H1 上游每流一条连接；`h3://` 仅 IPv4、worker 内会话池按节点复用 QUIC 连接） |
+| 4 | 静态根下存在的文件 | 200 文件内容（条件请求 304、单段 Range 206/416、压缩协商） | H1：`StaticHandler` 零拷贝流式；H2/H3：mmap `FileMeta` + `body_stable` 分片流式 |
 | 5 | 其余 | 404 | H1 / H2 / H3 |
 
 段边界规则：`/api/users` 命中 `/api` 前缀；`/apifile` **不命中**（防前缀劫持）。优先顺序：精确路由 → 动态路由 → 重定向 → 代理 → 静态 → 404。
@@ -107,8 +107,8 @@ Connection: keep-alive | close
 
 - **Alt-Svc**：H1 静态响应不带；H2/H3 统一静态路径（`fillStaticHeaders`）带 `alt-svc`，并带相同实体头（date/server/etag/last-modified/cache-control/accept-ranges/vary）。
 - MIME 覆盖 `.html/.htm/.css/.js/.mjs/.json/.map/.xml/.txt/.svg/.png/.jpg/.jpeg/.gif/.webp/.ico/.woff/.woff2/.ttf/.wasm/.pdf/.mp4` 等，未知回落 `application/octet-stream`。
-- **条件请求 / Range**（三协议一致）：`If-None-Match` 优先，其次 `If-Modified-Since` → **304**；单段 `Range: bytes=` → **206**（带 `Content-Range`）或 **416**（`Content-Range: bytes */<size>`，空体）。仅静态资源支持。
-- **压缩**：按 `Accept-Encoding` 优先发送已有预压缩 sidecar（`.gz/.br/.zst`）；`static_runtime_compress=true` 时 sidecar 未命中可现场编码 br/zstd/gzip（同时接受多种时优先 br→zstd→gzip，大小区间/MIME 白名单、跳过 Range、每线程 4 槽 LRU 缓存按编码分别缓存）；br/zstd 依赖运行期动态库，缺失时自动跳过；`Content-Length` 与 `ETag` 按所选表示计算。
+- **条件请求 / Range**（三协议一致）：`If-None-Match` 优先，其次 `If-Modified-Since` → **304**；单段 `Range: bytes=` → **206**（带 `Content-Range`）或 **416**（`Content-Range: bytes */<size>`，空体）。覆盖静态资源、H2/H3 内置/动态路由与 H1 内置 `/`、`/api/status`、`/echo`、`/api/trailers`；代理路径把 `Range` 原样转发上游并透传 206，不对流式代理响应二次切片。
+- **压缩**：按 `Accept-Encoding` 优先发送已有预压缩 sidecar（`.gz/.br/.zst`）；`static_runtime_compress=true` 时 sidecar 未命中可现场编码 br/zstd/gzip（同时接受多种时优先 br→zstd→gzip，大小区间/MIME 白名单、跳过 Range、每线程 4 槽 LRU 缓存按编码分别缓存）；br/zstd 依赖运行期动态库，缺失时自动跳过；`Content-Length` 与 `ETag` 按所选表示计算。H2/H3 下游代理的 200 定长可压缩响应按同一压缩引擎在响应体收齐后压缩并改写响应头；H1 透明字节桥不压缩。
 - **方法语义**：静态命中时非 GET/HEAD → **405** + `Allow`；`OPTIONS`（含 `OPTIONS *`）→ `Allow`（静态 OPTIONS 为 204）。
 - 静态根下文件不存在 → 404；静态根为空或路径畸形时走旧式 404 模板（带 Alt-Svc）。
 
@@ -141,7 +141,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 | 101 | ✅ | h2c Upgrade 切换、代理透传上游 WebSocket 101 |
 | 200 | ✅ | 路由 / 静态命中 |
 | 204 | ✅ | 静态 `OPTIONS` |
-| 206 | ✅ | 静态单段 Range |
+| 206 | ✅ | 单段 Range（静态 / H2/H3 内置与动态 / H1 内置路由；代理透传上游 206） |
 | 304 | ✅ | 静态条件请求 |
 | 400 | ✅ | 其他解析失败（obs-fold / CL 冲突 / TE+CL / 非法字符）；H2 协议错误不降级为 400，而是 RST/GOAWAY |
 | 403 | ✅ | 防火墙（需 posix 后端或 H3 透传身份） |
@@ -149,7 +149,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 | 405 | ✅ | 静态非 GET/HEAD |
 | 411 | ✅ | 非 chunked / 重复 `Transfer-Encoding`；精确 chunked 正常解析 |
 | 413 | ✅ | 超限 |
-| 416 | ✅ | 静态 Range 越界 |
+| 416 | ✅ | Range 越界（同上） |
 | 417 | ✅ | 未知 `Expect`（仅支持 `100-continue`） |
 | 429 | ✅ | 限流 |
 | 502 | ✅ | 代理失败（含 H3 上游失败） |
@@ -174,8 +174,8 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 | 维度 | HTTP/1.1 | HTTP/2 | HTTP/3 |
 |------|----------|--------|--------|
 | 路由 | 精确 + 动态 + 重定向 + 代理 + 静态 | 同左 | 同左（代理仍回 502） |
-| 静态大文件 | `StaticHandler` 零拷贝流式 | `getFileData` 整块进响应体 | 同 H2 |
-| 代理 | 异步字节桥，支持 H1/TLS H1/H2/H2C 上游 | 流级异步回源，支持 H1/TLS H1/H2C/TLS H2 上游（会话池 + 建连合并） | 同步 502 |
+| 静态大文件 | `StaticHandler` 零拷贝流式 | mmap `FileMeta` + `body_stable` 按流控分片 | 同 H2（native 引擎按 64 KiB 窗口分片写回） |
+| 代理 | 异步字节桥，支持 H1/TLS H1/H2/H2C 上游 | 流级异步回源，支持 H1/TLS H1/H2C/TLS H2 + `h3://`（H2/H2C/TLS H2 会话池 + 建连合并） | 流级异步回源（H2/H2C/TLS H2 会话池 + 建连合并；`h3://` 会话池；响应 trailers/压缩） |
 | 安全拒绝 | 明文 403/429 + 关连接 | 帧内 403/429 | 帧内 403/429 |
 | `Alt-Svc` | 路由模板带；静态响应不带 | 统一静态路径带；handler 未给头时默认模板含 alt-svc | handler 未给头时由 adapter 默认模板注入；静态头带 alt-svc |
 | `ETag`/`Last-Modified`/`Cache-Control`/`304`/`Range` | 静态响应带 | 静态响应带（同语义） | 静态响应带（同语义） |
@@ -184,10 +184,10 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 ## 7. 与客户端/CDN 的兼容性提醒
 
 1. **内置精确路由（`/`、`/api/status`、`/echo`）为手写模板**，不带 `Date`/`Server`/`Vary`/`ETag`/`Last-Modified`；静态响应带全套实体头。
-2. **304 / Range 仅限静态资源**：达 304 的静态请求无 body；代理与内置路由无 Range 语义。
+2. **304 / Range 覆盖静态与内置/动态路由**：304 仅静态条件请求；单段 Range 206/416 覆盖静态、H2/H3 内置/动态与 H1 内置路由；代理路径透传上游 206，不二次切片。
 3. **HEAD 三协议均只回头部**：`Content-Length`（或 trailers 时的 chunked framing）与 GET 等价，但无 body。
 4. **H1 静态响应不带 `Alt-Svc`**；H2/H3 静态响应与 H1 路由模板带 `Alt-Svc`，H3 发现可先访问路由路径。
-5. **代理能力**：H1/H2/H3 下游均已支持反向代理（支持 H1/TLS H1/H2C/TLS H2 上游，以及 `h3://` QUIC 上游，仅 IPv4、响应流式回源（支持 >1 MiB 与响应 trailers）、worker 内按节点复用 QUIC 会话）；H3 下游为每流一条上游连接、响应流式写回（有界待发缓冲背压，支持 >1 MiB 与响应 trailers），并支持 RFC 9220 扩展 CONNECT WebSocket 隧道（仅 native QUIC 引擎；H1/H2/H3 下游均可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游，`h3://` 隧道复用 worker 级 QUIC 会话池）。
+5. **代理能力**：H1/H2/H3 下游均已支持反向代理（支持 H1/TLS H1/H2C/TLS H2 上游，以及 `h3://` QUIC 上游，仅 IPv4、响应流式回源（支持 >1 MiB 与响应 trailers）、worker 内按节点复用 QUIC 会话）；H2 与 H3 下游 → H2/H2C/TLS H2 上游复用回源会话池并参与同节点建连合并，H1/TLS H1 上游每流一条连接；H3 下游响应流式写回（有界待发缓冲背压，支持 >1 MiB、响应 trailers 与小定长可压缩响应压缩），并支持 RFC 9220 扩展 CONNECT WebSocket 隧道（仅 native QUIC 引擎；H1/H2/H3 下游均可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游，`h3://` 隧道复用 worker 级 QUIC 会话池）。
 6. **压缩**：静态 sidecar（`.gz/.br/.zst`）三协议一致；`static_runtime_compress` 开启后 sidecar 未命中可现场编码 br/zstd/gzip（优先 br→zstd→gzip，含每线程 LRU 缓存；br/zstd 依赖运行期动态库，缺失时自动跳过）。
 
 ## 8. 验证命令

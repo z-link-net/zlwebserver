@@ -58,13 +58,13 @@
 
 | 契约 | 当前行为 | 迁移影响 |
 |------|----------|----------|
-| 静态资源条件请求 | **支持 304 / 206 / 416**（`ETag`/`Last-Modified`/单段 `Range`，三协议一致） | 校验器按所选表示（identity 与压缩变体 ETag 不同）；代理/内置路由不适用 |
+| 静态资源条件请求 | **支持 304 / 206 / 416**（`ETag`/`Last-Modified`/单段 `Range`，三协议一致；单段 Range 亦覆盖 H2/H3 内置/动态与 H1 内置路由） | 校验器按所选表示（identity 与压缩变体 ETag 不同）；代理路径透传上游 206，不二次切片 |
 | 静态响应头 | 带 `Date`/`Server`/`Vary`/`ETag`/`Last-Modified`/`Accept-Ranges`/`Cache-Control`；H1 静态不带 `Alt-Svc`，H2/H3 统一静态路径带 `alt-svc` | CDN/探针可按这些头做缓存与协商 |
 | 路由响应 vs 静态响应 | H1 路由模板带 `Alt-Svc`、静态不带；H2/H3 两者均带 `alt-svc` | H1 下 H3 发现可先访问路由路径 |
 | 方法语义 | 静态资源非 GET/HEAD 回 405 + `Allow`、`OPTIONS` 回 `Allow`；`HEAD` 三协议只回头部（保留 `Content-Length`）；精确路由仍按 path 不按方法分派 | 健康检查 `HEAD` 不再读到 body |
 | HTTP/2 明文 | 支持 prior knowledge 与 **h2c Upgrade**（无请求体 + `HTTP2-Settings`） | 不支持的旧客户端仍可 `--http2-prior-knowledge` |
 | HTTP/2 并发流 | 默认 16，编译期 `-Dh2-max-streams`（上限 128），运行期 `[tuning].h2_max_streams` 只能下调 | 高并发客户端需增加连接数或调大编译期容量 |
-| 代理在 H2/H3 | H1/H2/H3 下游均支持反向代理（均可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游，`h3://` 仅 IPv4、worker 内按节点复用 QUIC 会话；H2 下游的 H2/H2C 上游走会话池与建连合并，H3 下游为每流一条上游连接、响应流式写回并转发 trailers） | H3 下游支持 RFC 9220 WebSocket 隧道（仅 native QUIC 引擎，回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游；H1/H2 下游 WS 回源 `h3://` 亦支持） |
+| 代理在 H2/H3 | H1/H2/H3 下游均支持反向代理（均可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游，`h3://` 仅 IPv4、worker 内按节点复用 QUIC 会话；H2 与 H3 下游 → H2/H2C/TLS H2 上游均走会话池与建连合并，H1/TLS H1 上游每流一条连接；H2/H3 下游代理支持小定长可压缩响应压缩） | H3 下游支持 RFC 9220 WebSocket 隧道（仅 native QUIC 引擎，回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游；H1/H2 下游 WS 回源 `h3://` 亦支持） |
 | 请求体定界 | `Content-Length` 或精确 `chunked`；非 chunked/重复 TE → **411**，TE+CL/CL 冲突/obs-fold → 400 | 旧构建（≤2026-10-24）对这些请求是**静默断连无响应**，升级后客户端会收到显式 4xx，需确认探针/网关能处理 411 |
 | TLS 证书来源 | 使用 `[tls].cert_file/key_file` 配置证书（经 `quic_credentials.create` 加载并参与握手） | 迁移后用 `openssl s_client` 核对实际出示证书的 CN 与配置一致（[20](20-security-hardening.md) §3） |
 | 错误响应 | 一律 `Connection: close` | 客户端需支持错误后重连 |

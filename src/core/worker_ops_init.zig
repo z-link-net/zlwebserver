@@ -267,6 +267,8 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                         return err;
                     };
                 }
+                // QUIC 会话恢复/0-RTT：与 TCP/TLS 共用同一份 [tls] 0-RTT 开关。
+                wrapper.setEarlyData(cfg.tls.enable_0rtt, cfg.tls.max_early_data);
 
                 const quic_params = cfg.quic;
                 const quic_cfg = zlcore.quic.config.QuicConfig{

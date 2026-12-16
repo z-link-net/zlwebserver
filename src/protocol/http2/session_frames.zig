@@ -13,6 +13,8 @@ const hot = @import("../../core/hot_counters.zig");
 const http_types = @import("../../core/http_types.zig");
 const router_gen = @import("../../router/router_gen.zig");
 const hpack = @import("hpack.zig");
+const enc = @import("hpack_encode.zig");
+const range_response = @import("../../handler/range_response.zig");
 const parser_gen = @import("../http1/parser_gen.zig");
 const preflight = @import("../../filter/preflight.zig");
 const proxy_request = @import("../../handler/proxy_request.zig");
@@ -22,6 +24,7 @@ const h2_proxy = @import("../../core/h2_proxy.zig");
 const c = @import("session_constants.zig");
 const resp = @import("session_response.zig");
 const stream = @import("session_stream.zig");
+const priority = @import("priority.zig");
 
 /// 请求 trailers 字段校验：合法 token 名 + 头值不得含 CR/LF/NUL。
 fn validTrailerField(name: []const u8, value: []const u8) bool {
@@ -223,6 +226,11 @@ fn dispatchHeaderBlock(
             req_authority = h.value;
         }
     }
+    // 记录连接级 :authority/:scheme（服务端 PUSH_PROMISE 复用）。
+    const auth_copy = @min(req_authority.len, ctx.h2_authority_buf.len);
+    @memcpy(ctx.h2_authority_buf[0..auth_copy], req_authority[0..auth_copy]);
+    ctx.h2_authority_len = auth_copy;
+    ctx.h2_scheme_https = std.ascii.eqlIgnoreCase(req_scheme, "https");
     const is_connect = std.mem.eql(u8, method_raw, "CONNECT");
     // RFC 8441 §4：`:protocol` 只能随 CONNECT 出现，其它方法带该伪头一律 PROTOCOL_ERROR。
     if (req_protocol.len > 0 and !is_connect) {
@@ -283,6 +291,122 @@ fn dispatchHeaderBlock(
     // 无 END_STREAM：等待后续 DATA 汇聚请求体
 }
 
+/// 解析响应头中的 `Link: <path>; rel=preload`（服务端推送触发），
+/// 解析成功返回路径切片（写入 out 缓冲），否则 null。
+fn parsePreloadPath(value: []const u8, out: []u8) ?[]const u8 {
+    if (value.len == 0) return null;
+    // 要求包含 rel=preload（大小写不敏感；支持的参数形式 rel="preload" / rel=preload）。
+    var has_preload = false;
+    var idx: usize = 0;
+    while (idx + 4 <= value.len) : (idx += 1) {
+        if (std.ascii.eqlIgnoreCase(value[idx .. idx + 4], "rel=")) {
+            var p = idx + 4;
+            if (p < value.len and value[p] == '"') p += 1;
+            if (p + 7 <= value.len and std.ascii.eqlIgnoreCase(value[p .. p + 7], "preload")) {
+                has_preload = true;
+                break;
+            }
+        }
+    }
+    if (!has_preload) return null;
+    const lt = std.mem.indexOfScalar(u8, value, '<') orelse return null;
+    const gt = std.mem.indexOfScalarPos(u8, value, lt + 1, '>') orelse return null;
+    const path = std.mem.trim(u8, value[lt + 1 .. gt], " \t");
+    if (path.len == 0 or path.len > out.len or path[0] != '/') return null;
+    if (std.mem.indexOf(u8, path, "://") != null) return null;
+    @memcpy(out[0..path.len], path);
+    return out[0..path.len];
+}
+
+const max_pushes_per_response: usize = 2;
+
+/// 在关联流上写出 PUSH_PROMISE 并预开推送流槽位；返回已分配推送流 ID 列表。
+fn queuePushPromises(
+    ctx: *ctx_mod.RequestContext,
+    stream_id: u32,
+    headers: []const http_types.HeaderEntry,
+    out_ids: *[max_pushes_per_response]u32,
+    out_cnt: *usize,
+) void {
+    out_cnt.* = 0;
+    if (!ctx.h2_peer_enable_push) return;
+    var path_buf: [256]u8 = undefined;
+    for (headers) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "link")) continue;
+        const ppath = parsePreloadPath(h.value, &path_buf) orelse continue;
+        if (out_cnt.* >= max_pushes_per_response) break;
+        if (ctx.h2_next_push_id > 0x7FFFFFFE) break;
+        const promised = ctx.h2_next_push_id;
+        const slot = stream.openStream(ctx, promised) orelse break;
+        slot.method = .GET;
+        slot.setPath(ppath);
+        var block: std.ArrayListUnmanaged(u8) = .empty;
+        defer block.deinit(ctx.conn_gpa);
+        const authority = ctx.h2_authority_buf[0..ctx.h2_authority_len];
+        const scheme = if (ctx.h2_scheme_https) "https" else "http";
+        enc.appendFieldList(&block, ctx.conn_gpa, ":method", "GET") catch {
+            stream.releaseStream(ctx, slot);
+            break;
+        };
+        enc.appendFieldList(&block, ctx.conn_gpa, ":scheme", scheme) catch {
+            stream.releaseStream(ctx, slot);
+            break;
+        };
+        enc.appendFieldList(&block, ctx.conn_gpa, ":authority", authority) catch {
+            stream.releaseStream(ctx, slot);
+            break;
+        };
+        enc.appendFieldList(&block, ctx.conn_gpa, ":path", ppath) catch {
+            stream.releaseStream(ctx, slot);
+            break;
+        };
+        if (!resp.writePushPromise(ctx, stream_id, promised, block.items)) {
+            stream.releaseStream(ctx, slot);
+            break;
+        }
+        out_ids[out_cnt.*] = promised;
+        out_cnt.* += 1;
+        ctx.h2_next_push_id = promised + 2;
+    }
+}
+
+/// 推送流响应：复用统一路由生成静态/动态响应，写入推送流；失败以 RST_STREAM(CANCEL) 收敛。
+fn sendPushedResponses(ctx: *ctx_mod.RequestContext, ids: []const u32) void {
+    for (ids) |sid| {
+        const slot = stream.findStream(ctx, sid) orelse continue;
+        const ppath = slot.getPath();
+        const authority = ctx.h2_authority_buf[0..ctx.h2_authority_len];
+        const host_entries = [_]http_types.HeaderEntry{.{ .name = "host", .value = authority }};
+        const req = http_types.HttpRequest{
+            .method = .GET,
+            .uri = ppath,
+            .version = .http2,
+            .stream_id = sid,
+            .headers = .{ .entries = &host_entries },
+        };
+        var res = http_types.HttpResponse{};
+        router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
+        if (res.defer_response) {
+            resp.writeRstStream(ctx, sid, c.ERR_CANCEL);
+            stream.releaseStream(ctx, slot);
+            continue;
+        }
+        const has_body = res.body.len > 0 or res.trailers.len > 0;
+        if (!resp.emitResponseHeadersEx(ctx, sid, res.status, res.headers, has_body)) {
+            resp.writeRstStream(ctx, sid, c.ERR_CANCEL);
+            stream.releaseStream(ctx, slot);
+            continue;
+        }
+        if (!has_body) {
+            stream.releaseStream(ctx, slot);
+        } else {
+            resp.sendResponseBodyTrailers(ctx, slot, sid, res.body, res.body_stable, res.trailers);
+            ctx.request_count += 1;
+            hot.responseComplete();
+        }
+    }
+}
+
 /// 统一派发 + 响应（含 guard 限流检查）。s 必须为已激活槽位。
 fn respondStream(
     ctx: *ctx_mod.RequestContext,
@@ -335,12 +459,25 @@ fn respondStream(
     }
     var res = http_types.HttpResponse{};
     router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
+    // 统一 Range 语义：内置/动态路由等内存响应也支持单段 206/416。
+    range_response.apply(&req, &res);
 
     const head_only = method == .HEAD;
     const has_trailers = res.trailers.len > 0 and !head_only;
     const has_body = (res.body.len > 0 or has_trailers) and !head_only;
+    // 服务器推送（Link: rel=preload）：必须在原始响应 END_STREAM 之前写 PUSH_PROMISE；
+    // 实际推送响应在原响应写完后派发（避免覆盖 threadlocal 响应头缓冲）。
+    var push_ids: [max_pushes_per_response]u32 = undefined;
+    var push_cnt: usize = 0;
+    if (!head_only) queuePushPromises(ctx, stream_id, res.headers, &push_ids, &push_cnt);
     if (!resp.emitResponseHeadersEx(ctx, stream_id, res.status, res.headers, has_body)) {
         stream.releaseStream(ctx, s); // tx 满：丢弃本响应（与旧行为一致），但必须回收槽位
+        for (push_ids[0..push_cnt]) |pid| {
+            if (stream.findStream(ctx, pid)) |ps| {
+                resp.writeRstStream(ctx, pid, c.ERR_CANCEL);
+                stream.releaseStream(ctx, ps);
+            }
+        }
         return;
     }
     if (head_only or (res.body.len == 0 and !has_trailers)) {
@@ -350,6 +487,7 @@ fn respondStream(
     }
     ctx.request_count += 1;
     hot.responseComplete();
+    sendPushedResponses(ctx, push_ids[0..push_cnt]);
 }
 
 /// 帧内简易响应（错误/拒绝）：写完头与体后回收槽位。
@@ -468,6 +606,14 @@ pub fn handleSettingsFrame(ctx: *ctx_mod.RequestContext, frame_flags: u8, payloa
                 }
             }
         }
+        if (id == 2) {
+            // RFC 7540 §6.5.2：ENABLE_PUSH 只能为 0/1，其它值 → PROTOCOL_ERROR。
+            if (value > 1) {
+                resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+                return error.H2ProtocolError;
+            }
+            ctx.h2_peer_enable_push = value == 1;
+        }
         if (id == 5) {
             // 对端 SETTINGS_MAX_FRAME_SIZE（§6.5.2）：合法范围 [2^14, 2^24-1]，
             // 越界为连接级 PROTOCOL_ERROR；据此封顶我们发出的 DATA 帧大小。
@@ -522,9 +668,14 @@ pub fn handleHeadersFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, frame_fl
     }
     if (frame_flags & 0x20 != 0) { // PRIORITY（§6.2：必须携带 5 字节前置）
         if (hpack_block.len < 5) {
-            resp.writeGoaway(ctx, c.ERR_PROTOCOL);
+            resp.writeGoaway(ctx, c.ERR_FRAME_SIZE);
             return error.H2ProtocolError;
         }
+        priority.handleHeadersPriority(ctx, stream_id, hpack_block[0..5]) catch |err| {
+            const code: u32 = if (err == error.H2FrameSizeError) c.ERR_FRAME_SIZE else c.ERR_PROTOCOL;
+            resp.writeGoaway(ctx, code);
+            return error.H2ProtocolError;
+        };
         hpack_block = hpack_block[5..];
     }
     const end_stream = (frame_flags & 0x01) != 0;
@@ -681,9 +832,7 @@ pub fn handleWindowUpdateFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, pay
         const new_win = ctx.h2_conn_tx_window + @as(i64, increment);
         if (new_win > c.WINDOW_MAX) return error.H2FlowControlError;
         ctx.h2_conn_tx_window = new_win;
-        for (&ctx.h2_streams) |*st| {
-            if (st.active) resp.flushPendingData(ctx, st);
-        }
+        flushAllPendingStreams(ctx);
     } else if (stream.findStream(ctx, stream_id)) |st| {
         const new_win = st.tx_window + @as(i64, increment);
         if (new_win > c.WINDOW_MAX) {
@@ -711,10 +860,29 @@ pub fn handleRstStreamFrame(ctx: *ctx_mod.RequestContext, stream_id: u32, payloa
 
 /// 本轮输入帧处理完毕：对仍滞留响应的流再按当前窗口尝试冲刷一次。
 /// 覆盖「窗口在帧间恢复但无新 WINDOW_UPDATE 触发」的边角情形。
+/// 按优先级树排序：祖先流优先，兄弟分支按权重降序（同权重按流 ID 升序）。
 pub fn flushAllPendingStreams(ctx: *ctx_mod.RequestContext) void {
+    var list: [ctx_mod.h2_max_streams]*ctx_mod.H2StreamState = undefined;
+    var n: usize = 0;
     for (&ctx.h2_streams) |*st| {
-        if (st.active) resp.flushPendingData(ctx, st);
+        if (!st.active) continue;
+        if (st.pend_borrowed == null and st.pend_tx.items.len == 0) continue;
+        if (n < list.len) {
+            list[n] = st;
+            n += 1;
+        }
     }
+    // 插入排序（流数上限 <= 128，开销可忽略；保持稳定确定性）。
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        const key = list[i];
+        var j: usize = i;
+        while (j > 0 and priority.streamBefore(ctx, key.stream_id, list[j - 1].stream_id)) : (j -= 1) {
+            list[j] = list[j - 1];
+        }
+        list[j] = key;
+    }
+    for (list[0..n]) |st| resp.flushPendingData(ctx, st);
 }
 
 test "session_frames: request header store/load roundtrip and cap" {

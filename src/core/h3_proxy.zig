@@ -9,8 +9,11 @@
 const std = @import("std");
 const resp_parse = @import("../protocol/http1/response_parse.zig");
 const time_util = @import("../utils/time.zig");
+const runtime_compress = @import("../handler/runtime_compress.zig");
+const server_context = @import("server_context.zig");
 const h3_server = @import("zlcore").quic.http3.server;
 const h3_client = @import("zlcore").quic.zlquic.http3.client;
+const worker_proxy_types_mod = @import("worker_proxy_types.zig");
 
 /// 待发 H3 线上字节上限：上游读取按此背压，避免大响应整段驻留内存。
 pub const max_pending_out_bytes: usize = 1 << 16;
@@ -81,7 +84,38 @@ pub const Link = struct {
     /// 下游 DATA 待发队列（隧道上行，仅 ws 使用）。
     ws_up: std.ArrayListUnmanaged(u8) = .empty,
     ws_up_off: usize = 0,
+    /// 承载本流的 H2 回源会话池槽（h2_session_none = 非池化上游）。
+    sess_slot: u8 = worker_proxy_types_mod.h2_session_none,
+    sess_epoch: u32 = 0,
+    sess_sid: u32 = 0,
+    /// 同节点建连合并：等待中的池槽、世代与发起者标记。
+    pending_slot: u8 = worker_proxy_types_mod.h2_session_none,
+    pending_epoch: u32 = 0,
+    pending_leader: bool = false,
+    /// 建连合并等待者随发起者失败轮换节点：service 下一轮重新发起建连。
+    retry_connect: bool = false,
+    /// 会话流 WS 上行已发送 END_STREAM。
+    sess_ws_end_sent: bool = false,
+    /// 代理响应压缩（仅成功解析出 200 + Content-Length 且在阈值内时启用）：
+    /// 先缓存响应体，结束/EOF 时用 runtime_compress 编码并改写响应头，再写回 H3 帧。
+    server_ctx: ?*anyopaque = null,
+    accept_encoding_buf: [64]u8 = undefined,
+    accept_encoding_len: usize = 0,
+    compress_active: bool = false,
+    compress_buf: std.ArrayListUnmanaged(u8) = .empty,
+    compress_pending: []u8 = &.{},
+    compress_pending_off: usize = 0,
+    compress_finish: bool = false,
+    end_handled: bool = false,
 };
+
+/// 配置代理响应压缩上下文（accept-encoding 由下游请求头拷贝）。
+pub fn setCompressionContext(link: *Link, server_ctx_ptr: *anyopaque, accept_encoding: []const u8) void {
+    link.server_ctx = server_ctx_ptr;
+    const n = @min(accept_encoding.len, link.accept_encoding_buf.len);
+    @memcpy(link.accept_encoding_buf[0..n], accept_encoding[0..n]);
+    link.accept_encoding_len = n;
+}
 
 pub fn create(
     allocator: std.mem.Allocator,
@@ -119,6 +153,8 @@ pub fn destroy(link: *Link) void {
     link.owned_strings.deinit(allocator);
     link.out.deinit(allocator);
     link.ws_up.deinit(allocator);
+    link.compress_buf.deinit(allocator);
+    if (link.compress_pending.len > 0) allocator.free(link.compress_pending);
     allocator.destroy(link);
 }
 
@@ -181,12 +217,147 @@ fn validFieldValue(v: []const u8) bool {
     return true;
 }
 
+fn findLineValue(lines: []const resp_parse.Line, name: []const u8) ?[]const u8 {
+    for (lines) |line| {
+        if (std.ascii.eqlIgnoreCase(line.name, name)) return line.value;
+    }
+    return null;
+}
+
+fn findHeader(link: *const Link, name: []const u8) ?[]const u8 {
+    for (link.headers.items) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    }
+    return null;
+}
+
+fn setHeaderValue(link: *Link, name: []const u8, value: []const u8) !void {
+    const allocator = link.allocator;
+    for (link.headers.items) |*h| {
+        if (std.ascii.eqlIgnoreCase(h.name, name)) {
+            const v = try allocator.dupe(u8, value);
+            try link.owned_strings.append(allocator, v);
+            h.value = v;
+            return;
+        }
+    }
+    const n = try allocator.dupe(u8, name);
+    errdefer allocator.free(n);
+    const v = try allocator.dupe(u8, value);
+    errdefer allocator.free(v);
+    try link.owned_strings.append(allocator, n);
+    try link.owned_strings.append(allocator, v);
+    try link.headers.append(allocator, .{ .name = n, .value = v });
+}
+
+/// 响应体收齐：压缩（或回落原文）并编码 H3 HEADERS + 压缩后 DATA 帧。
+pub fn finishLink(link: *Link) void {
+    if (link.end_handled) return;
+    link.end_handled = true;
+    if (link.failed) {
+        link.ended = true;
+        return;
+    }
+    if (!link.compress_active) {
+        link.ended = true;
+        return;
+    }
+    link.compress_active = false;
+    const allocator = link.allocator;
+    var encoded_ok = false;
+    if (link.server_ctx != null and link.compress_buf.items.len > 0) {
+        const sc: *const server_context.ServerContext = @ptrCast(@alignCast(link.server_ctx.?));
+        const ct = findHeader(link, "content-type") orelse "";
+        const cand = runtime_compress.Candidate{
+            .accept_encoding = link.accept_encoding_buf[0..link.accept_encoding_len],
+            .mime = ct,
+            .size = link.compress_buf.items.len,
+            .has_range = false,
+        };
+        if (runtime_compress.encodeOwned(allocator, sc, cand, link.compress_buf.items)) |enc| {
+            var cl_buf: [24]u8 = undefined;
+            const cl = std.fmt.bufPrint(&cl_buf, "{d}", .{enc.data.len}) catch "";
+            if (setHeaderValue(link, "content-length", cl)) |_| {} else |_| {}
+            if (setHeaderValue(link, "content-encoding", enc.coding)) |_| {} else |_| {}
+            h3_server.encodeResponse(.{
+                .status = link.status,
+                .headers = link.headers.items,
+                .body = &.{},
+            }, &link.out, allocator) catch {
+                allocator.free(enc.data);
+                failLink(link, 502);
+                return;
+            };
+            link.compress_pending = @constCast(enc.data);
+            link.compress_pending_off = 0;
+            link.compress_finish = true;
+            link.compress_buf.clearRetainingCapacity();
+            encoded_ok = true;
+        }
+    }
+    if (!encoded_ok) {
+        h3_server.encodeResponse(.{
+            .status = link.status,
+            .headers = link.headers.items,
+            .body = &.{},
+        }, &link.out, allocator) catch {
+            failLink(link, 502);
+            return;
+        };
+        if (link.compress_buf.items.len > 0) {
+            const copy = allocator.dupe(u8, link.compress_buf.items) catch {
+                failLink(link, 502);
+                return;
+            };
+            link.compress_pending = copy;
+            link.compress_pending_off = 0;
+            link.compress_finish = true;
+            link.compress_buf.clearRetainingCapacity();
+        } else {
+            link.ended = true;
+        }
+    }
+    pumpCompressed(link);
+}
+
+/// 将待发响应体（压缩后或回落原文）按 H3 待发上限切成 DATA 帧推入 out。
+fn pumpCompressed(link: *Link) void {
+    if (link.failed) {
+        link.ended = true;
+        return;
+    }
+    while (link.compress_pending_off < link.compress_pending.len) {
+        const pending = link.compress_pending.len - link.compress_pending_off;
+        const out_pending = link.out.items.len - link.out_off;
+        if (out_pending >= max_pending_out_bytes) break;
+        const free = max_pending_out_bytes - out_pending;
+        const frame_header_max: usize = 9; // DATA 帧头（type + 8 字节 varint 上限）
+        if (free <= frame_header_max) break;
+        const n = @min(pending, free - frame_header_max);
+        h3_server.encodeFrame(h3_server.FrameType.DATA, link.compress_pending[link.compress_pending_off..][0..n], &link.out, link.allocator) catch {
+            failLink(link, 502);
+            break;
+        };
+        link.compress_pending_off += n;
+    }
+    if (!link.failed and link.compress_pending_off >= link.compress_pending.len) {
+        if (link.compress_pending.len > 0) {
+            link.allocator.free(link.compress_pending);
+            link.compress_pending = &.{};
+        }
+        link.compress_pending_off = 0;
+        if (link.compress_finish) {
+            link.compress_finish = false;
+            link.ended = true;
+        }
+    }
+}
+
 const CollectSink = struct {
     link: *Link,
     allocator: std.mem.Allocator,
 
     pub fn head(self: *CollectSink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
-        _ = has_body;
         const link = self.link;
         if (link.head_encoded) return true;
         link.status = status;
@@ -221,6 +392,27 @@ const CollectSink = struct {
                 return false;
             };
         }
+        // 代理响应压缩预判：仅 200 + 有 body + 有 Content-Length + 无 Transfer-Encoding/
+        // Content-Encoding + 客户端接受编码时延迟头部编码，等响应体收齐后压缩。
+        if (has_body and status == 200 and !link.ws and !link.failed and
+            link.server_ctx != null and link.accept_encoding_len > 0)
+        {
+            const cl_val = findLineValue(lines, "content-length");
+            const ct_val = findLineValue(lines, "content-type");
+            const has_te = findLineValue(lines, "transfer-encoding") != null;
+            const has_ce = findLineValue(lines, "content-encoding") != null;
+            if (cl_val != null and ct_val != null and !has_te and !has_ce) {
+                const cl = std.fmt.parseUnsigned(usize, cl_val.?, 10) catch null;
+                if (cl) |size| {
+                    const sc: *const server_context.ServerContext = @ptrCast(@alignCast(link.server_ctx.?));
+                    if (runtime_compress.canCompressResponse(sc, link.accept_encoding_buf[0..link.accept_encoding_len], ct_val.?, size, false)) {
+                        link.compress_active = true;
+                        link.head_encoded = true;
+                        return true;
+                    }
+                }
+            }
+        }
         // 头部即编码为 H3 HEADERS 帧（不含 body）；body 在后续分片以 DATA 帧追加。
         h3_server.encodeResponse(.{
             .status = status,
@@ -237,6 +429,13 @@ const CollectSink = struct {
     pub fn body(self: *CollectSink, data: []const u8) usize {
         const link = self.link;
         if (link.failed) return 0;
+        if (link.compress_active) {
+            link.compress_buf.appendSlice(link.allocator, data) catch {
+                failLink(link, 502);
+                return 0;
+            };
+            return data.len;
+        }
         const pending = link.out.items.len - link.out_off;
         if (pending >= max_pending_out_bytes) return 0;
         const free = max_pending_out_bytes - pending;
@@ -254,6 +453,7 @@ const CollectSink = struct {
     pub fn trailers(self: *CollectSink, lines: []const resp_parse.Line) bool {
         const link = self.link;
         if (link.failed) return false;
+        if (link.compress_active) return true; // 压缩候选要求定长无 chunked，不应走到 trailers
         if (lines.len == 0) return true;
         var header_list: std.ArrayListUnmanaged(h3_server.Header) = .empty;
         defer header_list.deinit(self.allocator);
@@ -308,11 +508,16 @@ const CollectSink = struct {
     }
 
     pub fn end(self: *CollectSink) void {
-        self.link.ended = true;
+        finishLink(self.link);
     }
 };
 
 fn failLink(link: *Link, status: u16) void {
+    fail(link, status);
+}
+
+/// 标记 Link 失败并按状态码收敛（供 worker 各操作群与响应会话池统一调用）。
+pub fn fail(link: *Link, status: u16) void {
     if (link.failed) return;
     link.failed = true;
     link.err_status = status;
@@ -360,9 +565,11 @@ pub fn feed(link: *Link, data: []const u8) void {
     }
     if (link.ws and !link.ws_fallback) {
         wsProcessStage(link);
+        pumpCompressed(link);
         return;
     }
     processStage(link);
+    pumpCompressed(link);
 }
 
 fn consumeStage(link: *Link, n: usize) void {

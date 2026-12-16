@@ -25,6 +25,8 @@ pub fn write(ctx: *ctx_mod.RequestContext, res: *const http_types.HttpResponse) 
 
     for (res.headers) |h| {
         if (!validName(h.name) or !validValue(h.value)) return false;
+        // framing 头由本模块统一生成（定长 Content-Length 或 chunked），避免重复/冲突。
+        if (std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
         const l = std.fmt.bufPrint(buf[n..], "{s}: {s}\r\n", .{ h.name, h.value }) catch return false;
         n += l.len;
     }

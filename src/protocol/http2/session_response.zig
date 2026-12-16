@@ -34,6 +34,27 @@ pub fn writeFrameHeader(out: []u8, length: u24, ftype: u8, flags: u8, stream_id:
     std.mem.writeInt(u32, out[5..9], stream_id & 0x7FFFFFFF, .big);
 }
 
+/// 写 PUSH_PROMISE 帧（RFC 7540 §6.6）：payload = 4B promised_stream_id + HPACK 请求头块。
+/// 返回 false 表示超帧上限或 tx 容量不足（调用方放弃本次推送）。
+pub fn writePushPromise(
+    ctx: *ctx_mod.RequestContext,
+    stream_id: u32,
+    promised_stream_id: u32,
+    block: []const u8,
+) bool {
+    if (block.len + 4 > c.MAX_FRAME_SIZE) return false;
+    const total = 9 + 4 + block.len;
+    if (ctx.tx_len + total > ctx.tx_buffer.len) return false;
+    var hdr: [9]u8 = undefined;
+    writeFrameHeader(hdr[0..9], @intCast(4 + block.len), 0x05, 0x04, stream_id); // END_HEADERS
+    appendBytes(ctx, hdr[0..9]);
+    var promised: [4]u8 = undefined;
+    std.mem.writeInt(u32, &promised, promised_stream_id & 0x7FFFFFFF, .big);
+    appendBytes(ctx, &promised);
+    appendBytes(ctx, block);
+    return true;
+}
+
 pub fn writeRstStream(ctx: *ctx_mod.RequestContext, stream_id: u32, code: u32) void {
     var f: [13]u8 = undefined;
     writeFrameHeader(f[0..9], 4, 0x03, 0, stream_id);
@@ -143,13 +164,18 @@ fn writeStatus(out: []u8, off: *usize, status: u16) bool {
 
 /// 写一个字面量头（无索引、新名、无 Huffman）。名字必须已小写（HTTP/2 要求）。
 fn writeLiteral(out: []u8, off: *usize, name: []const u8, value: []const u8) bool {
+    // RFC 9113 §8.2.1：HTTP/2 头字段名必须为小写（配置注入的 [[headers]] 可能含大写）。
+    var lower: [128]u8 = undefined;
+    if (name.len > lower.len) return false;
+    for (name, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
+    const lname = lower[0..name.len];
     if (off.* + 1 > out.len) return false;
     out[off.*] = 0x00; // literal header field without indexing, new name
     off.* += 1;
-    if (!writeInt7(out, off, name.len)) return false;
-    if (off.* + name.len > out.len) return false;
-    @memcpy(out[off.* .. off.* + name.len], name);
-    off.* += name.len;
+    if (!writeInt7(out, off, lname.len)) return false;
+    if (off.* + lname.len > out.len) return false;
+    @memcpy(out[off.* .. off.* + lname.len], lname);
+    off.* += lname.len;
     if (!writeInt7(out, off, value.len)) return false;
     if (off.* + value.len > out.len) return false;
     @memcpy(out[off.* .. off.* + value.len], value);

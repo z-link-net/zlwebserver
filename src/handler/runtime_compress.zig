@@ -236,6 +236,20 @@ fn accepts(server_ctx: *const server_context.ServerContext, c: Candidate) bool {
     return selectCoding(st, c.accept_encoding) != null;
 }
 
+/// 供代理响应压缩预判使用：返回是否具备运行期压缩资格（编码器可用 + MIME/大小/开关）。
+pub fn canCompressResponse(
+    server_ctx: *const server_context.ServerContext,
+    accept_encoding: []const u8,
+    mime: []const u8,
+    size: usize,
+    has_range: bool,
+) bool {
+    if (size > scratch_capacity) return false;
+    const semi = std.mem.indexOfScalar(u8, mime, ';');
+    const m = if (semi) |i| std.mem.trim(u8, mime[0..i], " \t") else mime;
+    return accepts(server_ctx, .{ .accept_encoding = accept_encoding, .mime = m, .size = size, .has_range = has_range, .key = null });
+}
+
 /// 可压缩 MIME 白名单：文本类与结构化文本；woff/woff2 等已压缩格式排除。
 fn compressibleMime(mime: []const u8) bool {
     if (std.mem.startsWith(u8, mime, "text/")) return true;

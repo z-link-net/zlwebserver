@@ -20,6 +20,8 @@ const session_constants = @import("../protocol/http2/session_constants.zig");
 const proxy_mod = @import("../handler/proxy.zig");
 const sites_mod = @import("../handler/sites.zig");
 const time_util = @import("../utils/time.zig");
+const runtime_compress = @import("../handler/runtime_compress.zig");
+const server_context = @import("server_context.zig");
 const worker_base = @import("worker_base.zig");
 const worker_proxy_types_mod = @import("worker_proxy_types.zig");
 
@@ -99,7 +101,38 @@ pub const Link = struct {
     h3_pending: bool = false,
     h3_resp: std.ArrayListUnmanaged(u8) = .empty,
     h3_resp_off: usize = 0,
+    /// 代理响应压缩（200 + Content-Length + 可压缩 MIME 时缓冲后在 EOF 压缩写回）。
+    server_ctx: ?*anyopaque = null,
+    accept_encoding_buf: [64]u8 = undefined,
+    accept_encoding_len: usize = 0,
+    compress_active: bool = false,
+    compress_status: u16 = 0,
+    compress_buf: std.ArrayListUnmanaged(u8) = .empty,
+    compress_lines: std.ArrayListUnmanaged(OwnedLine) = .empty,
+    end_handled: bool = false,
 };
+
+const OwnedLine = struct {
+    name: []u8,
+    value: []u8,
+};
+
+pub fn setCompressionContextFromH1(link: *Link, server_ctx_ptr: *anyopaque, h1_req: []const u8) void {
+    link.server_ctx = server_ctx_ptr;
+    // 从已构造的 H1 请求头中提取 accept-encoding（请求行之后、首个空行之前）。
+    const head_end = std.mem.indexOf(u8, h1_req, "\r\n\r\n") orelse h1_req.len;
+    var it = std.mem.splitSequence(u8, h1_req[0..head_end], "\r\n");
+    _ = it.next(); // request line
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "accept-encoding")) continue;
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        const n = @min(val.len, link.accept_encoding_buf.len);
+        @memcpy(link.accept_encoding_buf[0..n], val[0..n]);
+        link.accept_encoding_len = n;
+        return;
+    }
+}
 
 /// 创建 Link。req 所有权转移给 Link。
 pub fn create(
@@ -135,6 +168,12 @@ pub fn destroy(link: *Link) void {
     link.trailer_block.deinit(allocator);
     link.ws_up.deinit(allocator);
     link.h3_resp.deinit(allocator);
+    link.compress_buf.deinit(allocator);
+    for (link.compress_lines.items) |ln| {
+        allocator.free(ln.name);
+        allocator.free(ln.value);
+    }
+    link.compress_lines.deinit(allocator);
     allocator.destroy(link);
 }
 
@@ -164,6 +203,48 @@ const Sink = struct {
     pub fn head(self: *Sink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
         const link = self.link;
         if (link.err_status != null) return false; // 已转入错误收尾
+        if (!link.hdr_encoded and has_body and status == 200 and !link.ws and
+            link.server_ctx != null and link.accept_encoding_len > 0)
+        {
+            const cl_val = findRespLine(lines, "content-length");
+            const ct_val = findRespLine(lines, "content-type");
+            const has_te = findRespLine(lines, "transfer-encoding") != null;
+            const has_ce = findRespLine(lines, "content-encoding") != null;
+            if (cl_val != null and ct_val != null and !has_te and !has_ce) {
+                const cl = std.fmt.parseUnsigned(usize, cl_val.?, 10) catch null;
+                if (cl) |size| {
+                    const sc: *const server_context.ServerContext = @ptrCast(@alignCast(link.server_ctx.?));
+                    if (runtime_compress.canCompressResponse(sc, link.accept_encoding_buf[0..link.accept_encoding_len], ct_val.?, size, false)) {
+                        // 延迟头部编码：拷贝过滤后的响应头，响应体收齐后统一压缩/回落。
+                        for (lines) |line| {
+                            if (line.name.len == 0 or line.name.len > 256 or line.name[0] == ':') continue;
+                            if (isDroppedResponseHeader(line.name)) continue;
+                            if (!isFieldValue(line.value)) continue;
+                            const nm = link.allocator.alloc(u8, line.name.len) catch {
+                                link.err_status = status_bad_gateway;
+                                return false;
+                            };
+                            for (line.name, 0..) |ch, i| nm[i] = std.ascii.toLower(ch);
+                            const val = link.allocator.dupe(u8, line.value) catch {
+                                link.allocator.free(nm);
+                                link.err_status = status_bad_gateway;
+                                return false;
+                            };
+                            link.compress_lines.append(link.allocator, .{ .name = nm, .value = val }) catch {
+                                link.allocator.free(nm);
+                                link.allocator.free(val);
+                                link.err_status = status_bad_gateway;
+                                return false;
+                            };
+                        }
+                        link.compress_status = status;
+                        link.compress_active = true;
+                        link.hdr_encoded = true;
+                        return true;
+                    }
+                }
+            }
+        }
         if (!link.hdr_encoded) {
             encodeHeadBlock(link, status, lines);
             link.hdr_encoded = true;
@@ -176,6 +257,13 @@ const Sink = struct {
     }
 
     pub fn body(self: *Sink, data: []const u8) usize {
+        if (self.link.compress_active) {
+            self.link.compress_buf.appendSlice(self.link.allocator, data) catch {
+                self.link.err_status = status_bad_gateway;
+                return 0;
+            };
+            return data.len;
+        }
         if (self.link.end_stream_sent) return 0;
         return h2resp.streamData(self.dctx, self.s, data);
     }
@@ -184,6 +272,7 @@ const Sink = struct {
     pub fn trailers(self: *Sink, lines: []const resp_parse.Line) bool {
         const link = self.link;
         if (link.err_status != null) return true; // 已进入错误收尾：丢弃 trailers
+        if (link.compress_active) return true; // 压缩候选要求定长无 chunked，不应走到 trailers
         encodeTrailersBlock(link, lines);
         if (link.trailer_block.items.len == 0) return true; // 无可用字段：留待空 DATA 收尾
         if (!h2resp.writeTrailersBlock(self.dctx, link.stream_id, link.trailer_block.items)) return false;
@@ -192,9 +281,118 @@ const Sink = struct {
     }
 
     pub fn end(self: *Sink) void {
-        self.link.ended = true;
+        if (self.link.end_handled) return;
+        self.link.end_handled = true;
+        if (self.link.compress_active) {
+            finishCompression(self.link, self.dctx, self.s);
+        } else {
+            self.link.ended = true;
+        }
     }
 };
+
+fn findRespLine(lines: []const resp_parse.Line, name: []const u8) ?[]const u8 {
+    for (lines) |line| {
+        if (std.ascii.eqlIgnoreCase(line.name, name)) return line.value;
+    }
+    return null;
+}
+
+fn findOwnedLine(lines: []const OwnedLine, name: []const u8) ?[]const u8 {
+    for (lines) |line| {
+        if (std.ascii.eqlIgnoreCase(line.name, name)) return line.value;
+    }
+    return null;
+}
+
+fn setOrAddLine(link: *Link, name: []const u8, value: []const u8) !void {
+    const allocator = link.allocator;
+    for (link.compress_lines.items) |*ln| {
+        if (!std.ascii.eqlIgnoreCase(ln.name, name)) continue;
+        const nv = try allocator.dupe(u8, value);
+        allocator.free(ln.value);
+        ln.value = nv;
+        return;
+    }
+    const nm = try allocator.dupe(u8, name);
+    errdefer allocator.free(nm);
+    const val = try allocator.dupe(u8, value);
+    errdefer allocator.free(val);
+    try link.compress_lines.append(allocator, .{ .name = nm, .value = val });
+}
+
+fn encodeHeadBlockFromOwned(link: *Link, status: u16) void {
+    link.hdr_block.clearRetainingCapacity();
+    var status_buf: [8]u8 = undefined;
+    const status_text = std.fmt.bufPrint(&status_buf, "{d}", .{status}) catch return;
+    hpack_enc.appendFieldList(&link.hdr_block, link.allocator, ":status", status_text) catch {
+        link.hdr_block.clearRetainingCapacity();
+        return;
+    };
+    for (link.compress_lines.items) |ln| {
+        hpack_enc.appendFieldList(&link.hdr_block, link.allocator, ln.name, ln.value) catch return;
+    }
+}
+
+fn finishCompression(link: *Link, dctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState) void {
+    link.compress_active = false;
+    const allocator = link.allocator;
+    var body: []const u8 = link.compress_buf.items;
+    var owned_body: ?[]const u8 = null;
+    if (link.server_ctx != null and body.len > 0) {
+        const sc: *const server_context.ServerContext = @ptrCast(@alignCast(link.server_ctx.?));
+        const ct = findOwnedLine(link.compress_lines.items, "content-type") orelse "";
+        const cand = runtime_compress.Candidate{
+            .accept_encoding = link.accept_encoding_buf[0..link.accept_encoding_len],
+            .mime = ct,
+            .size = body.len,
+            .has_range = false,
+        };
+        if (runtime_compress.encodeOwned(allocator, sc, cand, body)) |enc| {
+            var cl_buf: [24]u8 = undefined;
+            const cl = std.fmt.bufPrint(&cl_buf, "{d}", .{enc.data.len}) catch "";
+            var headers_ok = true;
+            setOrAddLine(link, "content-length", cl) catch {
+                headers_ok = false;
+            };
+            if (headers_ok) {
+                setOrAddLine(link, "content-encoding", enc.coding) catch {
+                    headers_ok = false;
+                };
+            }
+            if (headers_ok) {
+                body = enc.data;
+                owned_body = enc.data;
+            } else {
+                allocator.free(enc.data);
+            }
+        }
+    }
+    encodeHeadBlockFromOwned(link, link.compress_status);
+    const has_body = body.len > 0;
+    if (!h2resp.writeHeadersBlock(dctx, link.stream_id, link.hdr_block.items, !has_body)) {
+        if (owned_body) |b| allocator.free(b);
+        link.compress_buf.deinit(allocator);
+        link.compress_buf = .empty;
+        link.err_status = status_bad_gateway;
+        return;
+    }
+    link.hdr_sent = true;
+    if (!has_body) {
+        link.end_stream_sent = true;
+        link.ended = true;
+    } else {
+        h2resp.sendResponseBodyTrailers(dctx, s, link.stream_id, body, false, &.{});
+        if (owned_body) |b| allocator.free(b);
+        if (streamAlive(dctx, link) == null) {
+            link.end_stream_sent = true;
+            link.stream_closed = true;
+            link.ended = true;
+        }
+    }
+    link.compress_buf.deinit(allocator);
+    link.compress_buf = .empty;
+}
 
 fn encodeHeadBlock(link: *Link, status: u16, lines: []const resp_parse.Line) void {
     link.hdr_block.clearRetainingCapacity();

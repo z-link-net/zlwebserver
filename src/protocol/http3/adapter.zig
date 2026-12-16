@@ -31,6 +31,7 @@ const guard_mod = @import("../../filter/guard.zig");
 const firewall_mod = @import("../../filter/firewall.zig");
 const preflight = @import("../../filter/preflight.zig");
 const static_mod = @import("../../handler/static.zig");
+const range_response = @import("../../handler/range_response.zig");
 
 /// 请求头直通缓冲（QPACK 字段 → 统一 HeaderEntry）。threadlocal：
 /// dispatch 同步消费，无跨线程竞争；容量上限外的头部截断丢弃（防御）。
@@ -44,6 +45,8 @@ threadlocal var g_req_entry_count: usize = 0;
 /// 响应头缓冲：文件作用域，生命周期覆盖 engine 消费点（见头注释）。
 threadlocal var g_default_resp_headers: [2]http3_server.Header = undefined;
 threadlocal var g_custom_resp_headers: [response_header_capacity]http3_server.Header = undefined;
+/// 独立头名槽（小写化后供 HTTP/3 编码使用；避免同一缓冲互相覆盖）。
+threadlocal var g_custom_resp_name_slots: [response_header_capacity][128]u8 = undefined;
 
 /// 设置指定上下文的 Alt-Svc 通告端口（启动期由 main 依据配置调用）。
 pub fn setAltSvcPortFor(server_ctx: *server_context.ServerContext, port: u16) void {
@@ -178,6 +181,7 @@ pub const Http3Adapter = struct {
             .body = &.{},
         };
         router_gen.dispatchUnifiedFor(server_ctx, &unified_req, &unified_resp);
+        range_response.apply(&unified_req, &unified_resp);
         if (unified_resp.defer_response) {
             h3_resp.deferred = true;
             h3_resp.tunnel = unified_resp.tunnel;
@@ -196,7 +200,10 @@ pub const Http3Adapter = struct {
         } else {
             const copy_len = @min(unified_resp.headers.len, g_custom_resp_headers.len, server_ctx.h3_response_header_limit);
             for (unified_resp.headers[0..copy_len], 0..) |hd, i| {
-                g_custom_resp_headers[i] = .{ .name = hd.name, .value = hd.value };
+                // RFC 9114 §4.2 / RFC 9113：HTTP/3 头字段名必须小写。
+                const name_len = @min(hd.name.len, g_custom_resp_name_slots[i].len);
+                for (hd.name[0..name_len], 0..) |ch, j| g_custom_resp_name_slots[i][j] = std.ascii.toLower(ch);
+                g_custom_resp_headers[i] = .{ .name = g_custom_resp_name_slots[i][0..name_len], .value = hd.value };
             }
             h3_resp.headers = g_custom_resp_headers[0..copy_len];
         }

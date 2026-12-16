@@ -110,7 +110,7 @@ cat /var/run/zlwebserver/metrics | head
 | 带查询串 404 | — | 查询串会被剥离后才查文件；若仍 404 说明文件确实不存在 |
 | 返回 octet-stream | — | 仅 `.html/.css/.js` 有 MIME，其他一律 octet-stream |
 | 静态响应没有 Alt-Svc / ETag 缺失 | — | 静态路径与路由模板不同；见 [16](16-http-api-reference.md) §3.4 |
-| H2/H3 下载大文件内存涨 | — | H2/H3 静态走整块 `getFileData`，不是流式 |
+| H2/H3 下载大文件内存涨 | — | 静态回退已改为 mmap `FileMeta` + `body_stable` 借用切片分片写回；若开启 `static_runtime_compress` 且运行期编码命中，压缩结果落每线程 4 槽有界 LRU（最坏约 1 MiB/线程） |
 
 ## 9. 配置与热加载
 

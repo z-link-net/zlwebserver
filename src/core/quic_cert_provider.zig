@@ -14,6 +14,7 @@ const server_context = @import("server_context.zig");
 const tp = zlcore.quic.zlquic.tls_provider;
 const tls_sni = zlcore.impl.tls_sni;
 const QuicTlsHandshakeProvider = zlcore.quic.tls_handshake_provider.QuicTlsHandshakeProvider;
+const QuicSessionCache = zlcore.quic.tls_handshake_provider.SessionCache;
 
 const SiteProvider = struct {
     host: []u8,
@@ -31,10 +32,21 @@ pub const SwappableProvider = struct {
     client_auth_required: bool = false,
     client_ca_buf: [std.fs.max_path_bytes]u8 = undefined,
     client_ca_len: usize = 0,
+    /// QUIC 会话票据缓存（PSK 恢复/0-RTT）；默认与站点 provider 共享。
+    session_cache: ?*QuicSessionCache = null,
 
     fn applyClientAuth(self: *const SwappableProvider, p: *QuicTlsHandshakeProvider) !void {
         if (!self.client_auth_required) return;
         try p.setClientAuth(true, self.client_ca_buf[0..self.client_ca_len]);
+    }
+
+    fn applySessionCache(self: *const SwappableProvider, p: *QuicTlsHandshakeProvider) void {
+        p.attachSessionCache(self.session_cache);
+    }
+
+    /// 启用 QUIC 会话票据缓存（恢复 + 可选 0-RTT）。
+    pub fn setEarlyData(self: *SwappableProvider, enabled: bool, max_bytes: u32) void {
+        if (self.session_cache) |c| c.configureEarlyData(enabled, max_bytes);
     }
 
     /// 配置 QUIC mTLS 客户端证书认证，并应用到当前默认/站点 provider。
@@ -49,7 +61,9 @@ pub const SwappableProvider = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, initial: *QuicTlsHandshakeProvider) SwappableProvider {
-        return .{ .allocator = allocator, .inner = initial };
+        const cache = QuicSessionCache.create(allocator) catch null;
+        initial.attachSessionCache(cache);
+        return .{ .allocator = allocator, .inner = initial, .session_cache = cache };
     }
 
     pub fn deinit(self: *SwappableProvider) void {
@@ -63,6 +77,8 @@ pub const SwappableProvider = struct {
             site.provider.destroy();
         }
         self.site_count = 0;
+        if (self.session_cache) |c| c.destroy();
+        self.session_cache = null;
     }
 
     /// 追加站点证书（启动期装载）；host 与路径由外壳持有，供 SIGHUP 重建。
@@ -84,6 +100,7 @@ pub const SwappableProvider = struct {
         const owned_ocsp = try self.allocator.dupe(u8, ocsp_path);
         errdefer self.allocator.free(owned_ocsp);
         try self.applyClientAuth(next);
+        self.applySessionCache(next);
         self.sites[self.site_count] = .{
             .host = owned_host,
             .cert_path = owned_cert,
@@ -111,6 +128,7 @@ pub const SwappableProvider = struct {
                 for (rebuilt[0..rebuilt_count]) |p| p.destroy();
                 return;
             };
+            self.applySessionCache(next);
             rebuilt[rebuilt_count] = next;
             rebuilt_count += 1;
         }
@@ -128,6 +146,7 @@ pub const SwappableProvider = struct {
             next.destroy();
             return;
         };
+        self.applySessionCache(next);
         const previous = self.inner;
         self.inner = next;
         if (previous) |p| p.destroy();
@@ -171,9 +190,10 @@ pub const SwappableProvider = struct {
         state: *anyopaque,
         finished_data: []const u8,
     ) anyerror!tp.AppSecrets {
-        const self: *SwappableProvider = @ptrCast(@alignCast(ptr));
-        const current = self.inner orelse return error.TlsCredentialsRequired;
-        return current.provider().processClientFinished(allocator, state, finished_data);
+        _ = ptr;
+        // 状态可能由 SNI 站点 provider 创建：按状态记录的所有者收敛，
+        // 确保会话缓存/early data 策略与签发它的 provider 一致。
+        return QuicTlsHandshakeProvider.processClientFinishedForState(allocator, state, finished_data);
     }
 
     fn freeFlight(ptr: *anyopaque, allocator: std.mem.Allocator, flight: *tp.ServerFlight) void {

@@ -19,6 +19,7 @@ const proxy_request = @import("../handler/proxy_request.zig");
 const upstream_tls = @import("upstream_tls.zig");
 const worker_bridge = @import("worker_bridge.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
+const ops_proxy = @import("worker_ops_proxy.zig");
 const ops_udp = @import("worker_ops_udp.zig");
 const shared = @import("shared_state.zig");
 const swallowed = @import("swallowed.zig");
@@ -62,6 +63,15 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
         self.allocator.free(req);
         return false;
     };
+    // 代理响应压缩上下文（客户端 Accept-Encoding 在意图头中；WS 隧道不压缩）。
+    var accept_enc: []const u8 = "";
+    for (intent.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) {
+            accept_enc = h.value;
+            break;
+        }
+    }
+    h3_proxy.setCompressionContext(link, @ptrCast(self.server_ctx), accept_enc);
     self.next_h3_link_id +%= 1;
     self.h3_links[self.h3_link_count] = link;
     self.h3_link_count += 1;
@@ -75,9 +85,8 @@ fn removeH3LinkAt(self: anytype, i: usize) void {
 }
 
 fn failH3Link(link: *h3_proxy.Link, status: u16) void {
-    if (link.failed or link.closed) return;
-    link.failed = true;
-    link.err_status = status;
+    if (link.closed) return;
+    h3_proxy.fail(link, status);
 }
 
 /// 发起一次 H3 流级外联（节点选择 + 槽位 + 异步 connect + pending 登记）。
@@ -107,8 +116,19 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
         }
         return;
     }
+    // H2/H2C/TLS H2 上游：优先复用既有回源会话（多流共用一条连接），
+    // 并参与同节点建连合并（并发突发只打一条上游连接）。
+    if (node.h2) {
+        if (ops_proxy.tryReuseH2SessionForH3(Net, self, link, node)) return;
+        if (ops_proxy.tryJoinPendingH2ForH3(Net, self, link, node)) {
+            std.log.info("[PROXY_BRIDGE] H3 connect coalesced id={} stream={} node={s}", .{ link.id, link.stream_id, node.host });
+            return;
+        }
+        _ = ops_proxy.createPendingH2ForH3(Net, self, link, node);
+    }
     const slot_idx = self.acquireProxySlot() orelse {
         std.log.warn("Proxy(H3): connect 槽池已满，fail-closed", .{});
+        if (node.h2) ops_proxy.abandonPendingLeaderH3(Net, self, link);
         failH3Link(link, 502);
         return;
     };
@@ -131,8 +151,10 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
         if (link.tries < proxy_mod.upstreamCountFor(self.server_ctx) and
             proxy_mod.selectNodeFor(self.server_ctx, link.tries, link.start_idx) != null)
         {
+            if (node.h2) ops_proxy.respawnPendingLeaderH3(Net, self, link, link.tries);
             startH3ProxyConnect(Net, self, link);
         } else {
+            if (node.h2) ops_proxy.abandonPendingLeaderH3(Net, self, link);
             failH3Link(link, 502);
         }
         return;
@@ -144,8 +166,12 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
         .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsFor(self.server_ctx).connect_timeout_ns,
         .kind = .h3_stream,
         .h3_link = @ptrCast(link),
+        .pending_slot = link.pending_slot,
+        .pending_epoch = link.pending_epoch,
     })) {
         slot.req.cancelled.store(true, .release);
+        if (node.h2) ops_proxy.abandonPendingLeaderH3(Net, self, link);
+        failH3Link(link, 502);
     }
 }
 
@@ -161,6 +187,7 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
         if (!slot.req.cancelled.load(.acquire)) slot.req.cancelled.store(true, .release);
         if (slot.req.done.load(.acquire)) {
             if (slot.req.result_id) |orphan| swallowed.closeQuiet(Net, orphan);
+            ops_proxy.failPendingBySlotForH3(Net, self, e.pending_slot, e.pending_epoch, 502);
             self.releaseProxySlot(e.slot);
             self.removeProxyPending(i);
             return true;
@@ -182,6 +209,8 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
     self.removeProxyPending(i);
     if (cancelled) {
         if (up_opt) |orphan| swallowed.closeQuiet(Net, orphan);
+        if (l.pending_slot != worker_proxy_types.h2_session_none) ops_proxy.abandonPendingLeaderH3(Net, self, l);
+        ops_proxy.failPendingBySlotForH3(Net, self, e.pending_slot, e.pending_epoch, 502);
         failH3Link(l, 502);
         return true;
     }
@@ -191,6 +220,8 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
             if (proxy_mod.upstreamAtFor(self.server_ctx, e.node_idx)) |node| {
                 node.markUnhealthy(proxy_mod.paramsFor(self.server_ctx).unhealthy_after);
             }
+            if (l.pending_slot != worker_proxy_types.h2_session_none) ops_proxy.abandonPendingLeaderH3(Net, self, l);
+            ops_proxy.failPendingBySlotForH3(Net, self, e.pending_slot, e.pending_epoch, 502);
             failH3Link(l, 502);
         };
         return true;
@@ -202,8 +233,11 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
     if (l.tries < proxy_mod.upstreamCountFor(self.server_ctx) and
         proxy_mod.selectNodeFor(self.server_ctx, l.tries, l.start_idx) != null)
     {
+        if (l.pending_slot != worker_proxy_types.h2_session_none) ops_proxy.respawnPendingLeaderH3(Net, self, l, l.tries);
         startH3ProxyConnect(Net, self, l);
     } else {
+        if (l.pending_slot != worker_proxy_types.h2_session_none) ops_proxy.abandonPendingLeaderH3(Net, self, l);
+        ops_proxy.failPendingBySlotForH3(Net, self, e.pending_slot, e.pending_epoch, 502);
         failH3Link(l, 502);
     }
     return true;
@@ -233,13 +267,18 @@ fn finishH3ProxyBridge(comptime Net: type, self: anytype, up_id: u64, link: *h3_
     };
     uctx.backend = .posix;
     uctx.role = .upstream;
-    uctx.h3_link = @ptrCast(link);
-    link.up_id = up_id;
+    uctx.proxy_node = link.node;
     const node: ?*proxy_types.UpstreamNode = if (link.node) |np| @ptrCast(@alignCast(np)) else null;
+    // H2 上游：一条连接承载多流，连接归会话池所有（link 只持流标识）。
     if (node) |n| {
         if (n.proto == .udp or n.proto == .unix_dgram) return error.UnsupportedUpstreamProto;
         _ = n.active_conns.fetchAdd(1, .monotonic);
+        if (n.h2) {
+            return ops_proxy.finishH3SessionBridge(Net, self, up_id, uctx, link, n);
+        }
     }
+    uctx.h3_link = @ptrCast(link);
+    link.up_id = up_id;
     const needs_codec = if (node) |n| (n.tls or n.h2) else false;
     if (needs_codec) {
         const n = node.?;
@@ -545,6 +584,11 @@ fn cleanupH3Link(comptime Net: type, self: anytype, i: usize, link: *h3_proxy.Li
         @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(link));
         link.h3_up_pending = false;
     }
+    if (link.sess_slot != worker_proxy_types.h2_session_none or
+        link.pending_slot != worker_proxy_types.h2_session_none)
+    {
+        ops_proxy.releaseH3LinkSession(Net, self, link);
+    }
     if (link.up_id != 0) detachH3Upstream(Net, self, link, link.up_id);
     removeH3LinkAt(self, i);
     h3_proxy.destroy(link);
@@ -565,6 +609,19 @@ pub fn serviceH3Proxy(comptime Net: type, self: anytype, now: i128) void {
         if (!link.connect_started and !link.failed) {
             link.connect_started = true;
             startH3ProxyConnect(Net, self, link);
+        }
+        if (link.retry_connect and !link.failed and !link.closed) {
+            link.retry_connect = false;
+            startH3ProxyConnect(Net, self, link);
+        }
+        // 同节点建连合并的等待者/发起者：连接结果由 serviceH3Connect 或绑定路径推进。
+        if (link.pending_slot != worker_proxy_types.h2_session_none) {
+            i += 1;
+            continue;
+        }
+        // 会话池承载的流：WS 上行泵送到会话流，响应由会话按流搬运。
+        if (link.sess_slot != worker_proxy_types.h2_session_none) {
+            ops_proxy.serviceH3SessionLink(Net, self, link);
         }
         // WS 隧道 → h3:// 上游任务：下行 DATA 队列泵到上游流，半关闭时补 FIN。
         if (link.ws and link.h3_up_pending and !link.failed) {
@@ -611,7 +668,10 @@ pub fn serviceH3Proxy(comptime Net: type, self: anytype, now: i128) void {
                     }
                 }
             }
-        } else if (!link.failed and !link.ended and !link.h3_up_pending) {
+        } else if (link.sess_slot == worker_proxy_types.h2_session_none and
+            link.pending_slot == worker_proxy_types.h2_session_none and
+            !link.failed and !link.ended and !link.h3_up_pending)
+        {
             const limit = proxy_mod.paramsFor(self.server_ctx).connect_timeout_ns;
             if (now - link.created_ns > limit * 2) failH3Link(link, 502);
         }

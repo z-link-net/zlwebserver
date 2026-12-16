@@ -3,6 +3,7 @@ const std = @import("std");
 const config_types = @import("../core/config_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const h1_response = @import("../protocol/http1/response_write.zig");
+const range_response = @import("../handler/range_response.zig");
 const static_mod = @import("../handler/static.zig");
 const static_meta = @import("../handler/static_meta.zig");
 const runtime_compress = @import("../handler/runtime_compress.zig");
@@ -77,6 +78,18 @@ pub fn setAltSvcPort(port: u16) void {
 
 /// 根路径 "/" 的处理器，返回 200 OK 并注入 Alt-Svc 头部
 fn indexHandler(ctx: *ctx_mod.RequestContext) void {
+    if (ctx.range.len > 0) {
+        const alt = ctx.server_ctx.alt_svc.h3Value();
+        var hdrs: [1]http_types.HeaderEntry = undefined;
+        const hs: []const http_types.HeaderEntry = if (alt.len > 0) blk: {
+            hdrs[0] = .{ .name = "Alt-Svc", .value = alt };
+            break :blk hdrs[0..1];
+        } else &.{};
+        var res = http_types.HttpResponse{ .status = 200, .headers = hs, .body = "Hello Final" };
+        range_response.applyRangeValue(ctx.range, &res);
+        if (!h1_response.write(ctx, &res)) writeServerError(ctx);
+        return;
+    }
     const msg = ctx.server_ctx.alt_svc.indexMsg();
     @memcpy(ctx.tx_buffer[0..msg.len], msg);
     ctx.tx_len = msg.len;
@@ -84,6 +97,18 @@ fn indexHandler(ctx: *ctx_mod.RequestContext) void {
 
 /// "/api/status" 的健康检查处理器并注入 Alt-Svc 头部
 fn statusHandler(ctx: *ctx_mod.RequestContext) void {
+    if (ctx.range.len > 0) {
+        const alt = ctx.server_ctx.alt_svc.h3Value();
+        var hdrs: [1]http_types.HeaderEntry = undefined;
+        const hs: []const http_types.HeaderEntry = if (alt.len > 0) blk: {
+            hdrs[0] = .{ .name = "Alt-Svc", .value = alt };
+            break :blk hdrs[0..1];
+        } else &.{};
+        var res = http_types.HttpResponse{ .status = 200, .headers = hs, .body = "UP-AND-OK" };
+        range_response.applyRangeValue(ctx.range, &res);
+        if (!h1_response.write(ctx, &res)) writeServerError(ctx);
+        return;
+    }
     const msg = ctx.server_ctx.alt_svc.statusMsg();
     @memcpy(ctx.tx_buffer[0..msg.len], msg);
     ctx.tx_len = msg.len;
@@ -92,6 +117,13 @@ fn statusHandler(ctx: *ctx_mod.RequestContext) void {
 /// "/echo" 的回显处理器，保持与 HTTP/2、HTTP/3 统一语义
 fn echoHandler(ctx: *ctx_mod.RequestContext) void {
     const body_str = if (ctx.body.len > 0) ctx.body else "echo";
+    if (ctx.range.len > 0) {
+        const hdrs = [_]http_types.HeaderEntry{.{ .name = "Content-Type", .value = "text/plain" }};
+        var res = http_types.HttpResponse{ .status = 200, .headers = &hdrs, .body = body_str };
+        range_response.applyRangeValue(ctx.range, &res);
+        if (!h1_response.write(ctx, &res)) writeServerError(ctx);
+        return;
+    }
     var line_buf: [128]u8 = undefined;
     const ka_str = if (ctx.keep_alive) "Connection: keep-alive\r\n" else "Connection: close\r\n";
     const head = std.fmt.bufPrint(&line_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\n{s}\r\n", .{ body_str.len, ka_str }) catch return;
@@ -126,12 +158,13 @@ const demo_trailer_headers = [_]http_types.HeaderEntry{
 
 /// "/api/trailers"：演示业务响应 trailers 的生产路径（H1 走 chunked 尾块）。
 fn trailersHandler(ctx: *ctx_mod.RequestContext) void {
-    const res = http_types.HttpResponse{
+    var res = http_types.HttpResponse{
         .status = 200,
         .headers = &demo_trailer_headers,
         .body = "trailers-ok",
         .trailers = &demo_trailers,
     };
+    if (ctx.range.len > 0) range_response.applyRangeValue(ctx.range, &res);
     if (!h1_response.write(ctx, &res)) writeServerError(ctx);
 }
 

@@ -28,6 +28,9 @@ pub const ProxyKind = enum { h1_bridge, h2_stream, h3_stream };
 /// 未绑定 H2 回源会话的槽位哨兵值（RequestContext.h2_sess_slot / Link.sess_slot）。
 pub const h2_session_none: u8 = 0xff;
 
+/// 回源会话承载的下游代理类型：决定会话流 user 指针的解释与收尾动作。
+pub const SessionKind = enum { h2, h3 };
+
 /// 单 worker 的 H2 回源复用连接上限。
 /// 与「一条下游连接的最大并发流数」对齐：下游满并发突发时每流可能各自发起一次
 /// 建连（同步回合内还没有可复用会话），池容量必须能容纳该突发，否则会 fail-closed。
@@ -37,6 +40,8 @@ pub const h2_session_capacity: usize = ctx_mod.h2_max_streams;
 /// 仅 worker 线程访问（无锁）；Link 以 槽位 + 世代 反查，避免槽位复用后误指。
 pub const H2SessionEntry = struct {
     in_use: bool = false,
+    /// 所属下游代理类型（同一会话只承载同类型 Link）。
+    kind: SessionKind = .h2,
     /// 分配代数：每次复用槽位 +1，Link 记录该代数做有效性校验。
     epoch: u32 = 0,
     /// 命中的上游节点（*UpstreamNode，进程内地址稳定）。

@@ -6,7 +6,7 @@
 
 ## 1. 总体声明
 
-本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 的 server push、priority 树未实现（请求/响应 trailers 已支持），h2c Upgrade 已支持；HTTP/3 只做适配；TLS 1.3 已支持服务端会话恢复与可选 0-RTT（stateful 票据缓存，`[tls].enable_0rtt`），客户端认证（mTLS）已支持 TCP/TLS 与 HTTP/3/QUIC。选型时请按 §6 汇总表评估。
+本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 server push（`Link: rel=preload` 触发）与 priority 依赖树调度已实现，h2c Upgrade 已支持（请求/响应 trailers 已支持）；HTTP/3 只做适配，但 native QUIC 引擎侧已支持 H3 server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）、RFC 9218 `PRIORITY_UPDATE` 与 0-RTT；TLS 1.3 已支持 TCP/TLS 与 HTTP/3 下游服务端会话恢复与可选 0-RTT（stateful 票据缓存，`[tls].enable_0rtt`），客户端认证（mTLS）已支持 TCP/TLS 与 HTTP/3/QUIC。选型时请按 §6 汇总表评估。
 
 ## 2. HTTP/1.1（RFC 9110 / 9112）
 
@@ -28,8 +28,8 @@
 | Keep-Alive | 已实现 | `Connection: close` 大小写不敏感、close-wins（`applyConnectionHeader`）；`keepalive.max_requests` 限请求数 |
 | Pipelining | 部分实现 | 同一 rx 缓冲内顺序解析后续请求；无并行处理 |
 | 响应头 | 部分实现 | 静态响应已带 `Date` / `Server: zlwebserver` / `Vary: Accept-Encoding` / `ETag` / `Last-Modified` / `Accept-Ranges`，并支持 `[[headers]]` 前缀注入；内置路由（`/`、`/api/status`）仍为手写模板 |
-| 内容编码（压缩） | 已实现（静态 sidecar + 可选运行期 br/zstd/gzip） | 解析 `Accept-Encoding`（含 `q=`/`*`），按优先级 gzip→br→zstd 选择已存在的预压缩 sidecar（`<file>.gz`/`.br`/`.zst`），回 `Content-Encoding` 与 `Vary`；三协议一致。sidecar 缺失时可由 `static_runtime_compress` 开启运行期编码（支持 br/zstd/gzip，同时接受多种时按 br→zstd→gzip 选择；限定大小区间与可压缩 MIME、跳过 Range、`HEAD` 与 GET 同表示，压缩后不小于原文则回落 identity；`ETag`/`Content-Length` 按压缩表示计算；每线程 4 槽 LRU 缓存压缩结果，键含文件映射地址/大小/mtime/编码，文件更新自动失效）。运行期 br/zstd 经动态加载 `libbrotlienc.so.1`/`libzstd.so.1` 调用，动态库缺失时对应编码自动跳过；gzip 用 `std.compress.flate`。**代理响应不做压缩**。见 [static_encoding.zig](../../src/handler/static_encoding.zig)、[static_fs.zig](../../src/handler/static_fs.zig)、[runtime_compress.zig](../../src/handler/runtime_compress.zig) |
-| 条件请求 / Range | 已实现（静态） | 静态资源支持 `If-None-Match` / `If-Modified-Since` → **304**，单段 `Range: bytes=` → **206/416**，三协议语义一致（H2 经 `emitResponseHeadersEx` 的 HPACK 字面量编码发送响应头，H3 透传）。仅限静态资源；代理/内置路由不适用。见 [static_meta.zig](../../src/handler/static_meta.zig)、[static.zig](../../src/handler/static.zig)、[session_response.zig](../../src/protocol/http2/session_response.zig) |
+| 内容编码（压缩） | 已实现（静态 sidecar + 可选运行期 br/zstd/gzip + H2/H3 代理响应压缩） | 解析 `Accept-Encoding`（含 `q=`/`*`），按优先级 gzip→br→zstd 选择已存在的预压缩 sidecar（`<file>.gz`/`.br`/`.zst`），回 `Content-Encoding` 与 `Vary`；三协议一致。sidecar 缺失时可由 `static_runtime_compress` 开启运行期编码（支持 br/zstd/gzip，同时接受多种时按 br→zstd→gzip 选择；限定大小区间与可压缩 MIME、跳过 Range、`HEAD` 与 GET 同表示，压缩后不小于原文则回落 identity；`ETag`/`Content-Length` 按压缩表示计算；每线程 4 槽 LRU 缓存压缩结果，键含文件映射地址/大小/mtime/编码，文件更新自动失效）。运行期 br/zstd 经动态加载 `libbrotlienc.so.1`/`libzstd.so.1` 调用，动态库缺失时对应编码自动跳过；gzip 用 `std.compress.flate`。**H2/H3 下游代理响应**：上游响应为 200、带 `Content-Length`（≤ 阈值）、可压缩 MIME、无 `Content-Encoding`/`Transfer-Encoding` 且下游接受编码时，延迟头部编码并在体收齐后压缩，改写 `Content-Encoding`/`Content-Length`（不满足/编码器缺失/不减小则回落原文）；chunked、trailers、WS 隧道不压缩；**H1 代理为透明字节桥，不做压缩**（上游可自行依据转发过去的 `Accept-Encoding` 压缩）。见 [static_encoding.zig](../../src/handler/static_encoding.zig)、[static_fs.zig](../../src/handler/static_fs.zig)、[runtime_compress.zig](../../src/handler/runtime_compress.zig)、[h2_proxy.zig](../../src/core/h2_proxy.zig)、[h3_proxy.zig](../../src/core/h3_proxy.zig) |
+| 条件请求 / Range | 已实现（静态 + 内置/动态路由） | 静态资源支持 `If-None-Match` / `If-Modified-Since` → **304**，单段 `Range: bytes=` → **206/416**，三协议语义一致；单段 Range 进一步经 [range_response.zig](../../src/handler/range_response.zig) 统一到 H2/H3 内置/动态路由与 H1 内置 `/`、`/api/status`、`/echo`、`/api/trailers`；多段/非法 Range 按 200。代理路径将 `Range` 头原样转发上游并透传上游 206，zlwebserver 不对流式代理响应二次切片。见 [static_meta.zig](../../src/handler/static_meta.zig)、[static.zig](../../src/handler/static.zig)、[session_response.zig](../../src/protocol/http2/session_response.zig) |
 
 走私防护四规则（[parser_gen.zig](../../src/protocol/http1/parser_gen.zig) 测试固化）：
 
@@ -60,11 +60,11 @@
 | 类型 | 帧 | 处理 | 违规处置 | 位置 |
 |------|----|------|----------|------|
 | 0x00 | DATA | 流级数据、END_STREAM、PADDED(0x08) 校验 | 流 0 上的 DATA → 连接级 `PROTOCOL_ERROR`；pad 越界 → 连接级错误 | `handleDataFrame` |
-| 0x01 | HEADERS | 头块解码、END_STREAM/END_HEADERS/PADDED/PRIORITY(0x20) 标志 | 流槽位满 → `RST_STREAM(REFUSED_STREAM)`；头数超限 → 流级 `PROTOCOL_ERROR` | `handleHeadersFrame` |
-| 0x02 | PRIORITY | 正常消费，不维护优先级树 | — | `processHttp2`（仅消费） |
+| 0x01 | HEADERS | 头块解码、END_STREAM/END_HEADERS/PADDED/PRIORITY(0x20) 标志；内嵌 PRIORITY 同样校验/记录 | 流槽位满 → `RST_STREAM(REFUSED_STREAM)`；头数超限 → 流级 `PROTOCOL_ERROR`；优先级块 <5B → `FRAME_SIZE_ERROR`，自依赖/成环 → `PROTOCOL_ERROR` | `handleHeadersFrame` / `priority.zig` |
+| 0x02 | PRIORITY | 解析 5B 依赖/权重写入有界 LRU 依赖树并用于发送排序（祖先优先/兄弟权重降序） | 负载 ≠ 5B → `FRAME_SIZE_ERROR`；流 0/自依赖/成环 → `PROTOCOL_ERROR` | `priority.zig` `handlePriorityFrame` |
 | 0x03 | RST_STREAM | 关闭对应流 | 负载 ≠ 4 字节 → 连接级 `FRAME_SIZE_ERROR` | `handleRstStreamFrame` |
-| 0x04 | SETTINGS | 6 字节倍数校验、ACK、应用 `INITIAL_WINDOW_SIZE` | 残段/非法值 → 连接级 `PROTOCOL_ERROR` | `handleSettingsFrame` |
-| 0x05 | PUSH_PROMISE | **服务器收到即拒绝** | 连接级 `PROTOCOL_ERROR` + GOAWAY（§6.6/§8.2） | `processHttp2`（拒绝分支） |
+| 0x04 | SETTINGS | 6 字节倍数校验、ACK、应用 `INITIAL_WINDOW_SIZE`、`ENABLE_PUSH(2)`（默认允许，仅 0/1）、`MAX_FRAME_SIZE(5)` | 残段/非法值（含 ENABLE_PUSH>1）→ 连接级 `PROTOCOL_ERROR` | `handleSettingsFrame` |
+| 0x05 | PUSH_PROMISE | **服务器收到客户端 PUSH_PROMISE 仍拒绝**；服务端发送由响应 `Link: <path>; rel=preload` 触发（客户端 `ENABLE_PUSH=true` 时在关联流写 `PUSH_PROMISE`，预开偶数流并派发统一路由响应；每响应 ≤2 条、仅非延迟/非隧道 200） | 收到客户端 PUSH_PROMISE → 连接级 `PROTOCOL_ERROR` + GOAWAY（§6.6/§8.2） | `processHttp2`（拒绝分支）/ `session_frames.zig` `queuePushPromises` |
 | 0x06 | PING | 非 ACK 回 ACK | 非 ACK 且负载 ≠ 8 字节 → 连接级 `FRAME_SIZE_ERROR` | `handlePingFrame` |
 | 0x07 | GOAWAY | 置 `Close` 并结束 | — | `processHttp2`（GOAWAY 分支） |
 | 0x08 | WINDOW_UPDATE | 4 字节负载、窗口增量 | 负载 ≠ 4 字节 → `FRAME_SIZE_ERROR`；增量 0 宽容（warn）；超 2^31-1 → `FLOW_CONTROL_ERROR` | `handleWindowUpdateFrame` |
@@ -96,7 +96,7 @@
 
 ### 3.5 HTTP/2 未实现清单
 
-server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树、`HEADER_TABLE_SIZE` 动态调整；回源侧（作为客户端）已实现多流复用：奇号流 ID 递增、连接级 HPACK 解码器共享（保证动态表跨流同步）、`SETTINGS_MAX_CONCURRENT_STREAMS` 限制并发、连接级接收窗口按 32 KiB 批量归还（避免 13 字节小帧与后续请求互相拖住）、流级接收窗口仅在继续收数据时归还、`RST_STREAM` 只收敛单流、`GOAWAY` 后续开流被拒且 `last_stream_id` 之上的流按中止收尾；客户端请求 trailers 已按 RFC 7540 §8.1 接受（须携带 END_STREAM、不得含伪头），并暴露到 `HttpRequest.trailers` 且透传到上游（H2/H2C；H1 侧 chunked 表达）；服务端响应 trailers 已通过 `HttpResponse.trailers` 以 trailing HEADERS(END_STREAM) 发送；代理链路两侧的响应 trailers 已可透传（H1 上游 chunked → H2 trailing HEADERS；H2 上游 → H1 chunked）；H1 业务响应由 `HttpResponse.trailers` 驱动 `protocol/http1/response_write.zig` 输出 chunked 尾块（`trailers` 非空即强制 chunked，HEAD 只回头部但 framing 与 GET 等价）。
+`HEADER_TABLE_SIZE` 动态调整、RFC 7540 完整字节比例优先级分配（当前依赖树调度为祖先优先/权重降序近似）；push 仅由响应 `Link: rel=preload` 触发（不提供编程式 push API，且不递归推送/不推送代理延迟响应）；回源侧（作为客户端）已实现多流复用：奇号流 ID 递增、连接级 HPACK 解码器共享（保证动态表跨流同步）、`SETTINGS_MAX_CONCURRENT_STREAMS` 限制并发、连接级接收窗口按 32 KiB 批量归还（避免 13 字节小帧与后续请求互相拖住）、流级接收窗口仅在继续收数据时归还、`RST_STREAM` 只收敛单流、`GOAWAY` 后续开流被拒且 `last_stream_id` 之上的流按中止收尾；客户端请求 trailers 已按 RFC 7540 §8.1 接受（须携带 END_STREAM、不得含伪头），并暴露到 `HttpRequest.trailers` 且透传到上游（H2/H2C；H1 侧 chunked 表达）；服务端响应 trailers 已通过 `HttpResponse.trailers` 以 trailing HEADERS(END_STREAM) 发送；代理链路两侧的响应 trailers 已可透传（H1 上游 chunked → H2 trailing HEADERS；H2 上游 → H1 chunked）；H1 业务响应由 `HttpResponse.trailers` 驱动 `protocol/http1/response_write.zig` 输出 chunked 尾块（`trailers` 非空即强制 chunked，HEAD 只回头部但 framing 与 GET 等价）。
 
 ## 4. HTTP/3 与 QPACK（本仓仅适配层）
 
@@ -110,7 +110,8 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 | 头数量 | 部分实现 | threadlocal 头缓冲：请求 64 条 / 响应 32 条 |
 | Alt-Svc | 已实现 | `h3=":quic_port"`，启动期 `setAltSvcPort` 动态渲染；当 `enable_http3 = false` 时通告端口置 0，完全消除 `Alt-Svc` 头部 |
 | RFC 9220 扩展 CONNECT / WebSocket 隧道 | 已实现（仅 native QUIC 引擎） | zlquic 服务端 SETTINGS 通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL(0x8)=1`；`:protocol` 只能随 CONNECT 且扩展 CONNECT 必须带 `:scheme`/`:path`；首帧 HEADERS 齐备即派发（不等 FIN），DATA 帧增量交付（`Http3Dispatcher.tunnel` 回调），FIN/RESET 传播；adapter 对未知 `:protocol` 与传统 CONNECT 回 501；回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（后者经 `upstream_client.Session` 扩展 CONNECT 隧道，H1/H2/H3 下游通用）；hybrid/ngtcp2 不支持 |
-| 0-RTT / 连接迁移 / QUIC 版本协商 | 平台层 | 本仓无相关代码，以 zlquic 文档为准 |
+| 0-RTT / 服务端推送 / 优先级 | 已实现（native QUIC 引擎，服务端） | 0-RTT：`[tls].enable_0rtt=true` 时由 zlcore `QuicTlsHandshakeProvider` 经 1-RTT CRYPTO 流签发 NewSessionTicket（QUIC `early_data` 固定 `0xffffffff`），命中单次消费票据后 ServerHello 带 `pre_shared_key`、EE 带 `early_data` 并安装 0-RTT 接收密钥；native 引擎解密 0-RTT 长头报文并以应用 PN 空间处理早期流帧，握手完成前派发请求、1-RTT 写出响应；重放回落完整握手。推送：解析控制流 `MAX_PUSH_ID`，服务端响应 `Link: rel=preload` 时在请求流写 `PUSH_PROMISE` 并开 server uni 推送流（`StreamType.PUSH` + push_id + 响应帧），每响应 ≤2 条、推送体 ≤64 KiB。优先级：解析 `PRIORITY_UPDATE_REQUEST`(RFC 9218) 并在 `flushResponses` 按 urgency/incremental 排序 |
+| 连接迁移 / QUIC 版本协商 | 平台层 | 以 zlquic 引擎能力为准（native 侧未实现连接迁移；H3 0-RTT/推送/优先级仅 native 引擎，`h3://` 上游客户端不支持 0-RTT） |
 | TLS 1.3 强绑定校验 | 已实现 | RFC 9000/9001 规定 QUIC 无明文；若开启 HTTP/3 但未开启 TLS 1.3 或证书缺失，启动期与热更期 Fail-Fast 阻断 |
 
 ### 4.1 工业界最佳实践与设计推荐矩阵
@@ -122,7 +123,7 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 | **内网/微服务** | 普遍使用 h2c (gRPC / Service Mesh) | 暂无主流明文形态 | H2 需保障内网连通性 |
 | **TLS 缺失时的推荐策略** | 允许启动，自动走 h2c 明文模式 | 禁止启动，给出明确友好的配置报错 | 彻底消除配置黑盒 |
 
-注意：H3 未命中路由时由 `dispatchUnified` 内的 `getFileData` 同步查文件缓存返回（[router_gen.zig](../../src/router/router_gen.zig) `dispatchUnified` 的 `getFileData` 回退），**不是** H1 的 `StaticHandler` 流式发送路径；大文件会整块进入响应体。
+注意：H3/H2 未命中路由时由 `dispatchUnified` 查文件缓存 mmap `FileMeta` 并回 `body_stable` 借用切片（[router_gen.zig](../../src/router/router_gen.zig) 静态回退）；H2 按流窗口分片写回，H3 由 native 引擎 `queueResponseBorrowed` 分片写回，不再整块拷贝进堆缓冲。H1 明文 posix 路径仍保留 `sendfile(2)` 零拷贝。
 
 ## 5. TLS 1.3（RFC 8446）
 
@@ -134,8 +135,8 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 | ALPN | 已实现 | 服务端识别 `h2` / `h3`，否则回落 `http_1_1`（zlcore `tls_handshake.zig` 的 ALPN 扩展解析） |
 | WebSocket 代理隧道（RFC 8441 / RFC 9220） | 已实现（H1/H2/H3 下游，回源 H1 / TLS H1 / H2 / H2C / `h3://`） | H2 通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`（H3 控制流同样由 native 引擎通告），扩展 CONNECT 校验 `:scheme`/`:path` 与 `:protocol` 约束，未知 `:protocol` 与传统 CONNECT 回 501；H2 下游 101→200、H3 下游 101→200（RFC 9220 `:status 200`）、DATA↔字节流双向隧道与 END_STREAM/RST 关闭语义；H2/H2C 上游经 `client_session` 扩展 CONNECT 客户端回源（可复用会话池）；`h3://` 上游经 zlquic `upstream_client.Session` 扩展 CONNECT 隧道（HEADERS 不置 END_STREAM，双向 DATA 受流控/帧上限，2xx 后清除请求超时；上游 2xx 响应合成 H1 101 并按下游 key 重算 `Sec-WebSocket-Accept`），H1/H2/H3 下游通用；H1 下游 `Upgrade: websocket` 回源 H2/H2C 上游由单流客户端 `client.zig` 的 tunnel 模式支持 |
 | 套件 | 已实现（5 个） | 见下表 |
-| 会话恢复 / PSK | **已实现（需 TCP/TLS）** | 握手完成后以应用流量密钥发送加密 `NewSessionTicket`；zlwebserver `TlsEngine` 维护 256 槽有界票据缓存（默认 24h），下次 ClientHello 的 `pre_shared_key` 经 `psk_key_exchange_modes=psk_dhe_ke` + binder 校验（HKDF `res binder`）命中后走 PSK+ECDHE 恢复握手（ServerHello `pre_shared_key`，省略 Certificate/CertificateVerify）；**票据单次消费**：binder 校验通过后由 `accept_fn` 原子核销（清零 PSK 并置失效），重放或并发第二连接回落完整握手；mTLS 下禁用 PSK 回落完整握手；`sw_engine` 门面自身仍未接缓存 |
-| 0-RTT | **已实现（可选，默认关闭）** | `[tls].enable_0rtt=true` 时票据携带 `early_data` 扩展（上限 `[tls].max_early_data`，钳制 ≤65535）；ClientHello 带 `early_data` 且票据命中并单次核销成功时接受早期数据：派生 `c e traffic` 密钥解密 early 记录（`EndOfEarlyData` 兼容），明文缓存至握手完成后交 HTTP 管线；**严格单次票据防重放**：同一票据再次携带 early_data 会被拒绝 PSK 并回落完整握手（带早期记录时 fail-closed 断连），无 early_data 的重放回落完整握手正常服务；票据缓存为进程内存、按 worker 独立，重启即全失效；公网仍建议仅对幂等请求开启 |
+| 会话恢复 / PSK | **已实现（TCP/TLS + HTTP/3 native 服务端）** | 握手完成后以应用流量密钥发送加密 `NewSessionTicket`（TCP/TLS）或经 1-RTT CRYPTO 流发送（QUIC）；zlwebserver `TlsEngine` 与 QUIC `SessionCache`（默认/站点 provider 共享，256 槽/24h，每 worker 独立）按身份查找票据；ClientHello 的 `pre_shared_key` 经 `psk_key_exchange_modes=psk_dhe_ke` + binder 校验（HKDF `res binder`）命中后走 PSK+ECDHE 恢复握手（ServerHello `pre_shared_key`，PSK 下省略 Certificate/CertificateVerify）；**票据单次消费**：binder 校验通过后由 `accept_fn` 原子核销（清零 PSK 并置失效），重放或并发第二连接回落完整握手；mTLS 下禁用 PSK 回落完整握手；`sw_engine` 门面自身仍未接缓存；QUIC 票据跨 worker 不共享；`h3://` 上游客户端（QuicClientTls）未接票据恢复 |
+| 0-RTT | **已实现（可选，默认关闭；TCP/TLS 与 HTTP/3 native 服务端）** | `[tls].enable_0rtt=true` 时 TCP/TLS 票据携带 `early_data` 扩展（上限 `[tls].max_early_data`，钳制 ≤65535），QUIC NewSessionTicket 的 `early_data` 扩展按 RFC 9001 固定 `0xffffffff`（由流控限制量）；ClientHello 带 `early_data` 且票据命中并单次核销成功时接受早期数据：TCP 侧派生 `c e traffic` 密钥解密 early 记录（`EndOfEarlyData` 兼容），明文缓存至握手完成后交 HTTP 管线；HTTP/3 侧 `QuicTlsHandshakeProvider` 派生 0-RTT 接收密钥，native 引擎解密 0-RTT 长头报文并以应用 PN 空间处理早期 STREAM/控制流（`CONTROL`/SETTINGS、QPACK、请求流），握手完成前即可派发请求、待 1-RTT 密钥后发出响应；**严格单次票据防重放**：同一票据再次携带 early_data 被拒绝 PSK 并回落完整握手（客户端随后以 1-RTT 重发请求），无 early_data 的重放回落完整握手正常服务；票据缓存为进程内存、按 worker 独立，重启即全失效；公网仍建议仅对幂等请求开启 |
 | 客户端认证（mTLS） | **已实现（需配置）** | TCP/TLS 与 HTTP/3/QUIC 均支持 `[tls].client_auth = "require"` + `client_ca_file`：服务端发送 CertificateRequest 并校验客户端 Certificate/CertificateVerify/Finished（QUIC 侧在 EE 后追加 CertificateRequest，`zlquic` 累积多消息客户端握手飞行并交由 `QuicTlsHandshakeProvider` 校验；握手失败连接收敛，不下发 HTTP/3 响应）；支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65 客户端证书（ML-DSA 需 CA 文件提供锚点）；回源 mTLS 通过 `[proxy].upstream_client_cert_file/key_file` 支持（TLS/H2 与 `h3://` QUIC 上游） |
 | 服务端证书 | **由配置提供** | `[tls].cert_file/key_file` 经 `quic_credentials.create` 加载并在握手使用；未配置时 `validate()` 阻断（[20](20-security-hardening.md) §3） |
 | `min_version` | **已移除** | [config.zig](../../src/core/config.zig) 不再解析；旧配置按未知键告警，实际恒为 TLS 1.3 |
@@ -156,10 +157,10 @@ server push（收到 PUSH_PROMISE 直接判协议错误）、优先级依赖树�
 
 | 协议 | 不支持项 |
 |------|----------|
-| HTTP/1.1 | `CONNECT` 隧道（authority-form 解析期 400）；精确路由不按方法分派（静态已实现 405/OPTIONS，H1 `HEAD` 只回头部）；`Date`/`Server`（静态已带，内置路由未带）；H1 业务响应 trailers 已支持（`/api/trailers`，chunked 尾块） |
-| HTTP/2 | server push、priority 树、SETTINGS 协商放大（trailers 已支持） |
-| HTTP/3 | 本仓不实现 QPACK/QUIC 帧；0-RTT/迁移取决于 zlquic；hybrid/ngtcp2 引擎不支持 H3 WebSocket 隧道 |
-| TLS 1.3 | `min_version` 已移除（恒为 TLS 1.3）；SNI 分流/多证书已通过 `[[sites]]` 支持；会话恢复/0-RTT 仅覆盖 TCP/TLS 服务端终止（0-RTT 默认关闭，无严格防重放） |
+| HTTP/1.1 | `CONNECT` 隧道（authority-form 解析期 400）；精确路由不按方法分派（静态已实现 405/OPTIONS，H1 `HEAD` 只回头部）；`Date`/`Server`（静态已带，内置路由未带）；H1 业务响应 trailers 已支持（`/api/trailers`，chunked 尾块）；单段 Range 已扩展到内置路由，但代理 H1 为透明字节桥不压缩/不二次切片 |
+| HTTP/2 | RFC 7540 完整字节比例优先级调度（当前为依赖树祖先优先/权重排序调度）；`HEADER_TABLE_SIZE` 动态调整；push 仅 `Link: rel=preload` 触发（无编程式 API，最多 2 条/响应，不递归）；SETTINGS 协商放大（trailers 已支持） |
+| HTTP/3 | 本仓不实现 QPACK/QUIC 帧；native 服务端支持 0-RTT / server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）/ RFC 9218 `PRIORITY_UPDATE`；`h3://` 上游客户端不支持 0-RTT；hybrid/ngtcp2 引擎不支持 H3 WebSocket 隧道/0-RTT/推送；连接迁移/版本协商取决于引擎 |
+| TLS 1.3 | `min_version` 已移除（恒为 TLS 1.3）；SNI 分流/多证书已通过 `[[sites]]` 支持；会话恢复/0-RTT 覆盖 TCP/TLS 与 HTTP/3 下游 native 服务端终止（0-RTT 默认关闭，票据单次消费防重放；`h3://` 上游客户端未接） |
 | 通用 | 运行时插件注册（动态路由已通过 `[[routes]]` 接入） |
 
 ## 7. 合规验证方法

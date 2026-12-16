@@ -23,6 +23,7 @@ const shared = @import("shared_state.zig");
 const time_util = @import("../utils/time.zig");
 const swallowed = @import("swallowed.zig");
 const h2_proxy = @import("h2_proxy.zig");
+const h3_proxy = @import("h3_proxy.zig");
 const client_session = @import("../protocol/http2/client_session.zig");
 const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
 const hot = @import("hot_counters.zig");
@@ -425,6 +426,8 @@ pub fn startPendingH2Proxies(comptime Net: type, self: anytype, down_id: u64, dc
             h2_proxy.failStreamDirect(dctx, s, s.stream_id, h2_proxy.status_bad_gateway);
             continue;
         };
+        // 代理响应压缩上下文（从下游 H1 请求头提取 accept-encoding；WS 不压缩）。
+        h2_proxy.setCompressionContextFromH1(link, @ptrCast(dctx.server_ctx), link.req);
         s.proxy_req = &.{}; // 所有权已转移给 Link
         // 客户端在 HEADERS 上已半关闭：握手完成后关闭上游。
         link.ws_down_end = s.proxy_ws_down_end;
@@ -712,10 +715,18 @@ fn rawEntryAt(comptime Net: type, self: anytype, slot: u8) ?*worker_proxy_types.
 }
 
 /// 按 Link 记录的槽位 + 世代反查池条目；槽位已回收/复用则返回 null。
-fn entryForLink(comptime Net: type, self: anytype, link: *h2_proxy.Link) ?*worker_proxy_types.H2SessionEntry {
+fn entryForOwner(comptime Net: type, self: anytype, link: anytype) ?*worker_proxy_types.H2SessionEntry {
     const entry = rawEntryAt(Net, self, link.sess_slot) orelse return null;
     if (entry.epoch != link.sess_epoch or entry.failing) return null;
     return entry;
+}
+
+fn entryForLink(comptime Net: type, self: anytype, link: *h2_proxy.Link) ?*worker_proxy_types.H2SessionEntry {
+    return entryForOwner(Net, self, link);
+}
+
+pub fn entryForH3Link(comptime Net: type, self: anytype, link: *h3_proxy.Link) ?*worker_proxy_types.H2SessionEntry {
+    return entryForOwner(Net, self, link);
 }
 
 fn acquireH2SessionSlot(comptime Net: type, self: anytype) ?usize {
@@ -735,11 +746,23 @@ fn acquireH2SessionSlot(comptime Net: type, self: anytype) ?usize {
 // 占位，后到的同节点流登记为等待者（pending_slot/epoch，不计入 links 以外的状态）；
 // 连接与会话建立后，全部等待者在同一会话上开流。发起者失败时等待者随之上报/重试。
 
+/// 会话流等待者（H2 或 H3 下游 Link）。
+const PendingLink = union(enum) {
+    h2: *h2_proxy.Link,
+    h3: *h3_proxy.Link,
+};
+
 /// 一批待绑定的等待者（容量与单会话流上限一致）。
 const PendingWaiters = struct {
-    items: [client_session.max_streams]*h2_proxy.Link = undefined,
+    items: [client_session.max_streams]PendingLink = undefined,
     len: usize = 0,
 };
+
+fn clearAnyPending(link: anytype) void {
+    link.pending_slot = worker_proxy_types.h2_session_none;
+    link.pending_epoch = 0;
+    link.pending_leader = false;
+}
 
 /// 按池槽 + 世代取仍在建连中的待定条目（尚未绑定上游连接）。
 fn pendingEntryAt(comptime Net: type, self: anytype, slot: u8, epoch: u32) ?*worker_proxy_types.H2SessionEntry {
@@ -752,7 +775,7 @@ fn pendingEntryAt(comptime Net: type, self: anytype, slot: u8, epoch: u32) ?*wor
 }
 
 /// 新流命中同节点待定条目：登记为等待者（不建连）。
-fn tryJoinPendingH2(comptime Net: type, self: anytype, link: *h2_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+fn tryJoinPendingSession(comptime kind: worker_proxy_types.SessionKind, comptime Net: type, self: anytype, link: anytype, node: *proxy_types.UpstreamNode) bool {
     _ = Net;
     if (!node.h2) return false;
     const node_ptr: ?*anyopaque = @ptrCast(node);
@@ -760,6 +783,7 @@ fn tryJoinPendingH2(comptime Net: type, self: anytype, link: *h2_proxy.Link, nod
     while (i < self.h2_sessions.len) : (i += 1) {
         const entry = &self.h2_sessions[i];
         if (!entry.in_use or entry.up_id != 0 or entry.sess != null or entry.failing) continue;
+        if (entry.kind != kind) continue;
         if (entry.node != node_ptr) continue;
         if (entry.links + 1 >= client_session.max_streams) continue;
         entry.links += 1;
@@ -772,11 +796,20 @@ fn tryJoinPendingH2(comptime Net: type, self: anytype, link: *h2_proxy.Link, nod
     return false;
 }
 
+fn tryJoinPendingH2(comptime Net: type, self: anytype, link: *h2_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+    return tryJoinPendingSession(.h2, Net, self, link, node);
+}
+
+pub fn tryJoinPendingH2ForH3(comptime Net: type, self: anytype, link: *h3_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+    return tryJoinPendingSession(.h3, Net, self, link, node);
+}
+
 /// 发起者占用一个待定条目；池满时返回 false（调用方退化为原路径）。
-fn createPendingH2(comptime Net: type, self: anytype, link: *h2_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+fn createPendingSession(comptime kind: worker_proxy_types.SessionKind, comptime Net: type, self: anytype, link: anytype, node: *proxy_types.UpstreamNode) bool {
     const slot = acquireH2SessionSlot(Net, self) orelse return false;
     const entry = &self.h2_sessions[slot];
     entry.in_use = true;
+    entry.kind = kind;
     entry.failing = false;
     entry.node = @ptrCast(node);
     entry.up_id = 0;
@@ -791,20 +824,38 @@ fn createPendingH2(comptime Net: type, self: anytype, link: *h2_proxy.Link, node
     return true;
 }
 
+fn createPendingH2(comptime Net: type, self: anytype, link: *h2_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+    return createPendingSession(.h2, Net, self, link, node);
+}
+
+pub fn createPendingH2ForH3(comptime Net: type, self: anytype, link: *h3_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+    return createPendingSession(.h3, Net, self, link, node);
+}
+
 /// 摘除某待定条目上的所有等待者（清 pending 标记，不回收 Link）。
 fn detachPendingWaiters(self: anytype, slot: u8, epoch: u32) PendingWaiters {
     var out: PendingWaiters = .{};
     if (slot == worker_proxy_types.h2_session_none or slot >= self.h2_sessions.len) return out;
     const entry = &self.h2_sessions[slot];
     if (!entry.in_use or entry.epoch != epoch) return out;
+    if (entry.kind == .h3) {
+        for (self.h3_links[0..self.h3_link_count]) |maybe| {
+            const link = maybe orelse continue;
+            if (link.pending_slot != slot or link.pending_epoch != epoch or link.pending_leader) continue;
+            clearAnyPending(link);
+            if (out.len < out.items.len) {
+                out.items[out.len] = .{ .h3 = link };
+                out.len += 1;
+            }
+        }
+        return out;
+    }
     for (self.h2_links[0..self.h2_link_count]) |maybe| {
         const link = maybe orelse continue;
         if (link.pending_slot != slot or link.pending_epoch != epoch or link.pending_leader) continue;
-        link.pending_slot = worker_proxy_types.h2_session_none;
-        link.pending_epoch = 0;
-        link.pending_leader = false;
+        clearAnyPending(link);
         if (out.len < out.items.len) {
-            out.items[out.len] = link;
+            out.items[out.len] = .{ .h2 = link };
             out.len += 1;
         }
     }
@@ -814,11 +865,19 @@ fn detachPendingWaiters(self: anytype, slot: u8, epoch: u32) PendingWaiters {
 /// 等待者统一按状态码收敛（用于失败路径）。
 fn failPendingWaiters(comptime Net: type, self: anytype, waiters: PendingWaiters, status: u16) void {
     _ = Net;
-    for (waiters.items[0..waiters.len]) |link| {
-        if (link.down_gone or link.stream_closed) continue;
-        const dctx = self.conn_map.get(link.down_id) orelse continue;
-        if (h2_proxy.streamAlive(dctx, link)) |s| {
-            h2_proxy.failStream(link, dctx, s, status);
+    for (waiters.items[0..waiters.len]) |owner| {
+        switch (owner) {
+            .h2 => |link| {
+                if (link.down_gone or link.stream_closed) continue;
+                const dctx = self.conn_map.get(link.down_id) orelse continue;
+                if (h2_proxy.streamAlive(dctx, link)) |s| {
+                    h2_proxy.failStream(link, dctx, s, status);
+                }
+            },
+            .h3 => |link| {
+                if (link.closed) continue;
+                h3_proxy.fail(link, status);
+            },
         }
     }
 }
@@ -826,12 +885,21 @@ fn failPendingWaiters(comptime Net: type, self: anytype, waiters: PendingWaiters
 /// 等待者随失败节点轮换：以发起者的新 tries 重新走 startH2ProxyConnect
 /// （若仍有可用节点，会再次合并到新发起者的待定条目上）。
 fn retryPendingWaiters(comptime Net: type, self: anytype, waiters: PendingWaiters, tries: u8) void {
-    for (waiters.items[0..waiters.len]) |link| {
-        if (link.down_gone or link.stream_closed) continue;
-        const dctx = self.conn_map.get(link.down_id) orelse continue;
-        if (h2_proxy.streamAlive(dctx, link) == null) continue;
-        link.tries = tries;
-        startH2ProxyConnect(Net, self, link.down_id, dctx, link);
+    for (waiters.items[0..waiters.len]) |owner| {
+        switch (owner) {
+            .h2 => |link| {
+                if (link.down_gone or link.stream_closed) continue;
+                const dctx = self.conn_map.get(link.down_id) orelse continue;
+                if (h2_proxy.streamAlive(dctx, link) == null) continue;
+                link.tries = tries;
+                startH2ProxyConnect(Net, self, link.down_id, dctx, link);
+            },
+            .h3 => |link| {
+                if (link.closed or link.failed) continue;
+                link.tries = tries;
+                link.retry_connect = true;
+            },
+        }
     }
 }
 
@@ -846,9 +914,7 @@ fn takePendingWaiters(comptime Net: type, self: anytype, slot: u8, epoch: u32) P
 
 /// 清理 Link 上的待定建连标记。
 fn clearLinkPending(link: *h2_proxy.Link) void {
-    link.pending_slot = worker_proxy_types.h2_session_none;
-    link.pending_epoch = 0;
-    link.pending_leader = false;
+    clearAnyPending(link);
 }
 
 /// 按池槽让待定条目的等待者以状态码收敛并回收条目。
@@ -858,28 +924,49 @@ fn failPendingBySlot(comptime Net: type, self: anytype, slot: u8, epoch: u32, st
 }
 
 /// 发起者放弃待定条目：等待者按 502 收敛，条目回收。
-fn abandonPendingLeader(comptime Net: type, self: anytype, link: *h2_proxy.Link) void {
+fn abandonPendingLeaderImpl(comptime Net: type, self: anytype, link: anytype) void {
     if (!link.pending_leader) {
-        clearLinkPending(link);
+        clearAnyPending(link);
         return;
     }
     const slot = link.pending_slot;
     const epoch = link.pending_epoch;
-    clearLinkPending(link);
+    clearAnyPending(link);
     failPendingBySlot(Net, self, slot, epoch, h2_proxy.status_bad_gateway);
 }
 
+fn abandonPendingLeader(comptime Net: type, self: anytype, link: *h2_proxy.Link) void {
+    abandonPendingLeaderImpl(Net, self, link);
+}
+
+pub fn abandonPendingLeaderH3(comptime Net: type, self: anytype, link: *h3_proxy.Link) void {
+    abandonPendingLeaderImpl(Net, self, link);
+}
+
 /// 发起者失败但仍有其他上游节点可试：放弃当前条目，让等待者跟随新的 tries 一起重试。
-fn respawnPendingLeader(comptime Net: type, self: anytype, link: *h2_proxy.Link, tries: u8) void {
+fn respawnPendingLeaderImpl(comptime Net: type, self: anytype, link: anytype, tries: u8) void {
     if (!link.pending_leader) {
-        clearLinkPending(link);
+        clearAnyPending(link);
         return;
     }
     const slot = link.pending_slot;
     const epoch = link.pending_epoch;
-    clearLinkPending(link);
+    clearAnyPending(link);
     const waiters = takePendingWaiters(Net, self, slot, epoch);
     retryPendingWaiters(Net, self, waiters, tries);
+}
+
+fn respawnPendingLeader(comptime Net: type, self: anytype, link: *h2_proxy.Link, tries: u8) void {
+    respawnPendingLeaderImpl(Net, self, link, tries);
+}
+
+pub fn respawnPendingLeaderH3(comptime Net: type, self: anytype, link: *h3_proxy.Link, tries: u8) void {
+    respawnPendingLeaderImpl(Net, self, link, tries);
+}
+
+/// H3 建连失败/超时路径按池槽收敛等待者。
+pub fn failPendingBySlotForH3(comptime Net: type, self: anytype, slot: u8, epoch: u32, status: u16) void {
+    failPendingBySlot(Net, self, slot, epoch, status);
 }
 
 /// 复用连接建立后，把等待者绑定为同一会话上的新流。
@@ -893,61 +980,101 @@ fn bindPendingWaiters(
     const slot_u8: u8 = @intCast(slot);
     const epoch = entry.epoch;
     var waiters: PendingWaiters = .{};
-    for (self.h2_links[0..self.h2_link_count]) |maybe| {
-        const link = maybe orelse continue;
-        if (link.pending_slot != slot_u8 or link.pending_epoch != epoch or link.pending_leader) continue;
-        if (waiters.len < waiters.items.len) {
-            waiters.items[waiters.len] = link;
-            waiters.len += 1;
+    if (entry.kind == .h3) {
+        for (self.h3_links[0..self.h3_link_count]) |maybe| {
+            const link = maybe orelse continue;
+            if (link.pending_slot != slot_u8 or link.pending_epoch != epoch or link.pending_leader) continue;
+            if (waiters.len < waiters.items.len) {
+                waiters.items[waiters.len] = .{ .h3 = link };
+                waiters.len += 1;
+            }
+        }
+    } else {
+        for (self.h2_links[0..self.h2_link_count]) |maybe| {
+            const link = maybe orelse continue;
+            if (link.pending_slot != slot_u8 or link.pending_epoch != epoch or link.pending_leader) continue;
+            if (waiters.len < waiters.items.len) {
+                waiters.items[waiters.len] = .{ .h2 = link };
+                waiters.len += 1;
+            }
         }
     }
-    for (waiters.items[0..waiters.len]) |link| {
-        link.pending_slot = worker_proxy_types.h2_session_none;
-        link.pending_epoch = 0;
-        link.pending_leader = false;
-        if (link.down_gone or link.stream_closed) {
-            if (entry.links > 0) entry.links -= 1;
-            continue;
+    for (waiters.items[0..waiters.len]) |owner| {
+        switch (owner) {
+            .h2 => |link| {
+                clearAnyPending(link);
+                if (link.down_gone or link.stream_closed) {
+                    if (entry.links > 0) entry.links -= 1;
+                    continue;
+                }
+                const dctx = self.conn_map.get(link.down_id) orelse {
+                    if (entry.links > 0) entry.links -= 1;
+                    continue;
+                };
+                const s = h2_proxy.streamAlive(dctx, link) orelse {
+                    if (entry.links > 0) entry.links -= 1;
+                    continue;
+                };
+                const sess = sessionOf(entry);
+                const opened = if (link.ws)
+                    sess.openWsStream(link.req, @ptrCast(link))
+                else
+                    sess.openStream(link.req, @ptrCast(link));
+                const sid = opened catch {
+                    if (entry.links > 0) entry.links -= 1;
+                    h2_proxy.failStream(link, dctx, s, h2_proxy.status_bad_gateway);
+                    continue;
+                };
+                link.req = &.{};
+                link.req_off = 0;
+                link.up_id = entry.up_id;
+                link.node = entry.node;
+                link.sess_slot = slot_u8;
+                link.sess_epoch = entry.epoch;
+                link.sess_sid = sid;
+                // entry.links 在加入等待时已计数，此处不重复累加。
+                std.log.info("[PROXY_BRIDGE] H2 stream coalesced down_id={} stream={} up_id={} sid={} links={}", .{
+                    link.down_id, link.stream_id, entry.up_id, sid, entry.links,
+                });
+            },
+            .h3 => |link| {
+                clearAnyPending(link);
+                if (link.closed or link.failed) {
+                    if (entry.links > 0) entry.links -= 1;
+                    continue;
+                }
+                const sess = sessionOf(entry);
+                const opened = if (link.ws)
+                    sess.openWsStream(link.req, @ptrCast(link))
+                else
+                    sess.openStream(link.req, @ptrCast(link));
+                const sid = opened catch {
+                    if (entry.links > 0) entry.links -= 1;
+                    h3_proxy.fail(link, h2_proxy.status_bad_gateway);
+                    continue;
+                };
+                link.req = &.{};
+                link.req_off = 0;
+                link.node = entry.node;
+                link.sess_slot = slot_u8;
+                link.sess_epoch = entry.epoch;
+                link.sess_sid = sid;
+                std.log.info("[PROXY_BRIDGE] H3 stream coalesced id={} stream={} up_id={} sid={} links={}", .{
+                    link.id, link.stream_id, entry.up_id, sid, entry.links,
+                });
+            },
         }
-        const dctx = self.conn_map.get(link.down_id) orelse {
-            if (entry.links > 0) entry.links -= 1;
-            continue;
-        };
-        const s = h2_proxy.streamAlive(dctx, link) orelse {
-            if (entry.links > 0) entry.links -= 1;
-            continue;
-        };
-        const sess = sessionOf(entry);
-        const opened = if (link.ws)
-            sess.openWsStream(link.req, @ptrCast(link))
-        else
-            sess.openStream(link.req, @ptrCast(link));
-        const sid = opened catch {
-            if (entry.links > 0) entry.links -= 1;
-            h2_proxy.failStream(link, dctx, s, h2_proxy.status_bad_gateway);
-            continue;
-        };
-        link.req = &.{};
-        link.req_off = 0;
-        link.up_id = entry.up_id;
-        link.node = entry.node;
-        link.sess_slot = slot_u8;
-        link.sess_epoch = entry.epoch;
-        link.sess_sid = sid;
-        // entry.links 在加入等待时已计数，此处不重复累加。
-        std.log.info("[PROXY_BRIDGE] H2 stream coalesced down_id={} stream={} up_id={} sid={} links={}", .{
-            link.down_id, link.stream_id, entry.up_id, sid, entry.links,
-        });
     }
     if (entry.sess != null) flushH2SessionOutput(Net, self, slot, entry, uctx);
 }
 
 /// 把 Link 绑定到既有会话的空闲流上：只发帧，不建连。
 /// 成功返回 true（link.req 所有权转移给会话）；失败则调用方保留 req 继续建连。
-fn bindLinkToSession(
+fn bindLinkToSessionImpl(
+    comptime kind: worker_proxy_types.SessionKind,
     comptime Net: type,
     self: anytype,
-    link: *h2_proxy.Link,
+    link: anytype,
     slot: usize,
     entry: *worker_proxy_types.H2SessionEntry,
     uctx: *ctx_mod.RequestContext,
@@ -958,12 +1085,16 @@ fn bindLinkToSession(
     else
         sess.openStream(link.req, @ptrCast(link));
     const sid = opened catch |err| {
-        std.log.warn("[PROXY_BRIDGE] H2 开流失败 down_id={} req_len={d} err={s}", .{ link.down_id, link.req.len, @errorName(err) });
+        if (comptime kind == .h2) {
+            std.log.warn("[PROXY_BRIDGE] H2 开流失败 down_id={} req_len={d} err={s}", .{ link.down_id, link.req.len, @errorName(err) });
+        } else {
+            std.log.warn("[PROXY_BRIDGE] H3 开流失败 id={} req_len={d} err={s}", .{ link.id, link.req.len, @errorName(err) });
+        }
         return false;
     };
     link.req = &.{};
     link.req_off = 0;
-    link.up_id = entry.up_id;
+    if (comptime kind == .h2) link.up_id = entry.up_id;
     link.node = entry.node;
     link.sess_slot = @intCast(slot);
     link.sess_epoch = entry.epoch;
@@ -971,30 +1102,56 @@ fn bindLinkToSession(
     entry.links += 1;
     entry.idle_since = 0;
     flushH2SessionOutput(Net, self, slot, entry, uctx);
-    std.log.info("[PROXY_BRIDGE] H2 stream reused down_id={} stream={} up_id={} sid={} links={}", .{
-        link.down_id, link.stream_id, entry.up_id, sid, entry.links,
-    });
+    if (comptime kind == .h2) {
+        std.log.info("[PROXY_BRIDGE] H2 stream reused down_id={} stream={} up_id={} sid={} links={}", .{
+            link.down_id, link.stream_id, entry.up_id, sid, entry.links,
+        });
+    } else {
+        std.log.info("[PROXY_BRIDGE] H3 stream reused id={} stream={} up_id={} sid={} links={}", .{
+            link.id, link.stream_id, entry.up_id, sid, entry.links,
+        });
+    }
     return true;
 }
 
+fn bindLinkToSession(
+    comptime Net: type,
+    self: anytype,
+    link: *h2_proxy.Link,
+    slot: usize,
+    entry: *worker_proxy_types.H2SessionEntry,
+    uctx: *ctx_mod.RequestContext,
+) bool {
+    return bindLinkToSessionImpl(.h2, Net, self, link, slot, entry, uctx);
+}
+
 /// 复用命中：同节点、仍有并发余量的会话直接开流。
-fn tryReuseH2Session(comptime Net: type, self: anytype, link: *h2_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+fn tryReuseSession(comptime kind: worker_proxy_types.SessionKind, comptime Net: type, self: anytype, link: anytype, node: *proxy_types.UpstreamNode) bool {
     if (!node.h2) return false;
     const node_ptr: ?*anyopaque = @ptrCast(node);
     var i: usize = 0;
     while (i < self.h2_sessions.len) : (i += 1) {
         const entry = &self.h2_sessions[i];
         if (!entry.in_use or entry.up_id == 0 or entry.sess == null or entry.failing) continue;
+        if (entry.kind != kind) continue;
         if (entry.node != node_ptr) continue;
         if (!sessionOf(entry).canOpenStream()) continue;
         const uctx = self.conn_map.get(entry.up_id) orelse continue;
-        if (bindLinkToSession(Net, self, link, i, entry, uctx)) return true;
+        if (bindLinkToSessionImpl(kind, Net, self, link, i, entry, uctx)) return true;
     }
     return false;
 }
 
+fn tryReuseH2Session(comptime Net: type, self: anytype, link: *h2_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+    return tryReuseSession(.h2, Net, self, link, node);
+}
+
+pub fn tryReuseH2SessionForH3(comptime Net: type, self: anytype, link: *h3_proxy.Link, node: *proxy_types.UpstreamNode) bool {
+    return tryReuseSession(.h3, Net, self, link, node);
+}
+
 /// 会话输出冲刷：明文直接 send，TLS 走 upstream_tls 加密通道。
-fn flushH2SessionOutput(
+pub fn flushH2SessionOutput(
     comptime Net: type,
     self: anytype,
     slot: usize,
@@ -1049,6 +1206,92 @@ fn h2SessionDrainAll(
     }
 }
 
+/// H3 下游流搬运：会话缓冲 → H1 响应解析 → H3 帧（有界待发缓冲背压）。
+pub fn drainH3SessionLink(
+    comptime Net: type,
+    self: anytype,
+    slot: usize,
+    entry: *worker_proxy_types.H2SessionEntry,
+    sid: u32,
+) void {
+    const raw = blk: {
+        if (entry.sess == null) return;
+        break :blk sessionOf(entry).userOf(sid) orelse return;
+    };
+    const link: *h3_proxy.Link = @ptrCast(@alignCast(raw));
+    if (link.closed or link.failed) {
+        releaseLinkSessionImpl(Net, self, link);
+        return;
+    }
+    while (entry.sess != null and !link.closed and !link.failed and !link.ended) {
+        const sess = sessionOf(entry);
+        const avail = sess.responseLen(sid);
+        if (avail > 0) {
+            if (!h3_proxy.acceptingInput(link)) break;
+            const chunk = sess.response(sid);
+            const n = @min(chunk.len, worker_base.WORKER_IO_BUFFER_SIZE);
+            h3_proxy.feed(link, chunk[0..n]);
+            sess.consumeResponse(sid, n);
+            if (link.failed or link.ended) break;
+            continue;
+        }
+        if (!sess.ended(sid) and !sess.failed(sid)) break;
+        if (h3_proxy.stageEmpty(link)) {
+            h3_proxy.finishEof(link);
+        } else {
+            link.eof_pending = true;
+        }
+        releaseLinkSessionImpl(Net, self, link);
+        break;
+    }
+    if (entry.sess != null) {
+        if (self.conn_map.get(entry.up_id)) |uctx| flushH2SessionOutput(Net, self, slot, entry, uctx);
+    }
+}
+
+/// H3 会话流推进：WS 上行泵送到会话流 + 会话响应按流搬运。
+pub fn serviceH3SessionLink(comptime Net: type, self: anytype, link: *h3_proxy.Link) void {
+    const slot = link.sess_slot;
+    if (slot == worker_proxy_types.h2_session_none) return;
+    if (link.closed or link.failed) {
+        releaseLinkSessionImpl(Net, self, link);
+        return;
+    }
+    const entry = entryForOwner(Net, self, link) orelse {
+        if (!link.failed and !link.ended) h3_proxy.fail(link, 502);
+        link.sess_slot = worker_proxy_types.h2_session_none;
+        link.sess_epoch = 0;
+        link.sess_sid = 0;
+        return;
+    };
+    if (entry.sess == null) return;
+    const sid = link.sess_sid;
+    const sess = sessionOf(entry);
+    if (link.ws and !link.ws_fallback) {
+        var flushed = false;
+        const pending = h3_proxy.wsUpstreamPending(link);
+        if (pending.len > 0) {
+            const sent = sess.sendWsData(sid, pending) catch 0;
+            if (sent > 0) {
+                h3_proxy.consumeWsUpstream(link, sent);
+                flushed = true;
+            }
+        }
+        if (link.ws_down_end and !link.sess_ws_end_sent and h3_proxy.wsUpstreamPending(link).len == 0) {
+            if (sess.endWsStream(sid)) |_| {
+                link.sess_ws_end_sent = true;
+                flushed = true;
+            } else |_| {}
+        }
+        if (flushed) {
+            if (self.conn_map.get(entry.up_id)) |uctx| flushH2SessionOutput(Net, self, slot, entry, uctx);
+        }
+    }
+    if (entry.sess != null and (sess.responseLen(sid) > 0 or sess.ended(sid) or sess.failed(sid))) {
+        drainH3SessionLink(Net, self, slot, entry, sid);
+    }
+}
+
 /// 单流搬运：会话缓冲 → H1 解析 → 下游 H2 帧；消费即归还上游流窗口。
 fn drainSessionLink(
     comptime Net: type,
@@ -1057,6 +1300,10 @@ fn drainSessionLink(
     entry: *worker_proxy_types.H2SessionEntry,
     sid: u32,
 ) void {
+    if (entry.kind == .h3) {
+        drainH3SessionLink(Net, self, slot, entry, sid);
+        return;
+    }
     const raw = blk: {
         if (entry.sess == null) return;
         break :blk sessionOf(entry).userOf(sid) orelse return;
@@ -1112,11 +1359,11 @@ fn drainSessionLink(
 }
 
 /// 解绑待定建连中的 Link：发起者放弃会连等待者一起收敛；等待者只归还计数。
-fn releasePendingLink(comptime Net: type, self: anytype, link: *h2_proxy.Link) void {
+fn releasePendingLinkImpl(comptime Net: type, self: anytype, link: anytype) void {
     const slot = link.pending_slot;
     const epoch = link.pending_epoch;
     const leader = link.pending_leader;
-    clearLinkPending(link);
+    clearAnyPending(link);
     if (leader) {
         failPendingBySlot(Net, self, slot, epoch, h2_proxy.status_bad_gateway);
         return;
@@ -1127,9 +1374,13 @@ fn releasePendingLink(comptime Net: type, self: anytype, link: *h2_proxy.Link) v
     if (entry.links > 0) entry.links -= 1;
 }
 
+fn releasePendingLink(comptime Net: type, self: anytype, link: *h2_proxy.Link) void {
+    releasePendingLinkImpl(Net, self, link);
+}
+
 /// 解绑单条 Link：未结束的上游流发 RST_STREAM(CANCEL)，并归还池计数。
-fn releaseLinkSession(comptime Net: type, self: anytype, link: *h2_proxy.Link) void {
-    if (link.pending_slot != worker_proxy_types.h2_session_none) releasePendingLink(Net, self, link);
+fn releaseLinkSessionImpl(comptime Net: type, self: anytype, link: anytype) void {
+    if (link.pending_slot != worker_proxy_types.h2_session_none) releasePendingLinkImpl(Net, self, link);
     const slot = link.sess_slot;
     const sid = link.sess_sid;
     link.sess_slot = worker_proxy_types.h2_session_none;
@@ -1144,6 +1395,14 @@ fn releaseLinkSession(comptime Net: type, self: anytype, link: *h2_proxy.Link) v
     if (self.conn_map.get(entry.up_id)) |uctx| flushH2SessionOutput(Net, self, slot, entry, uctx);
 }
 
+fn releaseLinkSession(comptime Net: type, self: anytype, link: *h2_proxy.Link) void {
+    releaseLinkSessionImpl(Net, self, link);
+}
+
+pub fn releaseH3LinkSession(comptime Net: type, self: anytype, link: *h3_proxy.Link) void {
+    releaseLinkSessionImpl(Net, self, link);
+}
+
 /// 会话不可用：把绑定其上的 Link 全部按状态码收尾并解绑。
 fn h2SessionFailLinks(
     comptime Net: type,
@@ -1154,6 +1413,18 @@ fn h2SessionFailLinks(
 ) void {
     _ = Net;
     const slot_u8: u8 = @intCast(slot);
+    if (entry.kind == .h3) {
+        for (self.h3_links[0..self.h3_link_count]) |maybe| {
+            const link = maybe orelse continue;
+            if (link.sess_slot != slot_u8 or link.sess_epoch != entry.epoch) continue;
+            if (!link.closed) h3_proxy.fail(link, status);
+            link.sess_slot = worker_proxy_types.h2_session_none;
+            link.sess_epoch = 0;
+            link.sess_sid = 0;
+        }
+        entry.links = 0;
+        return;
+    }
     for (self.h2_links[0..self.h2_link_count]) |maybe| {
         const link = maybe orelse continue;
         if (link.sess_slot != slot_u8 or link.sess_epoch != entry.epoch) continue;
@@ -1179,6 +1450,7 @@ fn h2SessionTeardown(comptime Net: type, self: anytype, entry: *worker_proxy_typ
         sess.deinit();
     }
     entry.in_use = false;
+    entry.kind = .h2;
     entry.failing = false;
     entry.node = null;
     entry.up_id = 0;
@@ -1388,6 +1660,7 @@ fn finishH2SessionBridge(
     };
     if (!adopted) {
         entry.in_use = true;
+        entry.kind = .h2;
         entry.failing = false;
         entry.node = @ptrCast(node);
         entry.up_id = 0;
@@ -1397,6 +1670,7 @@ fn finishH2SessionBridge(
         self.h2_session_count += 1;
     }
     entry.in_use = true;
+    entry.kind = .h2;
     entry.failing = false;
     entry.node = @ptrCast(node);
     entry.up_id = up_id;
@@ -1445,6 +1719,102 @@ fn finishH2SessionBridge(
     if (comptime @hasDecl(Net, "rearm")) {
         Net.rearm(up_id);
         Net.rearm(link.down_id);
+    }
+}
+
+/// H3 下游 → H2/H2C/TLS H2 上游的会话接管：建会话 + 传输层（可选 TLS）+ 首条流。
+pub fn finishH3SessionBridge(
+    comptime Net: type,
+    self: anytype,
+    up_id: u64,
+    uctx: *ctx_mod.RequestContext,
+    link: *h3_proxy.Link,
+    node: *proxy_types.UpstreamNode,
+) !void {
+    // 同节点建连合并的发起者：优先接管它事先占用的待定条目（保留等待者计数）。
+    var slot: usize = undefined;
+    var adopted = false;
+    if (link.pending_leader and link.pending_slot != worker_proxy_types.h2_session_none) {
+        if (pendingEntryAt(Net, self, link.pending_slot, link.pending_epoch)) |e| {
+            if (e.kind == .h3) {
+                slot = link.pending_slot;
+                adopted = true;
+            }
+        }
+    }
+    if (!adopted) {
+        slot = acquireH2SessionSlot(Net, self) orelse {
+            clearAnyPending(link);
+            if (uctx.close_reason == null) uctx.close_reason = .bridge_error;
+            self.closeConnection(up_id);
+            return error.H2SessionSlotsExhausted;
+        };
+    }
+    const entry = &self.h2_sessions[slot];
+    const sess = client_session.Session.init(self.allocator, if (node.tls) "https" else "http", node.host) catch |err| {
+        if (adopted) failPendingBySlot(Net, self, @intCast(slot), entry.epoch, h2_proxy.status_bad_gateway);
+        clearAnyPending(link);
+        if (uctx.close_reason == null) uctx.close_reason = .bridge_error;
+        self.closeConnection(up_id);
+        return err;
+    };
+    if (!adopted) {
+        entry.in_use = true;
+        entry.kind = .h3;
+        entry.failing = false;
+        entry.node = @ptrCast(node);
+        entry.up_id = 0;
+        entry.sess = null;
+        entry.links = 0;
+        entry.idle_since = 0;
+        self.h2_session_count += 1;
+    }
+    entry.in_use = true;
+    entry.kind = .h3;
+    entry.failing = false;
+    entry.node = @ptrCast(node);
+    entry.up_id = up_id;
+    entry.sess = sess;
+    entry.idle_since = 0;
+    clearAnyPending(link);
+    uctx.h2_sess = sess;
+    uctx.h2_sess_slot = @intCast(slot);
+    if (node.tls) {
+        const cfg_proxy = uctx.server_ctx.proxy;
+        const initial = sess.pendingOutput();
+        upstream_tls.attachSession(
+            self.allocator,
+            uctx,
+            node.host,
+            initial,
+            cfg_proxy.upstream_verify_tls,
+            cfg_proxy.caFile(),
+            upstream_tls.trustFrom(cfg_proxy.upstream_trust),
+            upstream_tls.clientAuthFrom(cfg_proxy.upstream_client_creds),
+        ) catch |err| {
+            failAdoptedPending(Net, self, slot, entry);
+            h2SessionTeardown(Net, self, entry);
+            return err;
+        };
+        sess.consumeOutput(initial.len);
+        worker_bridge.flushTlsOutput(Net, uctx, up_id) catch {
+            failAdoptedPending(Net, self, slot, entry);
+            h2SessionTeardown(Net, self, entry);
+            return error.BridgeSendFailed;
+        };
+    }
+    if (!bindLinkToSessionImpl(.h3, Net, self, link, slot, entry, uctx)) {
+        failAdoptedPending(Net, self, slot, entry);
+        h2SessionTeardown(Net, self, entry);
+        return error.H2SessionOpenFailed;
+    }
+    // 同节点并发突发中合并进来的等待者：在同一会话上各自开流。
+    bindPendingWaiters(Net, self, slot, entry, uctx);
+    std.log.info("[PROXY_BRIDGE] H3 session established id={} up_id={} node={s}", .{
+        link.id, up_id, node.host,
+    });
+    if (comptime @hasDecl(Net, "rearm")) {
+        Net.rearm(up_id);
     }
 }
 

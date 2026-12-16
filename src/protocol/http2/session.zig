@@ -25,6 +25,7 @@ const ctx_mod = @import("../../pipeline/context.zig");
 const c = @import("session_constants.zig");
 const frames = @import("session_frames.zig");
 const resp = @import("session_response.zig");
+const priority = @import("priority.zig");
 
 // 对外 API 兼容 re-export。
 pub const PREFACE = c.PREFACE;
@@ -138,7 +139,13 @@ pub fn processHttp2(ctx: *ctx_mod.RequestContext) !bool {
             0x00 => try frames.handleDataFrame(ctx, hdr.stream_id, hdr.frame_flags, payload),
             0x08 => try frames.handleWindowUpdateFrame(ctx, hdr.stream_id, payload),
             0x02 => {
-                // PRIORITY 帧：协议控制帧，正常消费
+                // PRIORITY 帧（RFC 7540 §6.3）：解析依赖/权重写入优先级树；
+                // 畸形长度 → FRAME_SIZE_ERROR，自依赖/成环 → PROTOCOL_ERROR。
+                priority.handlePriorityFrame(ctx, hdr.stream_id, payload) catch |err| {
+                    const code: u32 = if (err == error.H2FrameSizeError) c.ERR_FRAME_SIZE else c.ERR_PROTOCOL;
+                    resp.writeGoaway(ctx, code);
+                    return error.H2ProtocolError;
+                };
             },
             0x03 => try frames.handleRstStreamFrame(ctx, hdr.stream_id, payload),
             0x05 => {
