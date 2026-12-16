@@ -19,6 +19,7 @@ const upstream_tls = @import("upstream_tls.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
 const shared = @import("shared_state.zig");
 const time_util = @import("../utils/time.zig");
@@ -67,6 +68,18 @@ pub fn dumpProxyDiag(comptime Net: type, self: anytype, now: i128) void {
     }
 }
 
+/// 下游 H1 代理响应：若启用了响应压缩过滤器，先喂给过滤器；否则直接转发。
+/// 过滤器返回空表示仍在缓冲完整响应，返回非空切片时按字节序转发。
+fn forwardProxyPayload(comptime Net: type, to_ctx: *ctx_mod.RequestContext, to_id: u64, data: []const u8) !void {
+    if (to_ctx.proxy_h1_filter) |ptr| {
+        const st: *proxy_h1_compress.State = @ptrCast(@alignCast(ptr));
+        const out = try st.feed(data);
+        if (out.len > 0) try worker_bridge.bridgeForward(Net, to_ctx, to_id, out);
+        return;
+    }
+    try worker_bridge.bridgeForward(Net, to_ctx, to_id, data);
+}
+
 /// 桥接模式：在两个连接之间透传数据（用于反向代理场景）。
 /// P1 加固（docs/08 §3.3）：排空循环（单事件预算 64×8KB）+ POSIX 部分写
 /// 续发 + WouldBlock 暂存，杜绝旧版「单条 send 只写前缀即丢弃剩余」的
@@ -97,7 +110,7 @@ pub fn bridgeData(comptime Net: type, self: anytype, from_id: u64, to_id: u64) !
             try worker_bridge.flushTlsOutput(Net, from_ctx.?, from_id);
             const pt = upstream_tls.plaintext(from_ctx.?);
             if (pt.len > 0) {
-                try worker_bridge.bridgeForward(Net, to_ctx, to_id, pt);
+                try forwardProxyPayload(Net, to_ctx, to_id, pt);
                 upstream_tls.consumePlaintext(from_ctx.?, pt.len);
             }
             continue;
@@ -107,7 +120,7 @@ pub fn bridgeData(comptime Net: type, self: anytype, from_id: u64, to_id: u64) !
             try worker_bridge.flushTlsOutput(Net, to_ctx, to_id);
             continue;
         }
-        try worker_bridge.bridgeForward(Net, to_ctx, to_id, buf[0..n]);
+        try forwardProxyPayload(Net, to_ctx, to_id, buf[0..n]);
     }
     // 轮次预算耗尽：socket 可能仍可读，而 ET 不会二次上报 → 主动重新武装。
     if (comptime @hasDecl(Net, "rearm")) Net.rearm(from_id);
@@ -246,6 +259,16 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     const upstream_node: ?*proxy_types.UpstreamNode = if (uctx.proxy_node) |np| @ptrCast(@alignCast(np)) else null;
     const tls_upstream = if (upstream_node) |node| node.tls else false;
     const h2_upstream = if (upstream_node) |node| node.h2 else false;
+    // H1 透明桥响应压缩：仅非 H2 上游、客户端接受编码、无 Range、非 HEAD。
+    if (!h2_upstream and dctx.accept_encoding.len > 0) {
+        dctx.proxy_h1_filter = proxy_h1_compress.create(
+            dctx.arena.allocator(),
+            dctx.server_ctx,
+            dctx.accept_encoding,
+            dctx.range.len > 0,
+            dctx.isHead(),
+        );
+    }
     if (tls_upstream or h2_upstream) {
         const cfg_proxy = uctx.server_ctx.proxy;
         try upstream_tls.attach(

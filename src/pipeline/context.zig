@@ -307,6 +307,8 @@ pub const RequestContext = struct {
     /// 本次桥接命中的上游节点（*UpstreamNode 弱引用；least_conn 计数用）。
     /// 建桥成功时移动到上游 ctx，关闭时据此 active_conns -1。
     proxy_node: ?*anyopaque = null,
+    /// H1 透明桥响应压缩状态（*handler/proxy_h1_compress.State，arena 持有）。
+    proxy_h1_filter: ?*anyopaque = null,
 
     // ============================================================================
     // 路由参数
@@ -621,6 +623,7 @@ pub const RequestContext = struct {
         self.host = "";
         // P4: 代理字段随 arena.reset 释放，必须置空防悬垂引用。
         self.proxy_buf = "";
+        self.proxy_h1_filter = null;
         self.proxy_tries = 0;
         self.proxy_started = false;
         self.synthetic_upstream = false;

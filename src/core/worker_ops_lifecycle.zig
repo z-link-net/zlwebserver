@@ -20,6 +20,7 @@ const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
 const shared = @import("shared_state.zig");
 const server_context = @import("server_context.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
+const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 const time_util = @import("../utils/time.zig");
 const build_options = @import("build_options");
 const swallowed = @import("swallowed.zig");
@@ -116,6 +117,23 @@ pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
         _ = shared.global_state.connections_destroyed.fetchAdd(1, .monotonic);
         const ctx = kv.value;
         const self_peer = ctx.peer_id; // 级联回收需在 ctx 销毁前捕获对端（P1）
+        // 上游提前关闭：把 H1 压缩过滤器尚未交出的原始字节冲给下游，避免截断。
+        if (ctx.role == .upstream) {
+            if (self_peer) |p| {
+                if (self.conn_map.get(p)) |pctx| {
+                    if (pctx.proxy_h1_filter) |ptr| {
+                        const st: *proxy_h1_compress.State = @ptrCast(@alignCast(ptr));
+                        const out = st.finish();
+                        if (out.len > 0) {
+                            worker_bridge.bridgeForward(Net, pctx, p, out) catch |err| {
+                                std.log.debug("H1 proxy compress flush on close failed: {}", .{err});
+                            };
+                        }
+                        pctx.proxy_h1_filter = null;
+                    }
+                }
+            }
+        }
         // H2 下游代理：上游侧解绑，下游侧标记 Link 并关闭其上游（Link 延迟回收）。
         if (ctx.h2_link != null or hasH2Links(ctx)) {
             @import("worker_ops_proxy.zig").detachH2LinksOnClose(Net, self, id, ctx);
