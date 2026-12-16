@@ -114,7 +114,7 @@
 ### 4.4 验证覆盖
 
 - HTTP/3 与 TLS 的线上级正确性依赖双机联调，本地只有单元/环回。
-- WebSocket 端到端 `wscat`/双机验证仍归联调；本地已通过 aioquic（H3 RFC 9220）、h2（RFC 8441）与原生 H1 Upgrade 客户端完成回环链式验证（含 H1/H2/H3 下游经 `h3://` 上游隧道、上游主动关闭与下游半关闭）。
+- 双机 WebSocket 验证仍归联调；本地已通过 aioquic（H3 RFC 9220）、h2（RFC 8441）与原生 H1 Upgrade 客户端完成回环链式验证（含 H1/H2/H3 下游经 `h3://` 上游隧道、上游主动关闭与下游半关闭）。本地 `wscat` 经 H1 代理到 WS echo 上游已实测收到 `< ECHO:hello`（pty 驱动，连接/回显正常）；wscat 仅覆盖 H1 下游，H2/H3 扩展 CONNECT 仍以上述客户端为准。
 - 双机权威性能数据归联调口径，本地并发回归零失败不等价于生产容量。
 
 ## 5. 文档漂移清单（旧文档已过时处）
@@ -140,7 +140,7 @@
 | 项 | 依据 | 性质 |
 |----|------|------|
 | 双机权威性能联调 | [README.md](../../README.md) 代理行、`zlstack/docs/dual-host-benchmark.md` | 验证缺口，非功能开发 |
-| WebSocket `wscat` 端到端验证 | [README.md](../../README.md) WS 行 | 验证缺口 |
+| WebSocket `wscat` 端到端验证 | [README.md](../../README.md) WS 行 | 本地 H1 代理已通过；双机/H2/H3 客户端归联调 |
 | 端到端 gRPC（H2 下游 → H2 上游） | [docs/08](../08_proxy_wiring_design.md) §6 | H2 下游 → H2C/TLS H2 上游已打通（含请求/响应 trailers 透传与回源连接复用）；H3 下游代理已接通（响应 trailers 已透传） |
 | 插件机制 / 任务池 | 无计划文档 | **无既定计划**，勿假设 |
 
