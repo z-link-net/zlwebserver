@@ -104,6 +104,38 @@ pub fn weightOf(ctx: *ctx_mod.RequestContext, sid: u32) u16 {
     return 16;
 }
 
+/// 流关闭时从依赖树移除：子节点挂到其祖父，并按原兄弟权重比例分配被移除
+/// 节点的权重（RFC 7540 §5.3.4）。无优先级记录的流为 no-op。
+pub fn detachStream(ctx: *ctx_mod.RequestContext, sid: u32) void {
+    if (sid == 0) return;
+    var idx: ?usize = null;
+    for (ctx.h2_priorities[0..ctx.h2_priority_count], 0..) |e, i| {
+        if (e.stream_id == sid) {
+            idx = i;
+            break;
+        }
+    }
+    const removed_idx = idx orelse return;
+    const removed = ctx.h2_priorities[removed_idx];
+
+    var child_total: u32 = 0;
+    for (ctx.h2_priorities[0..ctx.h2_priority_count]) |e| {
+        if (e.parent == sid and e.stream_id != sid) child_total += e.weight;
+    }
+    if (child_total > 0) {
+        for (ctx.h2_priorities[0..ctx.h2_priority_count]) |*e| {
+            if (e.parent != sid or e.stream_id == sid) continue;
+            const scaled = (@as(u32, e.weight) * @as(u32, removed.weight)) / child_total;
+            e.weight = @intCast(@max(@as(u32, 1), @min(scaled, @as(u32, 65535))));
+            e.parent = removed.parent;
+        }
+    }
+
+    ctx.h2_priority_count -= 1;
+    ctx.h2_priorities[removed_idx] = ctx.h2_priorities[ctx.h2_priority_count];
+    ctx.h2_priorities[ctx.h2_priority_count] = .{};
+}
+
 /// 依赖树调度：祖先仍有可发送数据时，后代不得抢占（RFC 7540 §5.3.2）。
 /// 祖先被窗口卡住（tx_window=0）时允许后代推进；连接窗口为 0 时调度已停止。
 pub fn pendingAncestorBlocks(ctx: *ctx_mod.RequestContext, sid: u32) bool {
@@ -222,4 +254,41 @@ test "h2 priority: PRIORITY frame parses dependencies, weights and rejects cycle
     try std.testing.expect(streamBefore(&ctx, 5, 7));
     try std.testing.expect(!streamBefore(&ctx, 7, 5));
     _ = c;
+}
+
+test "h2 priority: closed stream redistributes weight to children and reparents them" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rx: [16]u8 = undefined;
+    var tx: [256]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 3, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+
+    var p1: [5]u8 = undefined;
+    std.mem.writeInt(u32, p1[0..4], 0, .big);
+    p1[4] = 99; // weight 100
+    try handlePriorityFrame(&ctx, 1, &p1);
+    var p3: [5]u8 = undefined;
+    std.mem.writeInt(u32, p3[0..4], 1, .big);
+    p3[4] = 9; // weight 10
+    try handlePriorityFrame(&ctx, 3, &p3);
+    var p5: [5]u8 = undefined;
+    std.mem.writeInt(u32, p5[0..4], 1, .big);
+    p5[4] = 29; // weight 30
+    try handlePriorityFrame(&ctx, 5, &p5);
+    var p7: [5]u8 = undefined;
+    std.mem.writeInt(u32, p7[0..4], 3, .big);
+    p7[4] = 0; // weight 1
+    try handlePriorityFrame(&ctx, 7, &p7);
+
+    detachStream(&ctx, 1);
+    try std.testing.expectEqual(@as(u16, 25), weightOf(&ctx, 3));
+    try std.testing.expectEqual(@as(u16, 75), weightOf(&ctx, 5));
+    try std.testing.expect(streamBefore(&ctx, 5, 3));
+    // 孙节点仍挂在 3 下；再次移除 3 时按唯一子节点比例继承其权重。
+    detachStream(&ctx, 3);
+    try std.testing.expectEqual(@as(u16, 25), weightOf(&ctx, 7));
+    try std.testing.expect(streamBefore(&ctx, 5, 7));
+    // 无记录流为 no-op。
+    detachStream(&ctx, 9);
 }

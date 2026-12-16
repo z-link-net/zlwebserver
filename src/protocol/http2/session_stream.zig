@@ -5,6 +5,7 @@
 // 自 session.zig 拆分（2026-12-05）：槽位查找、打开/复用与回收。
 // ============================================================================
 const ctx_mod = @import("../../pipeline/context.zig");
+const priority = @import("priority.zig");
 
 pub fn findStream(ctx: *ctx_mod.RequestContext, stream_id: u32) ?*ctx_mod.H2StreamState {
     for (&ctx.h2_streams) |*s| {
@@ -52,5 +53,6 @@ pub fn openStream(ctx: *ctx_mod.RequestContext, stream_id: u32) ?*ctx_mod.H2Stre
 
 /// 回收槽位：释放 body/滞留队列与流控状态。
 pub fn releaseStream(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState) void {
+    priority.detachStream(ctx, s.stream_id);
     s.reset(ctx.conn_gpa);
 }
