@@ -153,6 +153,9 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         self.proxyFail502(down_id, dctx);
         return;
     };
+    if (node.h2 and !@import("h1_h2_proxy.zig").isWebSocketRequest(dctx.proxy_buf)) {
+        if (@import("worker_ops_proxy_h2.zig").startH1H2(Net, self, down_id, dctx, node, @intCast(idx))) return;
+    }
     if (node.proto == .h3) {
         // H1 下游回源 H3/QUIC 上游：由非阻塞任务流式合成响应并经 bridgeForward 写出。
         if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h1_ctx, @ptrCast(dctx), dctx.id, dctx.proxy_buf, node)) {
@@ -309,6 +312,10 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
         }
         if (e.kind == .h3_stream) {
             if (!@import("worker_ops_h3_proxy.zig").serviceH3Connect(Net, self, i, e)) i += 1;
+            continue;
+        }
+        if (e.kind == .h1_h2_stream) {
+            if (!proxy_h2.serviceH1Connect(Net, self, i, e)) i += 1;
             continue;
         }
         const slot = &self.proxy_slots[e.slot];

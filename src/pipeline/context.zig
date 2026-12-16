@@ -309,6 +309,8 @@ pub const RequestContext = struct {
     proxy_node: ?*anyopaque = null,
     /// H1 透明桥响应压缩状态（*handler/proxy_h1_compress.State，arena 持有）。
     proxy_h1_filter: ?*anyopaque = null,
+    /// H1 下游 → H2 上游会话流（*core/h1_h2_proxy.Link）。
+    h1_link: ?*anyopaque = null,
 
     // ============================================================================
     // 路由参数
@@ -624,6 +626,7 @@ pub const RequestContext = struct {
         // P4: 代理字段随 arena.reset 释放，必须置空防悬垂引用。
         self.proxy_buf = "";
         self.proxy_h1_filter = null;
+        self.h1_link = null;
         self.proxy_tries = 0;
         self.proxy_started = false;
         self.synthetic_upstream = false;

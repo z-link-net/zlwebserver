@@ -23,13 +23,13 @@ pub const ProxySlot = struct {
 /// 外联意图：H1 下游字节桥，或 H2 下游按流回源。
 /// h2_stream 优先复用单 worker 内的 H2 回源会话池（多流共享一条上游连接），
 /// 池内无可用容量时才新建连接（复用池见 H2SessionEntry）。
-pub const ProxyKind = enum { h1_bridge, h2_stream, h3_stream };
+pub const ProxyKind = enum { h1_bridge, h2_stream, h3_stream, h1_h2_stream };
 
 /// 未绑定 H2 回源会话的槽位哨兵值（RequestContext.h2_sess_slot / Link.sess_slot）。
 pub const h2_session_none: u8 = 0xff;
 
 /// 回源会话承载的下游代理类型：决定会话流 user 指针的解释与收尾动作。
-pub const SessionKind = enum { h2, h3 };
+pub const SessionKind = enum { h2, h3, h1 };
 
 /// 单 worker 的 H2 回源复用连接上限。
 /// 与「一条下游连接的最大并发流数」对齐：下游满并发突发时每流可能各自发起一次
@@ -72,4 +72,6 @@ pub const ProxyPendingEntry = struct {
     pending_epoch: u32 = 0,
     /// kind=h3_stream 对应的 H3 代理 Link（*h3_proxy.Link）。
     h3_link: ?*anyopaque = null,
+    /// kind=h1_h2_stream 对应的 H1→H2 Link（*h1_h2_proxy.Link）。
+    h1_link: ?*anyopaque = null,
 };

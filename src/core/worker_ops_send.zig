@@ -373,8 +373,10 @@ pub fn handleSendReadyEvent(comptime Net: type, self: anytype, id: u64, ctx: *ct
             worker_bridge.bridgeForward(Net, ctx, id, &[_]u8{}) catch {
                 ctx.close_reason = .bridge_error;
                 self.closeConnection(id);
+                return;
             };
         }
+        @import("worker_ops_proxy_h2.zig").maybeCloseH1(Net, self, id, ctx);
         return;
     }
     if (ctx.state == .WriteTxBuffer) {

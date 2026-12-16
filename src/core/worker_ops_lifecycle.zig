@@ -142,6 +142,10 @@ pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
         if (ctx.h3_link != null) {
             @import("worker_ops_h3_proxy.zig").detachH3LinkOnClose(Net, self, id, ctx);
         }
+        // H1 下游 → H2 上游会话流：下游先关时解绑并释放 Link。
+        if (ctx.h1_link != null) {
+            @import("worker_ops_proxy_h2.zig").releaseH1OnDownstreamClose(Net, self, ctx);
+        }
         // H1 下游 H3 上游任务：连接关闭时取消并释放，避免悬垂 owner。
         if (@hasField(@TypeOf(self.*), "h3_up_count") and self.h3_up_count > 0) {
             @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(ctx));

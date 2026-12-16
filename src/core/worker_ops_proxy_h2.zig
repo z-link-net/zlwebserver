@@ -18,6 +18,7 @@ const shared = @import("shared_state.zig");
 const time_util = @import("../utils/time.zig");
 const swallowed = @import("swallowed.zig");
 const h2_proxy = @import("h2_proxy.zig");
+const h1_h2_proxy = @import("h1_h2_proxy.zig");
 const h3_proxy = @import("h3_proxy.zig");
 const client_session = @import("../protocol/http2/client_session.zig");
 const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
@@ -765,16 +766,17 @@ fn bindLinkToSessionImpl(
     else
         sess.openStream(link.req, @ptrCast(link));
     const sid = opened catch |err| {
-        if (comptime kind == .h2) {
-            std.log.warn("[PROXY_BRIDGE] H2 开流失败 down_id={} req_len={d} err={s}", .{ link.down_id, link.req.len, @errorName(err) });
-        } else {
+        if (comptime kind == .h3) {
             std.log.warn("[PROXY_BRIDGE] H3 开流失败 id={} req_len={d} err={s}", .{ link.id, link.req.len, @errorName(err) });
+        } else {
+            const label = if (kind == .h1) "H1→H2" else "H2";
+            std.log.warn("[PROXY_BRIDGE] {s} 开流失败 down_id={} req_len={d} err={s}", .{ label, link.down_id, link.req.len, @errorName(err) });
         }
         return false;
     };
     link.req = &.{};
     link.req_off = 0;
-    if (comptime kind == .h2) link.up_id = entry.up_id;
+    if (comptime kind != .h3) link.up_id = entry.up_id;
     link.node = entry.node;
     link.sess_slot = @intCast(slot);
     link.sess_epoch = entry.epoch;
@@ -782,13 +784,17 @@ fn bindLinkToSessionImpl(
     entry.links += 1;
     entry.idle_since = 0;
     flushH2SessionOutput(Net, self, slot, entry, uctx);
-    if (comptime kind == .h2) {
-        std.log.info("[PROXY_BRIDGE] H2 stream reused down_id={} stream={} up_id={} sid={} links={}", .{
-            link.down_id, link.stream_id, entry.up_id, sid, entry.links,
-        });
-    } else {
+    if (comptime kind == .h3) {
         std.log.info("[PROXY_BRIDGE] H3 stream reused id={} stream={} up_id={} sid={} links={}", .{
             link.id, link.stream_id, entry.up_id, sid, entry.links,
+        });
+    } else {
+        std.log.info("[PROXY_BRIDGE] {s} stream reused down_id={} up_id={} sid={} links={}", .{
+            if (kind == .h1) "H1→H2" else "H2",
+            link.down_id,
+            entry.up_id,
+            sid,
+            entry.links,
         });
     }
     return true;
@@ -984,6 +990,10 @@ pub fn drainSessionLink(
         drainH3SessionLink(Net, self, slot, entry, sid);
         return;
     }
+    if (entry.kind == .h1) {
+        drainH1Link(Net, self, slot, entry, sid);
+        return;
+    }
     const raw = blk: {
         if (entry.sess == null) return;
         break :blk sessionOf(entry).userOf(sid) orelse return;
@@ -1093,6 +1103,42 @@ fn h2SessionFailLinks(
 ) void {
     _ = Net;
     const slot_u8: u8 = @intCast(slot);
+    if (entry.kind == .h1) {
+        if (entry.sess == null) {
+            entry.links = 0;
+            return;
+        }
+        const sess = sessionOf(entry);
+        var i: usize = 0;
+        while (i < client_session.max_streams) : (i += 1) {
+            const sid = sess.streamAt(i) orelse continue;
+            const raw = sess.userOf(sid) orelse continue;
+            const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+            if (link.sess_slot != @as(u8, @intCast(slot)) or link.sess_epoch != entry.epoch) continue;
+            link.done = true;
+            link.sess_slot = worker_proxy_types.h2_session_none;
+            link.sess_epoch = 0;
+            link.sess_sid = 0;
+            if (self.conn_map.get(link.down_id)) |dctx| {
+                if (dctx.h1_link == @as(?*anyopaque, @ptrCast(link))) dctx.h1_link = null;
+                if (dctx.tx_len == 0) {
+                    dctx.keep_alive = false;
+                    if (proxy_mod.write502(dctx) != 0) {
+                        dctx.state = .WriteTxBuffer;
+                        self.enqueueSend(dctx.id);
+                    } else {
+                        dctx.state = .Close;
+                    }
+                } else {
+                    link.close_after_flush = true;
+                    continue;
+                }
+            }
+            h1_h2_proxy.destroy(link);
+        }
+        entry.links = 0;
+        return;
+    }
     if (entry.kind == .h3) {
         for (self.h3_links[0..self.h3_link_count]) |maybe| {
             const link = maybe orelse continue;
@@ -1526,3 +1572,319 @@ pub fn flushH2Downstream(comptime Net: type, self: anytype, dctx: *ctx_mod.Reque
     self.enqueueSend(dctx.id);
 }
 
+// ============================================================================
+// H1 下游 → H2/H2C/TLS H2 上游：会话流绑定
+// ============================================================================
+
+fn h1Fail502(comptime Net: type, self: anytype, dctx: *ctx_mod.RequestContext) void {
+    _ = Net;
+    dctx.keep_alive = false;
+    if (proxy_mod.write502(dctx) == 0) {
+        dctx.state = .Close;
+        return;
+    }
+    dctx.state = .WriteTxBuffer;
+    self.enqueueSend(dctx.id);
+}
+
+/// 发起 H1→H2 回源：优先复用同节点会话，否则异步建连（不做 pending 合并）。
+pub fn startH1H2(
+    comptime Net: type,
+    self: anytype,
+    down_id: u64,
+    dctx: *ctx_mod.RequestContext,
+    node: *proxy_types.UpstreamNode,
+    node_idx: u16,
+) bool {
+    if (!node.h2) return false;
+    if (comptime !@hasDecl(Net, "connectAsync")) {
+        h1Fail502(Net, self, dctx);
+        return true;
+    }
+    const link = h1_h2_proxy.create(self.allocator, down_id, dctx.proxy_buf, dctx.proxy_tries, dctx.proxy_start_idx) catch {
+        h1Fail502(Net, self, dctx);
+        return true;
+    };
+    dctx.h1_link = @ptrCast(link);
+    dctx.state = .ProxyConnecting;
+    dctx.keep_alive = false;
+    link.started = true;
+    if (tryReuseSession(.h1, Net, self, link, node)) {
+        dctx.state = .Bridged;
+        if (comptime @hasDecl(Net, "rearm")) Net.rearm(down_id);
+        return true;
+    }
+    const slot_idx = self.acquireProxySlot() orelse {
+        dctx.h1_link = null;
+        h1_h2_proxy.destroy(link);
+        h1Fail502(Net, self, dctx);
+        return true;
+    };
+    const slot = &self.proxy_slots[slot_idx];
+    slot.* = .{
+        .req = .{
+            .host = node.host,
+            .port = node.port,
+            .proto = @intFromEnum(node.proto),
+            .resolved_ip = node.resolved_ip.load(.acquire),
+        },
+        .used = true,
+        .conn_id = down_id,
+    };
+    link.node = @ptrCast(node);
+    Net.connectAsync(&slot.req) catch {
+        slot.used = false;
+        node.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
+        dctx.h1_link = null;
+        h1_h2_proxy.destroy(link);
+        dctx.proxy_tries +%= 1;
+        if (dctx.proxy_tries < proxy_mod.upstreamCountFor(dctx.server_ctx) and
+            proxy_mod.selectNodeFor(dctx.server_ctx, dctx.proxy_tries, dctx.proxy_start_idx) != null)
+        {
+            self.startProxyConnect(down_id, dctx);
+        } else {
+            h1Fail502(Net, self, dctx);
+        }
+        return true;
+    };
+    if (!self.addProxyPending(.{
+        .conn_id = down_id,
+        .slot = slot_idx,
+        .node_idx = node_idx,
+        .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsFor(dctx.server_ctx).connect_timeout_ns,
+        .kind = .h1_h2_stream,
+        .h1_link = @ptrCast(link),
+    })) {
+        slot.req.cancelled.store(true, .release);
+    }
+    return true;
+}
+
+/// 外联完成：建会话 + 可选 TLS + 绑定首条流。失败时回落 502/下一节点由调用方处理。
+pub fn finishH1SessionBridge(
+    comptime Net: type,
+    self: anytype,
+    up_id: u64,
+    _uctx: *ctx_mod.RequestContext,
+    link: *h1_h2_proxy.Link,
+    node: *proxy_types.UpstreamNode,
+) !void {
+    _ = _uctx;
+    if (comptime @hasDecl(Net, "adoptOutgoingConn")) {
+        Net.adoptOutgoingConn(up_id, @intCast(self.cpu_id));
+    }
+    try self.acceptNewConnection(up_id);
+    const uctx = self.conn_map.get(up_id) orelse {
+        swallowed.closeQuiet(Net, up_id);
+        return error.BridgePeerGone;
+    };
+    uctx.backend = .posix;
+    uctx.role = .upstream;
+    uctx.proxy_node = link.node;
+    if (link.node) |np| {
+        const node_ptr: *proxy_types.UpstreamNode = @ptrCast(@alignCast(np));
+        _ = node_ptr.active_conns.fetchAdd(1, .monotonic);
+    }
+    link.up_id = up_id;
+    const slot = acquireH2SessionSlot(Net, self) orelse {
+        link.up_id = 0;
+        if (uctx.close_reason == null) uctx.close_reason = .bridge_error;
+        self.closeConnection(up_id);
+        return error.H2SessionSlotsExhausted;
+    };
+    const entry = &self.h2_sessions[slot];
+    const sess = client_session.Session.init(self.allocator, if (node.tls) "https" else "http", node.host) catch |err| {
+        link.up_id = 0;
+        if (uctx.close_reason == null) uctx.close_reason = .bridge_error;
+        self.closeConnection(up_id);
+        return err;
+    };
+    entry.in_use = true;
+    entry.kind = .h1;
+    entry.failing = false;
+    entry.node = @ptrCast(node);
+    entry.up_id = up_id;
+    entry.sess = sess;
+    entry.links = 0;
+    entry.idle_since = 0;
+    self.h2_session_count += 1;
+    uctx.h2_sess = sess;
+    uctx.h2_sess_slot = @intCast(slot);
+    if (node.tls) {
+        const cfg_proxy = uctx.server_ctx.proxy;
+        const initial = sess.pendingOutput();
+        upstream_tls.attachSession(
+            self.allocator,
+            uctx,
+            node.host,
+            initial,
+            cfg_proxy.upstream_verify_tls,
+            cfg_proxy.caFile(),
+            upstream_tls.trustFrom(cfg_proxy.upstream_trust),
+            upstream_tls.clientAuthFrom(cfg_proxy.upstream_client_creds),
+        ) catch |err| {
+            h2SessionTeardown(Net, self, entry);
+            return err;
+        };
+        sess.consumeOutput(initial.len);
+        worker_bridge.flushTlsOutput(Net, uctx, up_id) catch {
+            h2SessionTeardown(Net, self, entry);
+            return error.BridgeSendFailed;
+        };
+    }
+    if (!bindLinkToSessionImpl(.h1, Net, self, link, slot, entry, uctx)) {
+        h2SessionTeardown(Net, self, entry);
+        return error.H2SessionOpenFailed;
+    }
+    if (comptime @hasDecl(Net, "rearm")) {
+        Net.rearm(up_id);
+        Net.rearm(link.down_id);
+    }
+}
+
+/// 单流搬运：client_session 已翻译为 H1 响应字节，直接写下游。
+fn drainH1Link(
+    comptime Net: type,
+    self: anytype,
+    slot: usize,
+    entry: *worker_proxy_types.H2SessionEntry,
+    sid: u32,
+) void {
+    const raw = blk: {
+        if (entry.sess == null) return;
+        break :blk sessionOf(entry).userOf(sid) orelse return;
+    };
+    const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+    if (link.done) return;
+    const dctx = self.conn_map.get(link.down_id) orelse {
+        releaseLinkSessionImpl(Net, self, link);
+        link.done = true;
+        return;
+    };
+    const sess = sessionOf(entry);
+    while (sess.responseLen(sid) > 0) {
+        const chunk = sess.response(sid);
+        worker_bridge.bridgeForward(Net, dctx, dctx.id, chunk) catch {
+            link.done = true;
+            releaseLinkSessionImpl(Net, self, link);
+            dctx.keep_alive = false;
+            dctx.close_reason = .bridge_error;
+            self.closeConnection(dctx.id);
+            return;
+        };
+        link.resp_started = true;
+        sess.consumeResponse(sid, chunk.len);
+        if (dctx.tx_len > 0) return;
+    }
+    if (!sess.ended(sid) and !sess.failed(sid)) {
+        if (self.conn_map.get(entry.up_id)) |uctx| flushH2SessionOutput(Net, self, slot, entry, uctx);
+        return;
+    }
+    if (self.conn_map.get(entry.up_id)) |uctx| flushH2SessionOutput(Net, self, slot, entry, uctx);
+    link.done = true;
+    const failed = sess.failed(sid);
+    releaseLinkSessionImpl(Net, self, link);
+    dctx.keep_alive = false;
+    if (failed and !link.resp_started) {
+        dctx.h1_link = null;
+        h1_h2_proxy.destroy(link);
+        h1Fail502(Net, self, dctx);
+        return;
+    }
+    if (dctx.tx_len == 0) {
+        dctx.h1_link = null;
+        h1_h2_proxy.destroy(link);
+        self.closeConnection(dctx.id);
+    } else {
+        link.close_after_flush = true;
+    }
+}
+
+/// send_ready 冲刷后：若响应已结束且暂存清空，关闭下游并释放 Link。
+pub fn maybeCloseH1(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.RequestContext) void {
+    _ = Net;
+    const raw = ctx.h1_link orelse return;
+    const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+    if (!link.close_after_flush or ctx.tx_len != 0) return;
+    ctx.h1_link = null;
+    h1_h2_proxy.destroy(link);
+    self.closeConnection(id);
+}
+
+/// 下游先关：解绑会话流并释放 Link。
+pub fn releaseH1OnDownstreamClose(comptime Net: type, self: anytype, ctx: *ctx_mod.RequestContext) void {
+    const raw = ctx.h1_link orelse return;
+    const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+    ctx.h1_link = null;
+    if (link.sess_slot != worker_proxy_types.h2_session_none) releaseLinkSessionImpl(Net, self, link);
+    h1_h2_proxy.destroy(link);
+}
+
+/// 处理 H1→H2 外联完成；返回 true 表示 pending 已出队。
+pub fn serviceH1Connect(comptime Net: type, self: anytype, i: usize, e: worker_proxy_types.ProxyPendingEntry) bool {
+    const slot = &self.proxy_slots[e.slot];
+    const dctx_opt = self.conn_map.get(e.conn_id);
+    const link: ?*h1_h2_proxy.Link = if (e.h1_link) |raw| @ptrCast(@alignCast(raw)) else null;
+    if (dctx_opt == null or link == null or dctx_opt.?.state != .ProxyConnecting or dctx_opt.?.h1_link != e.h1_link) {
+        if (!slot.req.cancelled.load(.acquire)) slot.req.cancelled.store(true, .release);
+        if (slot.req.done.load(.acquire)) {
+            if (slot.req.result_id) |orphan| swallowed.closeQuiet(Net, orphan);
+            self.releaseProxySlot(e.slot);
+            self.removeProxyPending(i);
+            return true;
+        }
+        return false;
+    }
+    const l = link.?;
+    if (!slot.req.done.load(.acquire)) {
+        if (@as(i128, @intCast(time_util.nanoTimestamp())) > e.deadline_ns and !slot.req.cancelled.load(.acquire)) {
+            std.log.warn("Proxy(H1→H2): 连接节点 idx={d} 超时，宣告放弃", .{e.node_idx});
+            slot.req.cancelled.store(true, .release);
+        }
+        return false;
+    }
+    const cancelled = slot.req.cancelled.load(.acquire);
+    const up_opt = slot.req.result_id;
+    const err_opt = slot.req.result_err;
+    self.releaseProxySlot(e.slot);
+    self.removeProxyPending(i);
+    const dctx = dctx_opt.?;
+    if (cancelled) {
+        if (up_opt) |orphan| swallowed.closeQuiet(Net, orphan);
+        dctx.h1_link = null;
+        h1_h2_proxy.destroy(l);
+        return true;
+    }
+    if (err_opt == null and up_opt != null) {
+        if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| {
+            finishH1SessionBridge(Net, self, up_opt.?, dctx, l, node) catch |err| {
+                std.log.warn("Proxy(H1→H2): 建会话失败 conn={}: {}", .{ e.conn_id, err });
+                dctx.h1_link = null;
+                h1_h2_proxy.destroy(l);
+                dctx.proxy_tries +%= 1;
+                if (dctx.proxy_tries < proxy_mod.upstreamCountFor(dctx.server_ctx) and
+                    proxy_mod.selectNodeFor(dctx.server_ctx, dctx.proxy_tries, dctx.proxy_start_idx) != null)
+                {
+                    self.startProxyConnect(e.conn_id, dctx);
+                } else {
+                    h1Fail502(Net, self, dctx);
+                }
+            };
+            return true;
+        }
+    }
+    if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| {
+        node.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
+    }
+    dctx.h1_link = null;
+    h1_h2_proxy.destroy(l);
+    dctx.proxy_tries +%= 1;
+    if (dctx.proxy_tries < proxy_mod.upstreamCountFor(dctx.server_ctx) and
+        proxy_mod.selectNodeFor(dctx.server_ctx, dctx.proxy_tries, dctx.proxy_start_idx) != null)
+    {
+        self.startProxyConnect(e.conn_id, dctx);
+    } else {
+        h1Fail502(Net, self, dctx);
+    }
+    return true;
+}
