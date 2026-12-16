@@ -45,10 +45,10 @@ fn validTrailerField(name: []const u8, value: []const u8) bool {
 /// trailers 中不得透传的字段：逐跳头与消息定界/路由头（RFC 9113 §8.1.2）。
 fn isDroppedTrailer(name: []const u8) bool {
     const dropped = [_][]const u8{
-        "connection",          "keep-alive",          "proxy-connection",
-        "proxy-authenticate",  "proxy-authorization", "te",
-        "trailer",             "transfer-encoding",   "upgrade",
-        "host",                "content-length",
+        "connection",         "keep-alive",          "proxy-connection",
+        "proxy-authenticate", "proxy-authorization", "te",
+        "trailer",            "transfer-encoding",   "upgrade",
+        "host",               "content-length",
     };
     for (dropped) |d| {
         if (std.ascii.eqlIgnoreCase(name, d)) return true;
@@ -905,4 +905,43 @@ test "session_frames: request header store/load roundtrip and cap" {
     // 超 cap 时拒绝且清空，避免无界留存。
     try std.testing.expect(!try storeRequestHeaders(&slot, std.testing.allocator, &hs, 8));
     try std.testing.expectEqual(@as(usize, 0), slot.hdr_count);
+}
+
+test "session_frames: H2 server push emits PUSH_PROMISE for Link rel=preload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tx_buf: [4096]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 1,
+        .arena = arena,
+        .rx_buffer = &.{},
+        .tx_buffer = tx_buf[0..],
+        .conn_gpa = arena.allocator(),
+    };
+    defer ctx.deinit();
+    const authority = "example.test";
+    @memcpy(ctx.h2_authority_buf[0..authority.len], authority);
+    ctx.h2_authority_len = authority.len;
+    ctx.h2_scheme_https = true;
+
+    const slot = stream.openStream(&ctx, 1) orelse return error.TestUnexpectedResult;
+    slot.setPath("/index.html");
+    const headers = [_]http_types.HeaderEntry{
+        .{ .name = "link", .value = "</style.css>; rel=preload" },
+    };
+    var ids: [max_pushes_per_response]u32 = undefined;
+    var cnt: usize = 0;
+    queuePushPromises(&ctx, 1, &headers, &ids, &cnt);
+    try std.testing.expectEqual(@as(usize, 1), cnt);
+    try std.testing.expectEqual(@as(u32, 2), ids[0]);
+    try std.testing.expect(ctx.tx_len >= 13);
+    try std.testing.expectEqual(@as(u8, 0x05), ctx.tx_buffer[3]); // PUSH_PROMISE
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, ctx.tx_buffer[9..13], .big));
+
+    // 对端未启用 push：不得再写 PUSH_PROMISE。
+    ctx.h2_peer_enable_push = false;
+    const before = ctx.tx_len;
+    queuePushPromises(&ctx, 1, &headers, &ids, &cnt);
+    try std.testing.expectEqual(@as(usize, 0), cnt);
+    try std.testing.expectEqual(before, ctx.tx_len);
 }

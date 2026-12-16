@@ -76,6 +76,7 @@ const trace = @import("trace.zig");
 const accept_dispatch = @import("accept_dispatch.zig");
 const ops_send = @import("worker_ops_send.zig");
 const ops_proxy = @import("worker_ops_proxy.zig");
+const ops_proxy_h2 = @import("worker_ops_proxy_h2.zig");
 const ops_accept = @import("worker_ops_accept.zig");
 const ops_lifecycle = @import("worker_ops_lifecycle.zig");
 const ops_init = @import("worker_ops_init.zig");
@@ -674,20 +675,20 @@ pub fn Worker(comptime Net: type) type {
 
         /// 领取一个空闲外联槽（req 复位为初始值）。池满返回 null → 调用方 fail-closed。
         pub fn acquireProxySlot(self: *Self) ?usize {
-            return ops_proxy.acquireProxySlot(Net, self);
+            return ops_proxy_h2.acquireProxySlot(Net, self);
         }
 
         /// 释放槽。前提：req.done 已写回（出站队列可能仍持有其指针，done 前禁止复用）。
         pub fn releaseProxySlot(self: *Self, idx: usize) void {
-            ops_proxy.releaseProxySlot(Net, self, idx);
+            ops_proxy_h2.releaseProxySlot(Net, self, idx);
         }
 
         pub fn addProxyPending(self: *Self, entry: ProxyPendingEntry) bool {
-            return ops_proxy.addProxyPending(Net, self, entry);
+            return ops_proxy_h2.addProxyPending(Net, self, entry);
         }
 
         pub fn removeProxyPending(self: *Self, i: usize) void {
-            ops_proxy.removeProxyPending(Net, self, i);
+            ops_proxy_h2.removeProxyPending(Net, self, i);
         }
 
         /// 终局路径：所有节点失败 / 槽池满 / 后端不支持 → 502（缓冲极小则直接 Close）。
@@ -718,7 +719,7 @@ pub fn Worker(comptime Net: type) type {
 
         /// H2 下游：把派发阶段标记的代理流升级为 Link 并发起异步建连。
         pub fn startPendingH2Proxies(self: *Self, down_id: u64, dctx: *ctx_mod.RequestContext) void {
-            ops_proxy.startPendingH2Proxies(Net, self, down_id, dctx);
+            ops_proxy_h2.startPendingH2Proxies(Net, self, down_id, dctx);
         }
 
         /// H2 下游：上游连接事件入口（recv / send_ready / closed）。
@@ -738,12 +739,12 @@ pub fn Worker(comptime Net: type) type {
 
         /// H2 回源复用连接（会话）事件入口：recv / send_ready / closed。
         pub fn h2SessionOnEvent(self: *Self, up_id: u64, uctx: *ctx_mod.RequestContext, ev: socket_traits.SocketEvent) void {
-            ops_proxy.h2SessionOnEvent(Net, self, up_id, uctx, ev);
+            ops_proxy_h2.h2SessionOnEvent(Net, self, up_id, uctx, ev);
         }
 
         /// H2 回源复用连接：每轮推进（空闲回收、卡死超时、坏连接收敛）。
         pub fn serviceH2Sessions(self: *Self, now: i128) void {
-            ops_proxy.serviceH2Sessions(Net, self, now);
+            ops_proxy_h2.serviceH2Sessions(Net, self, now);
         }
 
         /// H3 下游代理：adapter 同步回调入口（构建 Link 并入队）。
