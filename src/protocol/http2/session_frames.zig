@@ -884,7 +884,7 @@ pub fn flushAllPendingStreams(ctx: *ctx_mod.RequestContext) void {
     }
     // 加权轮转：每流每轮最多发送 weight * 1 KiB；祖先仍可发送时后代让路。
     // 轮间持续到本轮无进展或连接窗口耗尽，从而在竞争流之间按权重分配字节。
-    const quantum: usize = 1024;
+    const quantum: usize = 1 << 10;
     var progress = true;
     while (progress and ctx.h2_conn_tx_window > 0) {
         progress = false;

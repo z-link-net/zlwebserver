@@ -126,7 +126,7 @@ pub fn detachStream(ctx: *ctx_mod.RequestContext, sid: u32) void {
         for (ctx.h2_priorities[0..ctx.h2_priority_count]) |*e| {
             if (e.parent != sid or e.stream_id == sid) continue;
             const scaled = (@as(u32, e.weight) * @as(u32, removed.weight)) / child_total;
-            e.weight = @intCast(@max(@as(u32, 1), @min(scaled, @as(u32, 65535))));
+            e.weight = @intCast(@max(@as(u32, 1), @min(scaled, @as(u32, std.math.maxInt(u16)))));
             e.parent = removed.parent;
         }
     }
