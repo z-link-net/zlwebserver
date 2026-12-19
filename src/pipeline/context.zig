@@ -270,6 +270,8 @@ pub const RequestContext = struct {
     path: []const u8 = "",
     /// HTTP/1 请求体（完整 Content-Length body；指向接收缓冲区或 detach 后的副本）
     body: []const u8 = "",
+    /// H1 chunked 请求 trailers（解析后暴露给 H1 handler；代理桥仍按原始字节透传）。
+    req_trailers: []const http_types.HeaderEntry = &.{},
     /// H1 条件请求 / Range 头（P0）：指向接收缓冲区或 detach 后的副本。
     if_none_match: []const u8 = "",
     if_modified_since: []const u8 = "",
@@ -616,6 +618,7 @@ pub const RequestContext = struct {
         self.method = "";
         self.path = "";
         self.body = "";
+        self.req_trailers = &.{};
         self.expect_continue = false;
         self.continue_sent = false;
         self.if_none_match = "";

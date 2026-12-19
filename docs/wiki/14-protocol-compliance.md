@@ -21,10 +21,10 @@
 | 头部字段名 | 已实现 | 按 RFC 9110 tchar 校验；空字段名、名称内含空格/冒号 → **400**（抑制跨中间件解析差异） |
 | `Host` | 部分实现 | 参与 `[[sites]]` 路由（根目录/代理前缀/证书）；重复 Host 或值含空白/控制字符 → **400**；仍不强制 HTTP/1.1 必带 Host |
 | 请求体定界 | 已实现 | `setRequestFraming` 四条走私防护规则见下表 |
-| `Transfer-Encoding: chunked` | **已实现（H1）** | 仅接受精确 `chunked`；解码后交给 handler，原始分帧保留给代理透传；trailer 接受但丢弃；非 chunked/重复 TE → **411** |
+| `Transfer-Encoding: chunked` | **已实现（H1）** | 仅接受精确 `chunked`；解码后交给 handler，原始分帧保留给代理透传；trailer 解析并暴露到 `RequestContext.req_trailers`（过滤 content-length/transfer-encoding/host/connection/trailer/upgrade）；非 chunked/重复 TE → **411** |
 | `Expect: 100-continue` | **已实现（H1）** | 请求体未收齐时回 `HTTP/1.1 100 Continue` 再继续收；未知 Expect → **417**；TLS/H1 同样生效 |
 | `Upgrade` / `101` | 部分实现 | h2c Upgrade 已支持：无请求体、`Connection: Upgrade` + `HTTP2-Settings`，101 后把原请求注入 H2 stream 1；`HTTP2-Settings` 仅校验存在，窗口参数以客户端后续 SETTINGS 为准；带体升级拒绝。WebSocket 在 H1 下游支持 `Upgrade: websocket` 代理隧道（回源 H1/TLS H1/H2C/TLS H2 与 `h3://`，经 `h3://` 时合成 101 并重算 `Sec-WebSocket-Accept`），H2/H3 下游分别使用 RFC 8441 / RFC 9220 扩展 CONNECT（[07](07-routing-handlers.md) §5） |
-| Trailers | 部分实现（请求/响应代理链均透传） | 请求侧：H1 chunked trailer 解析后不暴露 H1 handler（H1 代理桥按原始字节透传）；H2 请求 trailers 接受并以 END_STREAM 结束流，暴露到 `HttpRequest.trailers`，并由 `proxy_request.buildH1Request` 编码为 H1 chunked 请求的 trailer 段（逐跳/定界字段过滤）；H2/H2C 上游由 `client_session.decodeChunkedRequest` 还原为 trailing HEADERS(END_STREAM)。响应侧：H2/H3 经 `HttpResponse.trailers` 发 trailing HEADERS；H1 业务响应经 [response_write.zig](../../src/protocol/http1/response_write.zig) 以 `Transfer-Encoding: chunked` + `0\r\n` 尾块发出（内置 `/api/trailers` 为端到端样例）；代理链路 H2 上游→H1 chunked、H1 上游→H2 trailing HEADERS 均已透传 |
+| Trailers | 部分实现（请求/响应代理链均透传） | 请求侧：H1 chunked trailer 解析并暴露到 `RequestContext.req_trailers`（H1 代理桥仍按原始字节透传）；H2 请求 trailers 接受并以 END_STREAM 结束流，暴露到 `HttpRequest.trailers`，并由 `proxy_request.buildH1Request` 编码为 H1 chunked 请求的 trailer 段（逐跳/定界字段过滤）；H2/H2C 上游由 `client_session.decodeChunkedRequest` 还原为 trailing HEADERS(END_STREAM)。响应侧：H2/H3 经 `HttpResponse.trailers` 发 trailing HEADERS；H1 业务响应经 [response_write.zig](../../src/protocol/http1/response_write.zig) 以 `Transfer-Encoding: chunked` + `0\r\n` 尾块发出（内置 `/api/trailers` 为端到端样例）；代理链路 H2 上游→H1 chunked、H1 上游→H2 trailing HEADERS 均已透传 |
 | Keep-Alive | 已实现 | `Connection: close` 大小写不敏感、close-wins（`applyConnectionHeader`）；`keepalive.max_requests` 限请求数 |
 | Pipelining | 部分实现 | 同一 rx 缓冲内顺序解析后续请求；无并行处理 |
 | 响应头 | 部分实现 | 静态响应已带 `Date` / `Server: zlwebserver` / `Vary: Accept-Encoding` / `ETag` / `Last-Modified` / `Accept-Ranges`，并支持 `[[headers]]` 前缀注入；内置路由（`/`、`/api/status`）仍为手写模板 |

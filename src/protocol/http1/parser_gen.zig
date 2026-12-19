@@ -1,6 +1,7 @@
 //! HTTP/1 请求行与头部解析器。
 const std = @import("std");
 const ctx_mod = @import("../../pipeline/context.zig");
+const http_types = @import("../../core/http_types.zig");
 const SimdParser = @import("simd_parser.zig").SimdParser;
 const port_defaults = @import("../../core/port_defaults.zig");
 
@@ -51,6 +52,15 @@ fn parseChunkSize(line: []const u8) !usize {
     return value;
 }
 
+fn isForbiddenTrailer(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "content-length") or
+        std.ascii.eqlIgnoreCase(name, "transfer-encoding") or
+        std.ascii.eqlIgnoreCase(name, "host") or
+        std.ascii.eqlIgnoreCase(name, "connection") or
+        std.ascii.eqlIgnoreCase(name, "trailer") or
+        std.ascii.eqlIgnoreCase(name, "upgrade");
+}
+
 fn chunkedPendingLen(data_len: usize, raw_limit: usize) usize {
     const doubled = std.math.mul(usize, data_len, 2) catch return raw_limit;
     return @min(doubled, raw_limit);
@@ -78,6 +88,8 @@ fn decodeChunked(ctx: *ctx_mod.RequestContext, data: []const u8, header_len: usi
         pos = line_end + 2;
 
         if (size == 0) {
+            const arena = ctx.arena.allocator();
+            var trailers: std.ArrayListUnmanaged(http_types.HeaderEntry) = .empty;
             var trailer_bytes: usize = 0;
             while (true) {
                 const trailer_rel = std.mem.indexOf(u8, data[pos..], "\r\n") orelse {
@@ -86,16 +98,36 @@ fn decodeChunked(ctx: *ctx_mod.RequestContext, data: []const u8, header_len: usi
                     return false;
                 };
                 const trailer_end = pos + trailer_rel;
-                const trailer_line_len = trailer_end - pos;
+                const trailer_line = data[pos..trailer_end];
+                const trailer_line_len = trailer_line.len;
                 trailer_bytes += trailer_line_len + 2;
                 if (trailer_bytes > max_header_bytes) return error.RequestTooLarge;
+                if (trailer_line_len > 0) {
+                    const colon = std.mem.indexOfScalar(u8, trailer_line, ':') orelse return error.InvalidRequest;
+                    const name = trailer_line[0..colon];
+                    if (name.len == 0) return error.InvalidRequest;
+                    for (name) |c| {
+                        if (!isTchar(c)) return error.InvalidRequest;
+                    }
+                    const value = std.mem.trim(u8, trailer_line[colon + 1 ..], " \t");
+                    for (value) |c| {
+                        if (c < 0x20 or c == 0x7f) return error.InvalidRequest;
+                    }
+                    if (!isForbiddenTrailer(name)) {
+                        try trailers.append(arena, .{
+                            .name = try arena.dupe(u8, name),
+                            .value = try arena.dupe(u8, value),
+                        });
+                    }
+                }
                 pos = trailer_end + 2;
                 if (trailer_line_len == 0) break;
             }
             if (pos > raw_limit) return error.RequestTooLarge;
-            const body = try ctx.arena.allocator().alloc(u8, total);
+            const body = try arena.alloc(u8, total);
             try copyChunkedBody(data, header_len, pos, body);
             ctx.body = body;
+            ctx.req_trailers = try trailers.toOwnedSlice(arena);
             ctx.req_len = pos;
             return true;
         }
@@ -150,6 +182,7 @@ fn isTchar(c: u8) bool {
 /// 设置精确的请求边界。不支持的传输编码会被拒绝，
 /// 而不是让其编码字节被解释为另一个请求。
 fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end: usize) !bool {
+    ctx.req_trailers = &.{};
     if (!validRequestTarget(ctx.method) or !validRequestTarget(ctx.path)) return error.InvalidRequest;
     if (ctx.path.len == 0) return error.InvalidRequest;
     const asterisk_ok = ctx.path.len == 1 and ctx.path[0] == '*' and std.mem.eql(u8, ctx.method, "OPTIONS");
@@ -787,4 +820,34 @@ test "parser_gen: CONNECT authority-form is parsed and framed" {
     try std.testing.expectEqualStrings("CONNECT", ctx.method);
     try std.testing.expectEqualStrings("example.com:443", ctx.path);
     try std.testing.expectEqual(req.len, ctx.req_len);
+}
+
+test "parser_gen: chunked request trailers are exposed on context" {
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_storage: [512]u8 = undefined;
+    var tx_storage: [256]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 13,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+    };
+    defer ctx.arena.deinit();
+    const req =
+        "POST /api/trail HTTP/1.1\r\n" ++
+        "Host: localhost\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "Trailer: x-checksum\r\n\r\n" ++
+        "5\r\nhello\r\n0\r\n" ++
+        "x-checksum: abc123\r\n" ++
+        "Content-Length: 999\r\n" ++
+        "X-Empty: \r\n\r\n";
+    ctx.setRxZeroCopy(req, @ptrFromInt(1), null);
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("hello", ctx.body);
+    try std.testing.expectEqual(@as(usize, 2), ctx.req_trailers.len);
+    try std.testing.expectEqualStrings("x-checksum", ctx.req_trailers[0].name);
+    try std.testing.expectEqualStrings("abc123", ctx.req_trailers[0].value);
+    try std.testing.expectEqualStrings("X-Empty", ctx.req_trailers[1].name);
+    try std.testing.expectEqualStrings("", ctx.req_trailers[1].value);
 }
