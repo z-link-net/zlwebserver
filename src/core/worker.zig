@@ -281,6 +281,8 @@ pub fn Worker(comptime Net: type) type {
         /// H3/QUIC 上游回源会话池（多流共享一条 QUIC 连接；仅 worker 线程访问）
         h3_sessions: [ops_h3_upstream.session_capacity]?*ops_h3_upstream.Session = [_]?*ops_h3_upstream.Session{null} ** ops_h3_upstream.session_capacity,
         h3_session_count: usize = 0,
+        h3_tickets: [ops_h3_upstream.ticket_capacity]ops_h3_upstream.TicketEntry = [_]ops_h3_upstream.TicketEntry{.{}} ** ops_h3_upstream.ticket_capacity,
+        h3_ticket_next: usize = 0,
         /// H2 回源复用连接池（多流共享一条上游连接；仅 worker 线程访问）
         h2_sessions: [worker_proxy_types_mod.h2_session_capacity]worker_proxy_types_mod.H2SessionEntry = [_]worker_proxy_types_mod.H2SessionEntry{.{}} ** worker_proxy_types_mod.h2_session_capacity,
         h2_session_count: usize = 0,

@@ -111,7 +111,7 @@
 | Alt-Svc | 已实现 | `h3=":quic_port"`，启动期 `setAltSvcPort` 动态渲染；当 `enable_http3 = false` 时通告端口置 0，完全消除 `Alt-Svc` 头部 |
 | RFC 9220 扩展 CONNECT / WebSocket 隧道 | 已实现（仅 native QUIC 引擎） | zlquic 服务端 SETTINGS 通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL(0x8)=1`；`:protocol` 只能随 CONNECT 且扩展 CONNECT 必须带 `:scheme`/`:path`；首帧 HEADERS 齐备即派发（不等 FIN），DATA 帧增量交付（`Http3Dispatcher.tunnel` 回调），FIN/RESET 传播；adapter 对未知 `:protocol` 与传统 CONNECT 回 501；回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（后者经 `upstream_client.Session` 扩展 CONNECT 隧道，H1/H2/H3 下游通用）；hybrid/ngtcp2 不支持 |
 | 0-RTT / 服务端推送 / 优先级 | 已实现（native QUIC 引擎，服务端） | 0-RTT：`[tls].enable_0rtt=true` 时由 zlcore `QuicTlsHandshakeProvider` 经 1-RTT CRYPTO 流签发 NewSessionTicket（QUIC `early_data` 固定 `0xffffffff`），命中单次消费票据后 ServerHello 带 `pre_shared_key`、EE 带 `early_data` 并安装 0-RTT 接收密钥；native 引擎解密 0-RTT 长头报文并以应用 PN 空间处理早期流帧，握手完成前派发请求、1-RTT 写出响应；重放回落完整握手。推送：解析控制流 `MAX_PUSH_ID`，服务端响应 `Link: rel=preload` 时在请求流写 `PUSH_PROMISE` 并开 server uni 推送流（`StreamType.PUSH` + push_id + 响应帧），每响应 ≤2 条、推送体 ≤64 KiB。优先级：解析 `PRIORITY_UPDATE_REQUEST`(RFC 9218) 并在 `flushResponses` 按 urgency/incremental 排序 |
-| 连接迁移 / QUIC 版本协商 | 平台层 | 以 zlquic 引擎能力为准（native 侧未实现连接迁移；H3 0-RTT/推送/优先级仅 native 引擎，`h3://` 上游客户端不支持 0-RTT） |
+| 连接迁移 / QUIC 版本协商 | 平台层 | 以 zlquic 引擎能力为准（native 侧未实现连接迁移；H3 0-RTT/推送/优先级仅 native 引擎，`h3://` 上游客户端支持 1-RTT PSK 会话恢复但不支持 0-RTT） |
 | TLS 1.3 强绑定校验 | 已实现 | RFC 9000/9001 规定 QUIC 无明文；若开启 HTTP/3 但未开启 TLS 1.3 或证书缺失，启动期与热更期 Fail-Fast 阻断 |
 
 ### 4.1 工业界最佳实践与设计推荐矩阵
@@ -159,8 +159,8 @@
 |------|----------|
 | HTTP/1.1 | `CONNECT` 隧道（authority-form 解析期 400）；精确路由不按方法分派（静态已实现 405/OPTIONS，H1 `HEAD` 只回头部）；`Date`/`Server`（静态已带，内置路由未带）；H1 业务响应 trailers 已支持（`/api/trailers`，chunked 尾块）；单段 Range 已扩展到内置路由，但代理 H1 为透明字节桥不压缩/不二次切片 |
 | HTTP/2 | RFC 7540 剩余优先级细节（当前为依赖树加权轮转调度）；`HEADER_TABLE_SIZE` 动态调整；push 仅 `Link: rel=preload` 触发（无编程式 API，最多 2 条/响应，不递归）；SETTINGS 协商放大（trailers 已支持） |
-| HTTP/3 | 本仓不实现 QPACK/QUIC 帧；native 服务端支持 0-RTT / server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）/ RFC 9218 `PRIORITY_UPDATE`；`h3://` 上游客户端不支持 0-RTT；hybrid/ngtcp2 引擎不支持 H3 WebSocket 隧道/0-RTT/推送；连接迁移/版本协商取决于引擎 |
-| TLS 1.3 | `min_version` 已移除（恒为 TLS 1.3）；SNI 分流/多证书已通过 `[[sites]]` 支持；会话恢复/0-RTT 覆盖 TCP/TLS 与 HTTP/3 下游 native 服务端终止（0-RTT 默认关闭，票据单次消费防重放；`h3://` 上游客户端未接） |
+| HTTP/3 | 本仓不实现 QPACK/QUIC 帧；native 服务端支持 0-RTT / server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）/ RFC 9218 `PRIORITY_UPDATE`；`h3://` 上游客户端支持 1-RTT PSK 会话恢复但不支持 0-RTT；hybrid/ngtcp2 引擎不支持 H3 WebSocket 隧道/0-RTT/推送；连接迁移/版本协商取决于引擎 |
+| TLS 1.3 | `min_version` 已移除（恒为 TLS 1.3）；SNI 分流/多证书已通过 `[[sites]]` 支持；会话恢复/0-RTT 覆盖 TCP/TLS 与 HTTP/3 下游 native 服务端终止（0-RTT 默认关闭，票据单次消费防重放；`h3://` 上游客户端已接 1-RTT PSK 会话恢复，未接 0-RTT） |
 | 通用 | 运行时插件注册（动态路由已通过 `[[routes]]` 接入） |
 
 ## 7. 合规验证方法

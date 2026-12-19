@@ -22,6 +22,62 @@ const time_util = @import("../utils/time.zig");
 
 pub const OwnerKind = enum { h2_link, h3_link, h1_ctx };
 
+pub const SessionTicket = zlcore.quic.zlquic.client_tls.SessionTicket;
+/// worker 级 H3 回源会话票据缓存条目上限。
+pub const ticket_capacity: usize = 16;
+pub const TicketEntry = struct {
+    valid: bool = false,
+    ip4: u32 = 0,
+    port: u16 = 0,
+    host_len: u16 = 0,
+    host: [128]u8 = undefined,
+    ticket: ?SessionTicket = null,
+};
+
+fn lookupTicket(self: anytype, ip4: u32, port: u16, host: []const u8) ?SessionTicket {
+    if (host.len > 128) return null;
+    for (&self.h3_tickets) |*entry| {
+        if (!entry.valid or entry.ip4 != ip4 or entry.port != port or entry.host_len != host.len) continue;
+        if (!std.mem.eql(u8, entry.host[0..entry.host_len], host)) continue;
+        const t = entry.ticket orelse return null;
+        if (t.identity_len == 0 or t.lifetime_sec == 0) return null;
+        return t;
+    }
+    return null;
+}
+
+fn storeTicket(self: anytype, ip4: u32, port: u16, host: []const u8, ticket: SessionTicket) void {
+    if (host.len > 128) return;
+    for (&self.h3_tickets) |*entry| {
+        if (entry.valid and entry.ip4 == ip4 and entry.port == port and entry.host_len == host.len and
+            std.mem.eql(u8, entry.host[0..entry.host_len], host))
+        {
+            entry.ticket = ticket;
+            return;
+        }
+    }
+    var slot: ?*TicketEntry = null;
+    for (&self.h3_tickets) |*entry| {
+        if (!entry.valid) {
+            slot = entry;
+            break;
+        }
+    }
+    if (slot == null) {
+        slot = &self.h3_tickets[self.h3_ticket_next % self.h3_tickets.len];
+        self.h3_ticket_next +%= 1;
+    }
+    const e = slot.?;
+    e.* = .{
+        .valid = true,
+        .ip4 = ip4,
+        .port = port,
+        .host_len = @intCast(host.len),
+        .ticket = ticket,
+    };
+    @memcpy(e.host[0..host.len], host);
+}
+
 pub const Session = h3_up.Session;
 pub const Exchange = h3_up.Exchange;
 /// 单 worker H3 回源复用连接上限。
@@ -77,10 +133,10 @@ const ParsedRequest = struct {
 
 fn isDroppedResponseHeader(name: []const u8) bool {
     const dropped = [_][]const u8{
-        "host",              "connection", "keep-alive",
-        "proxy-connection",  "proxy-authenticate", "proxy-authorization",
-        "te",                "trailer",    "transfer-encoding",
-        "upgrade",           "content-length",
+        "host",             "connection",         "keep-alive",
+        "proxy-connection", "proxy-authenticate", "proxy-authorization",
+        "te",               "trailer",            "transfer-encoding",
+        "upgrade",          "content-length",
     };
     for (dropped) |d| {
         if (std.ascii.eqlIgnoreCase(name, d)) return true;
@@ -185,7 +241,7 @@ fn acquireSession(self: anytype, ip4: u32, node: *proxy_types.UpstreamNode, ca_o
     }
     const idx = free_idx orelse return null;
     const cfg = self.server_ctx.proxy;
-    const s = Session.init(
+    const s = Session.initWithTicket(
         self.allocator,
         ip4,
         node.port,
@@ -194,6 +250,7 @@ fn acquireSession(self: anytype, ip4: u32, node: *proxy_types.UpstreamNode, ca_o
         ca_opt,
         upstream_tls.clientAuthFrom(cfg.upstream_client_creds),
         now_ns,
+        lookupTicket(self, ip4, node.port, node.host),
     ) catch |err| {
         std.log.warn("Proxy(H3-up): 创建 QUIC 会话失败: {s}", .{@errorName(err)});
         return null;
@@ -791,6 +848,9 @@ fn serviceSessions(self: anytype, now_ns: u64) void {
     while (i < self.h3_sessions.len) : (i += 1) {
         const s = self.h3_sessions[i] orelse continue;
         s.service(now_ns);
+        if (s.pollTicket()) |ticket| {
+            storeTicket(self, s.remote_ip4, s.remote_port, s.server_name, ticket);
+        }
         const idle_expired = if (s.activeCount() == 0) blk: {
             const since = s.idleSince() orelse break :blk false;
             break :blk now_ns >= since and now_ns - since >= idle_ns;
@@ -801,4 +861,29 @@ fn serviceSessions(self: anytype, now_ns: u64) void {
             if (self.h3_session_count > 0) self.h3_session_count -= 1;
         }
     }
+}
+
+test "h3 upstream: worker ticket cache matches ip/port/host and evicts oldest" {
+    const Fake = struct {
+        h3_tickets: [ticket_capacity]TicketEntry = [_]TicketEntry{.{}} ** ticket_capacity,
+        h3_ticket_next: usize = 0,
+    };
+    var fake = Fake{};
+    var ticket = SessionTicket{ .identity_len = 3, .lifetime_sec = 3600 };
+    ticket.identity[0..3].* = .{ 'a', 'b', 'c' };
+    storeTicket(&fake, 0x7f000001, 443, "a.test", ticket);
+    try testing.expect(lookupTicket(&fake, 0x7f000001, 443, "a.test") != null);
+    try testing.expect(lookupTicket(&fake, 0x7f000001, 443, "b.test") == null);
+    try testing.expect(lookupTicket(&fake, 0x7f000002, 443, "a.test") == null);
+    try testing.expect(lookupTicket(&fake, 0x7f000001, 8443, "a.test") == null);
+
+    var i: usize = 0;
+    while (i < ticket_capacity) : (i += 1) {
+        var hbuf: [32]u8 = undefined;
+        const host = try std.fmt.bufPrint(&hbuf, "h{d}.test", .{i});
+        storeTicket(&fake, 0x7f000001, @intCast(1000 + i), host, ticket);
+    }
+    // 超过容量后覆盖最旧条目。
+    storeTicket(&fake, 0x7f000001, 9999, "overflow.test", ticket);
+    try testing.expect(lookupTicket(&fake, 0x7f000001, 9999, "overflow.test") != null);
 }
