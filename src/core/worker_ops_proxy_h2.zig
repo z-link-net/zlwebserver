@@ -19,6 +19,7 @@ const time_util = @import("../utils/time.zig");
 const swallowed = @import("swallowed.zig");
 const h2_proxy = @import("h2_proxy.zig");
 const h1_h2_proxy = @import("h1_h2_proxy.zig");
+const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 const h3_proxy = @import("h3_proxy.zig");
 const client_session = @import("../protocol/http2/client_session.zig");
 const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
@@ -1609,6 +1610,15 @@ pub fn startH1H2(
     dctx.state = .ProxyConnecting;
     dctx.keep_alive = false;
     link.started = true;
+    if (dctx.accept_encoding.len > 0) {
+        link.resp_filter = proxy_h1_compress.create(
+            dctx.arena.allocator(),
+            dctx.server_ctx,
+            dctx.accept_encoding,
+            dctx.range.len > 0,
+            dctx.isHead(),
+        );
+    }
     if (tryReuseSession(.h1, Net, self, link, node)) {
         dctx.state = .Bridged;
         if (comptime @hasDecl(Net, "rearm")) Net.rearm(down_id);
@@ -1742,6 +1752,15 @@ pub fn finishH1SessionBridge(
     }
 }
 
+fn h1FilterFeed(link: *h1_h2_proxy.Link, chunk: []const u8) ![]const u8 {
+    if (link.resp_filter) |st| return st.feed(chunk);
+    return chunk;
+}
+
+fn h1FilterFinish(st: *proxy_h1_compress.State) []const u8 {
+    return st.finish();
+}
+
 /// 单流搬运：client_session 已翻译为 H1 响应字节，直接写下游。
 fn drainH1Link(
     comptime Net: type,
@@ -1764,7 +1783,7 @@ fn drainH1Link(
     const sess = sessionOf(entry);
     while (sess.responseLen(sid) > 0) {
         const chunk = sess.response(sid);
-        worker_bridge.bridgeForward(Net, dctx, dctx.id, chunk) catch {
+        const out = h1FilterFeed(link, chunk) catch {
             link.done = true;
             releaseLinkSessionImpl(Net, self, link);
             dctx.keep_alive = false;
@@ -1772,7 +1791,17 @@ fn drainH1Link(
             self.closeConnection(dctx.id);
             return;
         };
-        link.resp_started = true;
+        if (out.len > 0) {
+            worker_bridge.bridgeForward(Net, dctx, dctx.id, out) catch {
+                link.done = true;
+                releaseLinkSessionImpl(Net, self, link);
+                dctx.keep_alive = false;
+                dctx.close_reason = .bridge_error;
+                self.closeConnection(dctx.id);
+                return;
+            };
+            link.resp_started = true;
+        }
         sess.consumeResponse(sid, chunk.len);
         if (dctx.tx_len > 0) return;
     }
@@ -1781,6 +1810,20 @@ fn drainH1Link(
         return;
     }
     if (self.conn_map.get(entry.up_id)) |uctx| flushH2SessionOutput(Net, self, slot, entry, uctx);
+    if (link.resp_filter) |st| {
+        const tail = h1FilterFinish(st);
+        if (tail.len > 0) {
+            worker_bridge.bridgeForward(Net, dctx, dctx.id, tail) catch {
+                link.done = true;
+                releaseLinkSessionImpl(Net, self, link);
+                dctx.keep_alive = false;
+                dctx.close_reason = .bridge_error;
+                self.closeConnection(dctx.id);
+                return;
+            };
+            link.resp_started = true;
+        }
+    }
     link.done = true;
     const failed = sess.failed(sid);
     releaseLinkSessionImpl(Net, self, link);

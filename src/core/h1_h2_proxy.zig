@@ -5,6 +5,7 @@
 // 当前按「一条下游连接一个请求」收口：响应结束/失败后关闭下游，上游会话留在池中。
 // ============================================================================
 const std = @import("std");
+const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 
 pub const Link = struct {
     allocator: std.mem.Allocator,
@@ -28,6 +29,8 @@ pub const Link = struct {
     down_gone: bool = false,
     started: bool = false,
     done: bool = false,
+    /// H1 响应压缩过滤器（client_session 已输出 H1 字节，复用同一过滤器）。
+    resp_filter: ?*proxy_h1_compress.State = null,
     /// 已向下游写出至少一个响应字节（失败时决定补 502 还是直接关闭）。
     resp_started: bool = false,
     /// 响应已全部交给下游，但 tx_buffer 仍有暂存字节：flush 后关闭下游。
