@@ -575,6 +575,17 @@ fn applyRequestGates(ctx: *ctx_mod.RequestContext) ?StateFlow {
 
 /// 路由匹配并执行处理器，同时记录 handler 阶段指标（含 threadlocal 批量上报）。
 fn dispatchToHandler(comptime Net: type, comptime has_stats: bool, do_profile: bool, ctx: *ctx_mod.RequestContext) void {
+    // H1 CONNECT 隧道尚未实现：解析期接受 authority-form，这里明确回 501（与 H3 一致）。
+    if (std.mem.eql(u8, ctx.method, "CONNECT")) {
+        _ = http_error.write(ctx, .{
+            .status = 501,
+            .body = "Not Implemented",
+            .close = true,
+            .content_type = "text/plain",
+            .allow_truncated = true,
+        });
+        return;
+    }
     const route_t0 = if (do_profile) stageNowNs() else 0;
     const handler_fn = router.matchRouteByPath(ctx.path);
     const route_dt = if (do_profile) stageNowNs() - route_t0 else 0;

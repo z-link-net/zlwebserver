@@ -153,7 +153,8 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
     if (!validRequestTarget(ctx.method) or !validRequestTarget(ctx.path)) return error.InvalidRequest;
     if (ctx.path.len == 0) return error.InvalidRequest;
     const asterisk_ok = ctx.path.len == 1 and ctx.path[0] == '*' and std.mem.eql(u8, ctx.method, "OPTIONS");
-    if (ctx.path[0] != '/' and !asterisk_ok) return error.InvalidRequest;
+    const connect_authority_ok = std.mem.eql(u8, ctx.method, "CONNECT") and std.mem.indexOfScalar(u8, ctx.path, ':') != null;
+    if (ctx.path[0] != '/' and !asterisk_ok and !connect_authority_ok) return error.InvalidRequest;
     const header_len = std.math.add(usize, header_end, 4) catch return error.InvalidRequest;
     if (header_len > max_header_bytes) return error.RequestTooLarge;
 
@@ -769,3 +770,21 @@ test "parser_gen: header names and request-target form are strict" {
     try std.testing.expectEqualStrings("*", ctx.path);
 }
 
+test "parser_gen: CONNECT authority-form is parsed and framed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rx_storage: [256]u8 = undefined;
+    var tx_storage: [256]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 12,
+        .arena = arena,
+        .rx_buffer = rx_storage[0..],
+        .tx_buffer = tx_storage[0..],
+    };
+    const req = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+    ctx.setRxZeroCopy(req, @ptrFromInt(1), null);
+    try std.testing.expect(try parse(&ctx));
+    try std.testing.expectEqualStrings("CONNECT", ctx.method);
+    try std.testing.expectEqualStrings("example.com:443", ctx.path);
+    try std.testing.expectEqual(req.len, ctx.req_len);
+}

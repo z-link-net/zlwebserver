@@ -15,9 +15,9 @@
 | 报文头部边界 | 已实现 | `\r\n\r\n` SIMD 搜索，半包返回「等待更多数据」（[parser_gen.zig](../../src/protocol/http1/parser_gen.zig) `parse`） |
 | 常见方法快速路径 | 已实现 | GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS 走 SIMD 分支（`matchKnownMethod`） |
 | 其他方法 | 部分实现 | `slowParse` 对首行做通用切分，任意 token 均被接受（测试 `parser_gen: parser falls back to slowParse for unknown methods`）；**无方法白名单校验** |
-| 方法语义 | 部分实现 | 静态资源非 GET/HEAD 回 **405** + `Allow`，`OPTIONS`（含 `OPTIONS *`）回 `Allow`（[static.zig](../../src/handler/static.zig) `handle`、[router_gen.zig](../../src/router/router_gen.zig) `notFoundHandler`）；H1 `HEAD` 经 pipeline `trimBodyForHead` 只回头部并保留 `Content-Length`（三协议一致）；精确路由仍只看 path（不按方法分派），`CONNECT` 无隧道（authority-form 在解析期 400） |
+| 方法语义 | 部分实现 | 静态资源非 GET/HEAD 回 **405** + `Allow`，`OPTIONS`（含 `OPTIONS *`）回 `Allow`（[static.zig](../../src/handler/static.zig) `handle`、[router_gen.zig](../../src/router/router_gen.zig) `notFoundHandler`）；H1 `HEAD` 经 pipeline `trimBodyForHead` 只回头部并保留 `Content-Length`（三协议一致）；精确路由仍只看 path（不按方法分派），`CONNECT` 无隧道（authority-form 解析期接受，派发阶段回 501） |
 | 协议版本 | 部分实现 | 请求行版本不校验；响应模板恒为 `HTTP/1.1` |
-| 请求目标形式 | 已实现 | 仅接受 origin-form（`/...`）与 `OPTIONS *`；绝对 URI/authority-form/CONNECT → **400** |
+| 请求目标形式 | 已实现 | 接受 origin-form（`/...`）、`OPTIONS *` 与 CONNECT authority-form；绝对 URI/非 CONNECT authority-form → **400**；CONNECT 无隧道回 **501** |
 | 头部字段名 | 已实现 | 按 RFC 9110 tchar 校验；空字段名、名称内含空格/冒号 → **400**（抑制跨中间件解析差异） |
 | `Host` | 部分实现 | 参与 `[[sites]]` 路由（根目录/代理前缀/证书）；重复 Host 或值含空白/控制字符 → **400**；仍不强制 HTTP/1.1 必带 Host |
 | 请求体定界 | 已实现 | `setRequestFraming` 四条走私防护规则见下表 |

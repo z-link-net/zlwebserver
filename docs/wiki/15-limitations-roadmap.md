@@ -85,7 +85,7 @@
 
 ### 4.1 协议层
 
-- **HTTP/1.1 方法语义部分实现**：静态资源非 GET/HEAD 回 405、`OPTIONS`（含 `OPTIONS *`）回 `Allow`；H1 `HEAD` 经 `trimBodyForHead` 只回头部并保留 `Content-Length`（三协议一致）；精确路由仍只看 path（不按方法分派），`CONNECT` 无隧道（authority-form 解析期 400）。
+- **HTTP/1.1 方法语义部分实现**：静态资源非 GET/HEAD 回 405、`OPTIONS`（含 `OPTIONS *`）回 `Allow`；H1 `HEAD` 经 `trimBodyForHead` 只回头部并保留 `Content-Length`（三协议一致）；精确路由仍只看 path（不按方法分派），`CONNECT` 无隧道（authority-form 解析期接受，派发阶段回 501，与 H3 一致）。
 - 静态条件请求 / Range 已三协议接线（`304` 与 `206/416`，含 `Content-Range`）；单段 Range 统一扩展至 H2/H3 内置/动态路由与 H1 内置路由（`/`、`/api/status`、`/echo`、`/api/trailers`）；代理请求的 `Range` 原样转发上游并透传 206，zlwebserver 不对流式代理响应做二次切片。
 - **压缩：静态 sidecar + 可选运行期 br/zstd/gzip + H2/H3 代理响应压缩**：按 `Accept-Encoding` 选择已存在的 `<file>.gz/.br/.zst` 并回 `Content-Encoding`；`static_runtime_compress` 开启后 sidecar 未命中可现场编码 br/zstd/gzip（见 §0；br/zstd 动态加载系统库，缺失时自动跳过），并带每线程 4 槽 LRU 压缩结果缓存（键含编码，文件 mtime 变化自动失效）；H1/H2/H3 下游代理对满足条件（200/定长/可压缩 MIME/无现有编码）的响应做同引擎压缩并改写响应头；H1 桥在 `Content-Length` 上限内整段缓冲，超限/异常立即回落字节透传。
 - **多站点 `[[sites]]` 已支持 Host→静态根目录、站点级代理前缀与站点证书（SNI）**：H1/H2/H3 下游均走各自异步代理路径；TCP/TLS 与 HTTP/3 均按 SNI 选证，未命中回退默认证书。默认证书与 TCP/TLS 站点证书可 SIGHUP 热加载；HTTP/3 站点证书仅支持按原路径轮换内容，增删站点需重启。
