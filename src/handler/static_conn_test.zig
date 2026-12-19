@@ -247,6 +247,37 @@ test "static_conn: unified H2/H3 path honours 304 and method semantics" {
     try std.testing.expect(hasHeader(res204.headers, "allow"));
 }
 
+test "static_conn: H1 static handler serves multipart/byteranges" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "multi.txt", .data = "0123456789" });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    var rx_buf: [64]u8 = undefined;
+    var tx_buf: [1024]u8 = undefined;
+    var ctx = makeCtx(sc, &arena, rx_buf[0..], tx_buf[0..]);
+    defer ctx.deinit();
+    ctx.path = "/multi.txt";
+    ctx.method = "GET";
+    ctx.range = "bytes=0-1,4-5";
+
+    StaticHandler.handle(&ctx, root);
+    try std.testing.expect(headerHas(&ctx, "206 Partial Content"));
+    try std.testing.expect(headerHas(&ctx, "Content-Type: multipart/byteranges; boundary=zlinkrange"));
+    try std.testing.expect(std.mem.startsWith(u8, ctx.tx_file_data, "--zlinkrange\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_file_data, "Content-Range: bytes 0-1/10\r\n\r\n01\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_file_data, "Content-Range: bytes 4-5/10\r\n\r\n45\r\n") != null);
+}
+
 test "static_conn: unified path supports multi-range static responses" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
