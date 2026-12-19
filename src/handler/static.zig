@@ -25,6 +25,8 @@ const http_error = @import("../core/http_error.zig");
 const cache_mod = @import("static_cache.zig");
 const server_context = @import("../core/server_context.zig");
 const static_meta = @import("static_meta.zig");
+const http_types = @import("../core/http_types.zig");
+const range_response = @import("range_response.zig");
 const static_fs = @import("static_fs.zig");
 const response_headers = @import("response_headers.zig");
 const runtime_compress = @import("runtime_compress.zig");
@@ -68,7 +70,6 @@ pub fn staticRoot() []const u8 {
 /// HTTP 响应全量缓存条目已移除（P0）：动态 Date/Last-Modified 与条件请求、
 /// Range 使「按文件缓存整段响应」不再安全/正确，改为每请求构造头部；
 /// 文件数据仍由 FileCache（mmap）承担，正文零拷贝路径不变。
-
 pub const StaticHandler = struct {
     /// 静态文件请求处理器入口
     /// 拼接根目录和请求路径，从缓存或文件系统加载文件并发送响应
@@ -140,7 +141,7 @@ pub const StaticHandler = struct {
                 // 明文 h1 大文件：保留已按 openat+O_NOFOLLOW 验证的 fd，发送阶段用
                 // sendfile(2) 代替 mmap 拷贝；fd 由 ctx 在响应完成/重置时关闭。
                 // 运行期压缩后正文在 arena 中，与文件偏移无对应关系，必须走普通 send。
-                if (!compressed and ctx.isPosix() and !ctx.is_tls and ctx.tx_file_data.len > 0) {
+                if (!compressed and ctx.isPosix() and !ctx.is_tls and ctx.tx_file_data.len > 0 and ctx.tx_file_data.ptr == cf.data.ptr) {
                     ctx.tx_file_fd = safe_fd;
                     fd_owned = false;
                 }
@@ -281,6 +282,7 @@ pub const StaticHandler = struct {
         match_path: []const u8,
         content_range: []const u8 = "",
         content_encoding: []const u8 = "",
+        content_type: []const u8 = "",
     };
 
     fn nowSecs() i64 {
@@ -345,7 +347,7 @@ pub const StaticHandler = struct {
         const reason: []const u8 = if (opts.status == 206) "Partial Content" else "OK";
         if (!h.put("HTTP/1.1 {d} {s}\r\n", .{ opts.status, reason })) return false;
         if (!putCommonHeaders(h, opts.date, opts.etag, opts.last_modified, opts.max_age)) return false;
-        if (!h.put("Content-Type: {s}\r\n", .{getMimeType(opts.path)})) return false;
+        if (!h.put("Content-Type: {s}\r\n", .{if (opts.content_type.len != 0) opts.content_type else getMimeType(opts.path)})) return false;
         if (!h.put("Content-Length: {d}\r\n", .{opts.content_length})) return false;
         if (opts.content_encoding.len != 0 and !h.put("Content-Encoding: {s}\r\n", .{opts.content_encoding})) return false;
         if (opts.content_range.len != 0 and !h.put("Content-Range: {s}\r\n", .{opts.content_range})) return false;
@@ -369,6 +371,69 @@ pub const StaticHandler = struct {
         if (conditionalHit(ctx, etag, mtime_secs)) {
             writeStatusHeaders(ctx, .{ .status = 304, .date = date, .etag = etag, .last_modified = last_modified, .max_age = max_age, .keep_alive = ctx.keep_alive, .server_ctx = ctx.server_ctx, .match_path = ctx.path, .content_encoding = content_encoding });
             return;
+        }
+
+        // 多段 Range：复用统一 range_response 生成 multipart，正文分配在请求 arena。
+        if (ctx.range.len != 0 and content_encoding.len == 0 and std.mem.indexOfScalar(u8, ctx.range, ',') != null) {
+            var ct_entries = [_]http_types.HeaderEntry{.{ .name = "content-type", .value = getMimeType(path) }};
+            var mresp = http_types.HttpResponse{
+                .status = 200,
+                .body = data[0..size],
+                .headers = &ct_entries,
+            };
+            range_response.applyRangeValueAlloc(ctx.arena.allocator(), ctx.range, &mresp);
+            if (mresp.status == 206) {
+                var multipart_ct: ?[]const u8 = null;
+                for (mresp.headers) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "content-type") and std.mem.startsWith(u8, h.value, "multipart/byteranges")) {
+                        multipart_ct = h.value;
+                    }
+                }
+                if (multipart_ct) |ct| {
+                    var hbuf2: [1024]u8 = undefined; // allow-hardcoded: 静态头含 [[headers]] 注入上限
+                    var h2 = HdrBuf{ .buf = &hbuf2 };
+                    if (writeFullHeader(&h2, .{
+                        .status = 206,
+                        .path = path,
+                        .date = date,
+                        .etag = etag,
+                        .last_modified = last_modified,
+                        .max_age = max_age,
+                        .content_length = mresp.body.len,
+                        .keep_alive = ctx.keep_alive,
+                        .server_ctx = ctx.server_ctx,
+                        .match_path = ctx.path,
+                        .content_encoding = content_encoding,
+                        .content_type = ct,
+                    }) and h2.off <= ctx.tx_buffer.len) {
+                        @memcpy(ctx.tx_buffer[0..h2.off], hbuf2[0..h2.off]);
+                        ctx.tx_len = h2.off;
+                        ctx.tx_off = 0;
+                        ctx.tx_file_data = if (ctx.isHead()) "" else mresp.body;
+                        ctx.tx_file_off = 0;
+                        ctx.tx_file_fd = -1;
+                        return;
+                    }
+                }
+            } else if (mresp.status == 416) {
+                var cr: []const u8 = "";
+                for (mresp.headers) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "content-range")) cr = h.value;
+                }
+                writeStatusHeaders(ctx, .{
+                    .status = 416,
+                    .date = date,
+                    .etag = etag,
+                    .last_modified = last_modified,
+                    .max_age = max_age,
+                    .keep_alive = ctx.keep_alive,
+                    .server_ctx = ctx.server_ctx,
+                    .match_path = ctx.path,
+                    .content_range = cr,
+                    .content_encoding = content_encoding,
+                });
+                return;
+            }
         }
 
         var body_start: usize = 0;

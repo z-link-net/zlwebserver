@@ -86,7 +86,7 @@ fn indexHandler(ctx: *ctx_mod.RequestContext) void {
             break :blk hdrs[0..1];
         } else &.{};
         var res = http_types.HttpResponse{ .status = 200, .headers = hs, .body = "Hello Final" };
-        range_response.applyRangeValue(ctx.range, &res);
+        range_response.applyRangeValueAlloc(ctx.arena.allocator(), ctx.range, &res);
         if (!h1_response.write(ctx, &res)) writeServerError(ctx);
         return;
     }
@@ -105,7 +105,7 @@ fn statusHandler(ctx: *ctx_mod.RequestContext) void {
             break :blk hdrs[0..1];
         } else &.{};
         var res = http_types.HttpResponse{ .status = 200, .headers = hs, .body = "UP-AND-OK" };
-        range_response.applyRangeValue(ctx.range, &res);
+        range_response.applyRangeValueAlloc(ctx.arena.allocator(), ctx.range, &res);
         if (!h1_response.write(ctx, &res)) writeServerError(ctx);
         return;
     }
@@ -120,7 +120,7 @@ fn echoHandler(ctx: *ctx_mod.RequestContext) void {
     if (ctx.range.len > 0) {
         const hdrs = [_]http_types.HeaderEntry{.{ .name = "Content-Type", .value = "text/plain" }};
         var res = http_types.HttpResponse{ .status = 200, .headers = &hdrs, .body = body_str };
-        range_response.applyRangeValue(ctx.range, &res);
+        range_response.applyRangeValueAlloc(ctx.arena.allocator(), ctx.range, &res);
         if (!h1_response.write(ctx, &res)) writeServerError(ctx);
         return;
     }
@@ -164,7 +164,7 @@ fn trailersHandler(ctx: *ctx_mod.RequestContext) void {
         .body = "trailers-ok",
         .trailers = &demo_trailers,
     };
-    if (ctx.range.len > 0) range_response.applyRangeValue(ctx.range, &res);
+    if (ctx.range.len > 0) range_response.applyRangeValueAlloc(ctx.arena.allocator(), ctx.range, &res);
     if (!h1_response.write(ctx, &res)) writeServerError(ctx);
 }
 

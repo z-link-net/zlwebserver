@@ -1,11 +1,12 @@
-//! 统一单段 Range 语义（内置路由 / 动态路由 / 统一 HTTP 响应）。
+//! 统一单段/多段 Range 语义（内置路由 / 动态路由 / 统一 HTTP 响应）。
 // ============================================================================
-// 静态文件由 StaticHandler 原生处理 Range；本模块为统一路由/动态路由等
-// 内存响应补齐与静态一致的 206/416 语义：
-//   - `bytes=start-end` / `start-` / `-suffix` 单段；多段或非法语法按无 Range（200）；
-//   - 206 携带 Content-Range / Content-Length / Accept-Ranges，正文切片；
+// 统一路由/动态路由/静态路径共用：
+//   - `bytes=start-end` / `start-` / `-suffix` 单段 → 206/416；
+//   - `bytes=a-b,c-d` 多段（≤8 段）→ multipart/byteranges 206；
+//   - 206 携带 Content-Range（单段）或 multipart Content-Type（多段）；
 //   - 越界 416 携带 `Content-Range: bytes */<size>`；不修改 304/204/3xx/错误响应。
-// H2/H3 在统一派发后调用；H1 静态路径已有同类实现。
+// 带 allocator 的入口把 multipart 正文放入请求 arena，避免线程本地缓冲跨连接复用；
+// 无 allocator 的旧入口使用 64 KiB 线程本地缓冲（超限回落 200）。
 // ============================================================================
 const std = @import("std");
 const http_types = @import("../core/http_types.zig");
@@ -28,20 +29,54 @@ fn isControlled(name: []const u8) bool {
 
 /// 若请求带合法 Range 且响应可切片，则就地改写 resp。
 pub fn apply(req: *const http_types.HttpRequest, resp: *http_types.HttpResponse) void {
+    applyAllocInner(null, req, resp);
+}
+
+/// 与 `apply` 相同，但 multipart 正文从调用方 allocator（通常为请求 arena）分配。
+pub fn applyAlloc(
+    alloc: std.mem.Allocator,
+    req: *const http_types.HttpRequest,
+    resp: *http_types.HttpResponse,
+) void {
+    applyAllocInner(alloc, req, resp);
+}
+
+fn applyAllocInner(
+    alloc: ?std.mem.Allocator,
+    req: *const http_types.HttpRequest,
+    resp: *http_types.HttpResponse,
+) void {
     if (req.headers.get("content-encoding")) |enc| {
         if (enc.len > 0) return;
     }
     const range_val = req.headers.get("range") orelse return;
-    applyRangeValue(range_val, resp);
+    applyRangeValueInner(alloc, range_val, resp);
 }
 
 /// 按已提取的 Range 头字符串改写响应（H1 内置路由直接传 ctx.range）。
 pub fn applyRangeValue(range_val: []const u8, resp: *http_types.HttpResponse) void {
+    applyRangeValueInner(null, range_val, resp);
+}
+
+/// 带 allocator 的 Range 改写入口（静态文件/请求 arena 使用）。
+pub fn applyRangeValueAlloc(
+    alloc: std.mem.Allocator,
+    range_val: []const u8,
+    resp: *http_types.HttpResponse,
+) void {
+    applyRangeValueInner(alloc, range_val, resp);
+}
+
+fn applyRangeValueInner(
+    alloc: ?std.mem.Allocator,
+    range_val: []const u8,
+    resp: *http_types.HttpResponse,
+) void {
     if (resp.status != 200 or resp.defer_response) return;
     if (resp.body.len == 0 and resp.file_payload != null) return;
     const size = resp.body.len;
     if (std.mem.indexOfScalar(u8, range_val, ',') != null) {
-        if (applyMultiRange(range_val, resp, size)) return;
+        if (applyMultiRange(range_val, resp, size, alloc)) return;
     }
     const parsed = static_meta.parseRange(range_val, size);
     var n: usize = 0;
@@ -79,7 +114,19 @@ pub fn applyRangeValue(range_val: []const u8, resp: *http_types.HttpResponse) vo
 
 /// 多段 Range（`bytes=a-b,c-d`）：命中返回 true 并改写 resp；超过 8 段、
 /// 语法非法或 multipart 正文超过 64 KiB 时返回 false（调用方回落 200）。
-fn applyMultiRange(range_val: []const u8, resp: *http_types.HttpResponse, size: usize) bool {
+fn digits(n: usize) usize {
+    var v = n;
+    var d: usize = 1;
+    while (v >= 10) : (v /= 10) d += 1;
+    return d;
+}
+
+fn applyMultiRange(
+    range_val: []const u8,
+    resp: *http_types.HttpResponse,
+    size: usize,
+    alloc: ?std.mem.Allocator,
+) bool {
     if (!std.mem.startsWith(u8, range_val, "bytes=")) return false;
     const spec = std.mem.trim(u8, range_val[6..], " \t");
     if (spec.len == 0) return false;
@@ -157,27 +204,40 @@ fn applyMultiRange(range_val: []const u8, resp: *http_types.HttpResponse, size: 
         return true;
     }
 
-    // 逐段写入并做显式边界检查；超限时 resp 尚未修改，可安全回落 200。
+    // 精确计算 multipart 长度：有 allocator 时按需分配（不再受 64 KiB 限制）。
+    var total: usize = 0;
+    for (ranges[0..count]) |r| {
+        total += 4 + multi_boundary.len + 2 + 14 + ctype.len + 2 + 21 +
+            digits(r.start) + 1 + digits(r.end_exclusive - 1) + 1 + digits(size) + 4 +
+            (r.end_exclusive - r.start) + 2;
+    }
+    total += 4 + multi_boundary.len + 4;
+    var body_buf: []u8 = undefined;
+    if (alloc) |a| {
+        body_buf = a.alloc(u8, total) catch return false;
+    } else {
+        if (total > g_body.len) return false;
+        body_buf = g_body[0..];
+    }
     var pos: usize = 0;
     for (ranges[0..count]) |r| {
-        if (pos >= g_body.len) return false;
         const head = std.fmt.bufPrint(
-            g_body[pos..],
+            body_buf[pos..],
             "--" ++ multi_boundary ++ "\r\nContent-Type: {s}\r\nContent-Range: bytes {d}-{d}/{d}\r\n\r\n",
             .{ ctype, r.start, r.end_exclusive - 1, size },
         ) catch return false;
         pos += head.len;
         const seg = resp.body[r.start..r.end_exclusive];
-        if (pos + seg.len + 2 > g_body.len) return false;
-        @memcpy(g_body[pos .. pos + seg.len], seg);
+        if (pos + seg.len + 2 > body_buf.len) return false;
+        @memcpy(body_buf[pos .. pos + seg.len], seg);
         pos += seg.len;
-        g_body[pos] = '\r';
-        g_body[pos + 1] = '\n';
+        body_buf[pos] = '\r';
+        body_buf[pos + 1] = '\n';
         pos += 2;
     }
     const tail = "--" ++ multi_boundary ++ "--\r\n";
-    if (pos + tail.len > g_body.len) return false;
-    @memcpy(g_body[pos .. pos + tail.len], tail);
+    if (pos + tail.len > body_buf.len) return false;
+    @memcpy(body_buf[pos .. pos + tail.len], tail);
     pos += tail.len;
 
     const cl = std.fmt.bufPrint(&g_cl, "{d}", .{pos}) catch return false;
@@ -185,7 +245,7 @@ fn applyMultiRange(range_val: []const u8, resp: *http_types.HttpResponse, size: 
     g_headers[n + 1] = .{ .name = "content-length", .value = cl };
     g_headers[n + 2] = .{ .name = "accept-ranges", .value = "bytes" };
     resp.status = 206;
-    resp.body = g_body[0..pos];
+    resp.body = body_buf[0..pos];
     resp.body_stable = false;
     resp.headers = g_headers[0 .. n + 3];
     return true;

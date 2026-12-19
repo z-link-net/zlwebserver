@@ -462,7 +462,7 @@ fn respondStream(
     var res = http_types.HttpResponse{};
     router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
     // 统一 Range 语义：内置/动态路由等内存响应也支持单段 206/416。
-    range_response.apply(&req, &res);
+    range_response.applyAlloc(ctx.arena.allocator(), &req, &res);
 
     const head_only = method == .HEAD;
     const has_trailers = res.trailers.len > 0 and !head_only;
