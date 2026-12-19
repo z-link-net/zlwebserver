@@ -186,3 +186,12 @@ test "config: parseUpstreamNode recognises h2 and h2c schemes" {
     try std.testing.expectEqual(@as(u16, 80), grpc.port);
     try std.testing.expect(!grpc.tls and grpc.h2);
 }
+
+test "config: parseUpstreamNode parses h3 IPv6 bracket literals" {
+    const a = config.parseUpstreamNode("h3://[2001:db8::1]:8443");
+    try std.testing.expectEqual(@as(u16, 8443), a.port);
+    try std.testing.expectEqualStrings("2001:db8::1", a.host);
+    const b = config.parseUpstreamNode("h3://[::1]");
+    try std.testing.expectEqual(@as(u16, 443), b.port);
+    try std.testing.expectEqualStrings("::1", b.host);
+}

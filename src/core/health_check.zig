@@ -86,9 +86,11 @@ pub fn HealthChecker(comptime Net: type) type {
         /// 对单个节点执行握手探测（支持 TCP/UDP/UDS 与 `h3://` QUIC，并定期刷新 DNS 域名解析缓存）
         fn check(self: *Self, node: *proxy.UpstreamNode) bool {
             if (node.proto == .h3) {
-                // h3 上游仅支持 IPv4；域名节点在探活线程内周期性刷新解析结果。
+                // h3 域名节点在探活线程内周期性刷新解析结果（IPv4 优先，回落 IPv6）。
                 if (!isIpLiteral(node.host)) {
-                    if (proxy.resolveDnsIpv4(node.host, node.port)) |new_ip| {
+                    if (node.has_ipv6.load(.acquire)) {
+                        if (proxy.resolveDnsIpv6(node.host, node.port)) |new_ip6| node.resolved_ip6 = new_ip6;
+                    } else if (proxy.resolveDnsIpv4(node.host, node.port)) |new_ip| {
                         node.resolved_ip.store(new_ip, .release);
                     }
                 }
@@ -121,16 +123,21 @@ pub fn HealthChecker(comptime Net: type) type {
         /// 收到完整 HTTP/3 响应（任意状态码）即视为节点存活；超时或握手失败返回 false。
         fn checkH3(self: *Self, node: *proxy.UpstreamNode) bool {
             const ip4 = node.resolved_ip.load(.acquire);
-            if (ip4 == 0) return false;
+            const ip6 = node.resolved_ip6;
+            const has_v6 = node.has_ipv6.load(.acquire);
+            if (ip4 == 0 and !has_v6) return false;
+            const family: h3_up.AddrFamily = if (ip4 != 0 or !has_v6) .ipv4 else .ipv6;
             const cfg = self.server_ctx.proxy;
             const ca_str = cfg.caFile();
             const ca_opt: ?[]const u8 = if (ca_str.len > 0) ca_str else null;
             const timeout_ns: u64 = @intCast(@max(proxy.paramsFor(self.server_ctx).connect_timeout_ns, 1));
             const allocator = std.heap.page_allocator;
             const start_ns = time_util.monotonicNowNs();
-            const client = h3_up.Client.init(
+            const client = h3_up.Client.initTarget(
                 allocator,
+                family,
                 ip4,
+                ip6,
                 node.port,
                 node.host,
                 cfg.upstream_verify_tls,

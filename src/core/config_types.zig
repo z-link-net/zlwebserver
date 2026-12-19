@@ -136,6 +136,18 @@ pub fn parseUpstreamNode(val: []const u8) struct { proto: UpstreamProtocol, host
         return .{ .proto = .tcp, .host = host, .port = port, .tls = true, .h2 = true };
     } else if (std.mem.startsWith(u8, val, "h3://")) {
         const rest = val["h3://".len..];
+        if (rest.len > 0 and rest[0] == '[') {
+            // IPv6 字面量：h3://[addr]:port
+            const close = std.mem.indexOfScalar(u8, rest, ']') orelse {
+                return .{ .proto = .h3, .host = "", .port = 443, .tls = false, .h2 = false };
+            };
+            const host = rest[1..close];
+            var port: u16 = 443;
+            if (close + 1 < rest.len and rest[close + 1] == ':') {
+                port = std.fmt.parseUnsigned(u16, rest[close + 2 ..], 10) catch 443;
+            }
+            return .{ .proto = .h3, .host = host, .port = port, .tls = false, .h2 = false };
+        }
         var it = std.mem.splitScalar(u8, rest, ':');
         const host = it.next() orelse "";
         const port_str = it.next() orelse "443";

@@ -51,9 +51,12 @@ pub fn addUpstreamWithProtoAndFamilyFor(server_ctx: *server_context.ServerContex
         .port = port,
     };
     if (proto == .h3) {
-        // H3 上游客户端当前仅支持 IPv4（resolved_ip）。
+        // H3 上游优先 IPv4，无 A 记录时回落 IPv6。
         if (dns.resolveDnsIpv4(host, port)) |ip| {
             node.resolved_ip.store(ip, .release);
+        } else if (dns.resolveDnsIpv6(host, port)) |ip6| {
+            node.resolved_ip6 = ip6;
+            node.has_ipv6.store(true, .release);
         }
     } else if (proto == .tcp or proto == .udp) {
         if (prefer_ipv6) {

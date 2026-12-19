@@ -6,7 +6,7 @@
 // 字节（流式采用 Transfer-Encoding: chunked + trailer 段），按有界待发缓冲交给
 // owner：H2 Link（经 link.h3_resp）、H3 Link（h3_proxy.feed）或 H1 下游连接
 // （bridgeForward 分块写出，冲完关闭）。上游读取由 Exchange 暂存背压与下游缓冲门控。
-// 限制：仅 IPv4 上游；合成响应去掉上游 content-length（由 H1 chunked 定界）。
+// 限制：支持 IPv4/IPv6 上游；合成响应去掉上游 content-length（由 H1 chunked 定界）。
 // ============================================================================
 const std = @import("std");
 const zlcore = @import("zlcore");
@@ -27,17 +27,27 @@ pub const SessionTicket = zlcore.quic.zlquic.client_tls.SessionTicket;
 pub const ticket_capacity: usize = 16;
 pub const TicketEntry = struct {
     valid: bool = false,
+    family: h3_up.AddrFamily = .ipv4,
     ip4: u32 = 0,
+    ip6: [16]u8 = [_]u8{0} ** 16,
     port: u16 = 0,
     host_len: u16 = 0,
     host: [128]u8 = undefined,
     ticket: ?SessionTicket = null,
 };
 
-fn lookupTicket(self: anytype, ip4: u32, port: u16, host: []const u8) ?SessionTicket {
+fn addrMatches(entry: *const TicketEntry, family: h3_up.AddrFamily, ip4: u32, ip6: [16]u8) bool {
+    if (entry.family != family) return false;
+    return switch (family) {
+        .ipv4 => entry.ip4 == ip4,
+        .ipv6 => std.mem.eql(u8, &entry.ip6, &ip6),
+    };
+}
+
+fn lookupTicket(self: anytype, family: h3_up.AddrFamily, ip4: u32, ip6: [16]u8, port: u16, host: []const u8) ?SessionTicket {
     if (host.len > 128) return null;
     for (&self.h3_tickets) |*entry| {
-        if (!entry.valid or entry.ip4 != ip4 or entry.port != port or entry.host_len != host.len) continue;
+        if (!entry.valid or !addrMatches(entry, family, ip4, ip6) or entry.port != port or entry.host_len != host.len) continue;
         if (!std.mem.eql(u8, entry.host[0..entry.host_len], host)) continue;
         const t = entry.ticket orelse return null;
         if (t.identity_len == 0 or t.lifetime_sec == 0) return null;
@@ -46,10 +56,10 @@ fn lookupTicket(self: anytype, ip4: u32, port: u16, host: []const u8) ?SessionTi
     return null;
 }
 
-fn storeTicket(self: anytype, ip4: u32, port: u16, host: []const u8, ticket: SessionTicket) void {
+fn storeTicket(self: anytype, family: h3_up.AddrFamily, ip4: u32, ip6: [16]u8, port: u16, host: []const u8, ticket: SessionTicket) void {
     if (host.len > 128) return;
     for (&self.h3_tickets) |*entry| {
-        if (entry.valid and entry.ip4 == ip4 and entry.port == port and entry.host_len == host.len and
+        if (entry.valid and addrMatches(entry, family, ip4, ip6) and entry.port == port and entry.host_len == host.len and
             std.mem.eql(u8, entry.host[0..entry.host_len], host))
         {
             entry.ticket = ticket;
@@ -70,7 +80,9 @@ fn storeTicket(self: anytype, ip4: u32, port: u16, host: []const u8, ticket: Ses
     const e = slot.?;
     e.* = .{
         .valid = true,
+        .family = family,
         .ip4 = ip4,
+        .ip6 = ip6,
         .port = port,
         .host_len = @intCast(host.len),
         .ticket = ticket,
@@ -224,12 +236,12 @@ fn parseRequest(allocator: std.mem.Allocator, data: []const u8) !ParsedRequest {
 }
 
 /// 复用同节点空闲会话；无可用会话时在池内创建一条新 QUIC 会话。
-fn acquireSession(self: anytype, ip4: u32, node: *proxy_types.UpstreamNode, ca_opt: ?[]const u8, now_ns: u64) ?*Session {
+fn acquireSession(self: anytype, family: h3_up.AddrFamily, ip4: u32, ip6: [16]u8, node: *proxy_types.UpstreamNode, ca_opt: ?[]const u8, now_ns: u64) ?*Session {
     for (self.h3_sessions) |maybe| {
         const s = maybe orelse continue;
         if (s.isClosed()) continue;
         if (s.activeCount() >= max_streams_per_session) continue;
-        if (!s.matches(ip4, node.port, node.host)) continue;
+        if (!s.matchesTarget(family, ip4, ip6, node.port, node.host)) continue;
         return s;
     }
     var free_idx: ?usize = null;
@@ -241,16 +253,18 @@ fn acquireSession(self: anytype, ip4: u32, node: *proxy_types.UpstreamNode, ca_o
     }
     const idx = free_idx orelse return null;
     const cfg = self.server_ctx.proxy;
-    const s = Session.initWithTicket(
+    const s = Session.initWithTarget(
         self.allocator,
+        family,
         ip4,
+        ip6,
         node.port,
         node.host,
         cfg.upstream_verify_tls,
         ca_opt,
         upstream_tls.clientAuthFrom(cfg.upstream_client_creds),
         now_ns,
-        lookupTicket(self, ip4, node.port, node.host),
+        lookupTicket(self, family, ip4, ip6, node.port, node.host),
     ) catch |err| {
         std.log.warn("Proxy(H3-up): 创建 QUIC 会话失败: {s}", .{@errorName(err)});
         return null;
@@ -274,10 +288,13 @@ pub fn start(
     _ = Net;
     if (self.h3_up_count >= self.h3_up_tasks.len) return false;
     const ip4 = node.resolved_ip.load(.acquire);
-    if (ip4 == 0) {
-        std.log.warn("Proxy(H3-up): 上游 {s}:{d} 无 IPv4 解析结果", .{ node.host, node.port });
+    const ip6 = node.resolved_ip6;
+    const has_v6 = node.has_ipv6.load(.acquire);
+    if (ip4 == 0 and !has_v6) {
+        std.log.warn("Proxy(H3-up): 上游 {s}:{d} 无 IP 解析结果", .{ node.host, node.port });
         return false;
     }
+    const family: h3_up.AddrFamily = if (ip4 != 0 or !has_v6) .ipv4 else .ipv6;
     var parsed = parseRequest(self.allocator, h1_request) catch |err| {
         std.log.warn("Proxy(H3-up): 解析 H1 请求失败: {s}", .{@errorName(err)});
         return false;
@@ -291,7 +308,7 @@ pub fn start(
     const authority = if (parsed.authority.len > 0) parsed.authority else node.host;
     const is_ws = parsed.ws;
     const now_ns = time_util.monotonicNowNs();
-    const session = acquireSession(self, ip4, node, ca_opt, now_ns) orelse return false;
+    const session = acquireSession(self, family, ip4, ip6, node, ca_opt, now_ns) orelse return false;
     const exchange = session.submit(.{
         .method = if (is_ws) "CONNECT" else parsed.method,
         .path = parsed.path,
@@ -849,7 +866,7 @@ fn serviceSessions(self: anytype, now_ns: u64) void {
         const s = self.h3_sessions[i] orelse continue;
         s.service(now_ns);
         if (s.pollTicket()) |ticket| {
-            storeTicket(self, s.remote_ip4, s.remote_port, s.server_name, ticket);
+            storeTicket(self, s.remote_family, s.remote_ip4, s.remote_ip6, s.remote_port, s.server_name, ticket);
         }
         const idle_expired = if (s.activeCount() == 0) blk: {
             const since = s.idleSince() orelse break :blk false;
@@ -871,19 +888,19 @@ test "h3 upstream: worker ticket cache matches ip/port/host and evicts oldest" {
     var fake = Fake{};
     var ticket = SessionTicket{ .identity_len = 3, .lifetime_sec = 3600 };
     ticket.identity[0..3].* = .{ 'a', 'b', 'c' };
-    storeTicket(&fake, 0x7f000001, 443, "a.test", ticket);
-    try testing.expect(lookupTicket(&fake, 0x7f000001, 443, "a.test") != null);
-    try testing.expect(lookupTicket(&fake, 0x7f000001, 443, "b.test") == null);
-    try testing.expect(lookupTicket(&fake, 0x7f000002, 443, "a.test") == null);
-    try testing.expect(lookupTicket(&fake, 0x7f000001, 8443, "a.test") == null);
+    storeTicket(&fake, .ipv4, 0x7f000001, [_]u8{0} ** 16, 443, "a.test", ticket);
+    try testing.expect(lookupTicket(&fake, .ipv4, 0x7f000001, [_]u8{0} ** 16, 443, "a.test") != null);
+    try testing.expect(lookupTicket(&fake, .ipv4, 0x7f000001, [_]u8{0} ** 16, 443, "b.test") == null);
+    try testing.expect(lookupTicket(&fake, .ipv4, 0x7f000002, [_]u8{0} ** 16, 443, "a.test") == null);
+    try testing.expect(lookupTicket(&fake, .ipv4, 0x7f000001, [_]u8{0} ** 16, 8443, "a.test") == null);
 
     var i: usize = 0;
     while (i < ticket_capacity) : (i += 1) {
         var hbuf: [32]u8 = undefined;
         const host = try std.fmt.bufPrint(&hbuf, "h{d}.test", .{i});
-        storeTicket(&fake, 0x7f000001, @intCast(1000 + i), host, ticket);
+        storeTicket(&fake, .ipv4, 0x7f000001, [_]u8{0} ** 16, @intCast(1000 + i), host, ticket);
     }
     // 超过容量后覆盖最旧条目。
-    storeTicket(&fake, 0x7f000001, 9999, "overflow.test", ticket);
-    try testing.expect(lookupTicket(&fake, 0x7f000001, 9999, "overflow.test") != null);
+    storeTicket(&fake, .ipv4, 0x7f000001, [_]u8{0} ** 16, 9999, "overflow.test", ticket);
+    try testing.expect(lookupTicket(&fake, .ipv4, 0x7f000001, [_]u8{0} ** 16, 9999, "overflow.test") != null);
 }
