@@ -6,6 +6,7 @@ const http_types = @import("../core/http_types.zig");
 const router_gen = @import("../router/router_gen.zig");
 const static_mod = @import("static.zig");
 const static_meta = @import("static_meta.zig");
+const range_response = @import("range_response.zig");
 const redirects_mod = @import("redirects.zig");
 const response_headers_mod = @import("response_headers.zig");
 const rewrites_mod = @import("rewrites.zig");
@@ -244,6 +245,39 @@ test "static_conn: unified H2/H3 path honours 304 and method semantics" {
     router_gen.dispatchUnifiedFor(sc, &req, &res204);
     try std.testing.expectEqual(@as(u16, 204), res204.status);
     try std.testing.expect(hasHeader(res204.headers, "allow"));
+}
+
+test "static_conn: unified path supports multi-range static responses" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "multi.txt", .data = "0123456789" });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.setStaticRoot(root);
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    const entries = [_]http_types.HeaderEntry{.{ .name = "range", .value = "bytes=0-1,4-5" }};
+    const req = http_types.HttpRequest{
+        .method = .GET,
+        .uri = "/multi.txt",
+        .version = .http2,
+        .headers = .{ .entries = &entries },
+    };
+    var res = http_types.HttpResponse{};
+    router_gen.dispatchUnifiedFor(sc, &req, &res);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    range_response.applyAlloc(arena.allocator(), &req, &res);
+    try std.testing.expectEqual(@as(u16, 206), res.status);
+    try std.testing.expect(std.mem.startsWith(u8, res.body, "--zlinkrange\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "Content-Range: bytes 0-1/10\r\n\r\n01\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "Content-Range: bytes 4-5/10\r\n\r\n45\r\n") != null);
 }
 
 fn hasHeader(entries: []const http_types.HeaderEntry, name: []const u8) bool {
