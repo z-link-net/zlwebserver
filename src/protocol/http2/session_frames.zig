@@ -319,6 +319,7 @@ fn parsePreloadPath(value: []const u8, out: []u8) ?[]const u8 {
 }
 
 const max_pushes_per_response: usize = 2;
+const max_push_body_bytes: usize = 1 << 16;
 
 /// 在关联流上写出 PUSH_PROMISE 并预开推送流槽位；返回已分配推送流 ID 列表。
 fn queuePushPromises(
@@ -386,7 +387,8 @@ fn sendPushedResponses(ctx: *ctx_mod.RequestContext, ids: []const u32) void {
         };
         var res = http_types.HttpResponse{};
         router_gen.dispatchUnifiedFor(ctx.server_ctx, &req, &res);
-        if (res.defer_response) {
+        if (res.defer_response or res.status != 200 or res.body.len > max_push_body_bytes) {
+            // 与 H3 推送一致：仅推 200 且正文 ≤64 KiB 的资源，不推延迟/超限响应。
             resp.writeRstStream(ctx, sid, c.ERR_CANCEL);
             stream.releaseStream(ctx, slot);
             continue;
