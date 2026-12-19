@@ -5,8 +5,8 @@
 //   - `bytes=a-b,c-d` 多段（≤8 段）→ multipart/byteranges 206；
 //   - 206 携带 Content-Range（单段）或 multipart Content-Type（多段）；
 //   - 越界 416 携带 `Content-Range: bytes */<size>`；不修改 304/204/3xx/错误响应。
-// 带 allocator 的入口把 multipart 正文放入请求 arena，避免线程本地缓冲跨连接复用；
-// 无 allocator 的旧入口使用 64 KiB 线程本地缓冲（超限回落 200）。
+// 带 allocator 的入口把 multipart 正文放入请求 arena（H1/H2/H3 路径统一使用），
+// 避免线程本地缓冲跨连接复用；无 allocator 的旧入口仍使用 64 KiB 线程本地缓冲（超限回落 200）。
 // ============================================================================
 const std = @import("std");
 const http_types = @import("../core/http_types.zig");
@@ -115,7 +115,7 @@ fn applyRangeValueInner(
 }
 
 /// 多段 Range（`bytes=a-b,c-d`）：命中返回 true 并改写 resp；超过 8 段、
-/// 语法非法或 multipart 正文超过 64 KiB 时返回 false（调用方回落 200）。
+/// 语法非法或超过正文上限（无 allocator 时 64 KiB，否则 1 MiB）时返回 false（调用方回落 200）。
 fn digits(n: usize) usize {
     var v = n;
     var d: usize = 1;

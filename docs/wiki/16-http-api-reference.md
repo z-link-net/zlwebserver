@@ -109,7 +109,7 @@ Connection: keep-alive | close
 - MIME 覆盖 `.html/.htm/.css/.js/.mjs/.json/.map/.xml/.txt/.svg/.png/.jpg/.jpeg/.gif/.webp/.ico/.woff/.woff2/.ttf/.wasm/.pdf/.mp4` 等，未知回落 `application/octet-stream`。
 - **条件请求 / Range**（三协议一致）：`If-None-Match` 优先，其次 `If-Modified-Since` → **304**；单段 `Range: bytes=` → **206**（带 `Content-Range`）或 **416**（`Content-Range: bytes */<size>`，空体）。覆盖静态资源、H2/H3 内置/动态路由与 H1 内置 `/`、`/api/status`、`/echo`、`/api/trailers`；代理路径把 `Range` 原样转发上游并透传 206，不对流式代理响应二次切片。
 - **压缩**：按 `Accept-Encoding` 优先发送已有预压缩 sidecar（`.gz/.br/.zst`）；`static_runtime_compress=true` 时 sidecar 未命中可现场编码 br/zstd/gzip（同时接受多种时优先 br→zstd→gzip，大小区间/MIME 白名单、跳过 Range、每线程 4 槽 LRU 缓存按编码分别缓存）；br/zstd 依赖运行期动态库，缺失时自动跳过；`Content-Length` 与 `ETag` 按所选表示计算。H2/H3 下游代理的 200 定长可压缩响应按同一压缩引擎在响应体收齐后压缩并改写响应头；H1 透明字节桥不压缩。
-- **方法语义**：静态命中时非 GET/HEAD → **405** + `Allow`；`OPTIONS`（含 `OPTIONS *`）→ `Allow`（静态 OPTIONS 为 204）。
+- **方法语义**：静态命中时非 GET/HEAD → **405** + `Allow`；`OPTIONS`（含 `OPTIONS *`）→ `Allow`（静态 OPTIONS 为 204）。内置路由同样按方法分派：`/`、`/echo` 允许 GET/HEAD/POST/OPTIONS（保留既有 POST `/` 兼容），`/api/status`、`/api/trailers` 允许 GET/HEAD/OPTIONS；非法方法 → **405** + `Allow`，`OPTIONS` → **204** + `Allow`。
 - 静态根下文件不存在 → 404；静态根为空或路径畸形时走旧式 404 模板（带 Alt-Svc）。
 
 ### 3.5.1 404 形态
@@ -164,7 +164,7 @@ H1 拒绝响应一律 `Connection: close`；H2/H3 为帧内状态码（403 `forb
 | 请求体定界 | `Content-Length` 与精确 `chunked` | 非 chunked/重复 TE → **411**；TE+CL 并存 → 400 |
 | 头折行 | 禁止（obs-fold） | 400 |
 | 多 `Content-Length` 不一致 | 禁止 | 400 |
-| 方法 | 精确路由/动态路由按 path 路由；静态资源实现 405/OPTIONS 语义 | `HEAD` 三协议只回头部（保留 `Content-Length`）；`CONNECT` 无隧道（authority-form 400） |
+| 方法 | 内置精确路由与静态资源均实现 405/`Allow`/OPTIONS 语义（`/`、`/echo` 保留 POST 兼容）；动态路由按 path 路由 | `HEAD` 三协议只回头部（保留 `Content-Length`）；`CONNECT` 无隧道（authority-form 400） |
 | 版本 | 不校验请求行版本 | 响应恒 `HTTP/1.1` |
 | Keep-Alive | `Connection: close` 关闭（大小写不敏感） | `keepalive.max_requests` 达上限后关闭 |
 | Pipelining | 顺序处理 | 无并行 |

@@ -76,8 +76,14 @@ pub fn setAltSvcPort(port: u16) void {
     setAltSvcPortFor(&server_context.global, port);
 }
 
+const allow_root = "GET, HEAD, POST, OPTIONS";
+const allow_status = "GET, HEAD, OPTIONS";
+const allow_echo = "GET, HEAD, POST, OPTIONS";
+const allow_trailers = "GET, HEAD, OPTIONS";
+
 /// 根路径 "/" 的处理器，返回 200 OK 并注入 Alt-Svc 头部
 fn indexHandler(ctx: *ctx_mod.RequestContext) void {
+    if (writeH1BuiltinMethod(ctx, allow_root, true)) return;
     if (ctx.range.len > 0) {
         const alt = ctx.server_ctx.alt_svc.h3Value();
         var hdrs: [1]http_types.HeaderEntry = undefined;
@@ -97,6 +103,7 @@ fn indexHandler(ctx: *ctx_mod.RequestContext) void {
 
 /// "/api/status" 的健康检查处理器并注入 Alt-Svc 头部
 fn statusHandler(ctx: *ctx_mod.RequestContext) void {
+    if (writeH1BuiltinMethod(ctx, allow_status, false)) return;
     if (ctx.range.len > 0) {
         const alt = ctx.server_ctx.alt_svc.h3Value();
         var hdrs: [1]http_types.HeaderEntry = undefined;
@@ -116,6 +123,7 @@ fn statusHandler(ctx: *ctx_mod.RequestContext) void {
 
 /// "/echo" 的回显处理器，保持与 HTTP/2、HTTP/3 统一语义
 fn echoHandler(ctx: *ctx_mod.RequestContext) void {
+    if (writeH1BuiltinMethod(ctx, allow_echo, true)) return;
     const body_str = if (ctx.body.len > 0) ctx.body else "echo";
     if (ctx.range.len > 0) {
         const hdrs = [_]http_types.HeaderEntry{.{ .name = "Content-Type", .value = "text/plain" }};
@@ -158,6 +166,7 @@ const demo_trailer_headers = [_]http_types.HeaderEntry{
 
 /// "/api/trailers"：演示业务响应 trailers 的生产路径（H1 走 chunked 尾块）。
 fn trailersHandler(ctx: *ctx_mod.RequestContext) void {
+    if (writeH1BuiltinMethod(ctx, allow_trailers, false)) return;
     var res = http_types.HttpResponse{
         .status = 200,
         .headers = &demo_trailer_headers,
@@ -493,18 +502,22 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
     const h = std.hash.Wyhash.hash(0, p);
     switch (h) {
         std.hash.Wyhash.hash(0, "/") => {
+            if (guardBuiltinMethod(req, resp, allow_root, true)) return;
             resp.status = 200;
             resp.body = "Hello Final";
         },
         std.hash.Wyhash.hash(0, "/api/status") => {
+            if (guardBuiltinMethod(req, resp, allow_status, false)) return;
             resp.status = 200;
             resp.body = "UP-AND-OK";
         },
         std.hash.Wyhash.hash(0, "/echo") => {
+            if (guardBuiltinMethod(req, resp, allow_echo, true)) return;
             resp.status = 200;
             resp.body = if (req.body.len > 0) req.body else "echo";
         },
         std.hash.Wyhash.hash(0, "/api/trailers") => {
+            if (guardBuiltinMethod(req, resp, allow_trailers, false)) return;
             resp.status = 200;
             resp.body = "trailers-ok";
             resp.headers = &demo_trailer_headers;
@@ -731,13 +744,65 @@ fn fillStaticHeaders(
 
 /// OPTIONS / 405 的 Allow 头。
 fn fillAllowHeaders(resp: *http_types.HttpResponse, include_content_type: bool) void {
-    g_static_hdr_entries[0] = .{ .name = "allow", .value = static_mod.allow_methods };
+    fillAllowHeadersValue(resp, static_mod.allow_methods, include_content_type);
+}
+
+fn fillAllowHeadersValue(resp: *http_types.HttpResponse, allow: []const u8, include_content_type: bool) void {
+    g_static_hdr_entries[0] = .{ .name = "allow", .value = allow };
     if (include_content_type) {
         g_static_hdr_entries[1] = .{ .name = "content-type", .value = "text/plain" };
         resp.headers = g_static_hdr_entries[0..2];
     } else {
         resp.headers = g_static_hdr_entries[0..1];
     }
+}
+
+/// 内置路由方法守卫：返回 true 表示已写出 OPTIONS/405 响应。
+fn guardBuiltinMethod(
+    req: *const http_types.HttpRequest,
+    resp: *http_types.HttpResponse,
+    allow: []const u8,
+    allow_post: bool,
+) bool {
+    switch (req.method) {
+        .OPTIONS => {
+            resp.status = 204;
+            resp.body = "";
+            resp.headers = &.{};
+            fillAllowHeadersValue(resp, allow, false);
+            return true;
+        },
+        .GET, .HEAD => return false,
+        .POST => {
+            if (allow_post) return false;
+        },
+        else => {},
+    }
+    resp.status = 405;
+    resp.body = "Method Not Allowed";
+    fillAllowHeadersValue(resp, allow, true);
+    return true;
+}
+
+/// H1 内置路由方法守卫：返回 true 表示已写出 OPTIONS/405 响应。
+fn writeH1BuiltinMethod(ctx: *ctx_mod.RequestContext, allow: []const u8, allow_post: bool) bool {
+    const method = if (ctx.method.len == 0) "GET" else ctx.method;
+    if (std.mem.eql(u8, method, "OPTIONS")) {
+        const hdrs = [_]http_types.HeaderEntry{.{ .name = "Allow", .value = allow }};
+        var res = http_types.HttpResponse{ .status = 204, .headers = &hdrs };
+        if (!h1_response.write(ctx, &res)) writeServerError(ctx);
+        return true;
+    }
+    const allowed = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD") or
+        (allow_post and std.mem.eql(u8, method, "POST"));
+    if (allowed) return false;
+    const hdrs = [_]http_types.HeaderEntry{
+        .{ .name = "Allow", .value = allow },
+        .{ .name = "Content-Type", .value = "text/plain" },
+    };
+    var res = http_types.HttpResponse{ .status = 405, .headers = &hdrs, .body = "Method Not Allowed" };
+    if (!h1_response.write(ctx, &res)) writeServerError(ctx);
+    return true;
 }
 
 test "router_gen: dispatchUnified routes correctly" {
@@ -767,6 +832,81 @@ test "router_gen: dispatchUnified routes correctly" {
     req.body = "";
     dispatchUnified(&req, &resp);
     try std.testing.expectEqual(@as(u16, 404), resp.status);
+}
+
+test "router_gen: built-in route method semantics across H1 and unified paths" {
+    var req = http_types.HttpRequest{ .method = .POST, .uri = "/", .version = .http2 };
+    var resp = http_types.HttpResponse{};
+    dispatchUnifiedFor(&server_context.global, &req, &resp);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("Hello Final", resp.body);
+
+    req.method = .PUT;
+    resp = .{};
+    dispatchUnifiedFor(&server_context.global, &req, &resp);
+    try std.testing.expectEqual(@as(u16, 405), resp.status);
+    try std.testing.expectEqualStrings("allow", resp.headers[0].name);
+    try std.testing.expectEqualStrings(allow_root, resp.headers[0].value);
+
+    req.uri = "/api/status";
+    req.method = .POST;
+    resp = .{};
+    dispatchUnifiedFor(&server_context.global, &req, &resp);
+    try std.testing.expectEqual(@as(u16, 405), resp.status);
+    try std.testing.expectEqualStrings(allow_status, resp.headers[0].value);
+
+    req.method = .OPTIONS;
+    resp = .{};
+    dispatchUnifiedFor(&server_context.global, &req, &resp);
+    try std.testing.expectEqual(@as(u16, 204), resp.status);
+    try std.testing.expectEqualStrings(allow_status, resp.headers[0].value);
+
+    req.uri = "/echo";
+    req.method = .POST;
+    req.body = "echo-body";
+    resp = .{};
+    dispatchUnifiedFor(&server_context.global, &req, &resp);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("echo-body", resp.body);
+
+    req.method = .OPTIONS;
+    resp = .{};
+    dispatchUnifiedFor(&server_context.global, &req, &resp);
+    try std.testing.expectEqual(@as(u16, 204), resp.status);
+    try std.testing.expectEqualStrings(allow_echo, resp.headers[0].value);
+
+    req.uri = "/api/trailers";
+    req.method = .DELETE;
+    resp = .{};
+    dispatchUnifiedFor(&server_context.global, &req, &resp);
+    try std.testing.expectEqual(@as(u16, 405), resp.status);
+    try std.testing.expectEqualStrings(allow_trailers, resp.headers[0].value);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rx: [64]u8 = undefined;
+    var tx: [512]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{ .id = 9, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..] };
+    defer ctx.deinit();
+
+    ctx.path = "/";
+    ctx.method = "POST";
+    matchRouteByPath(ctx.path)(&ctx);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "Hello Final") != null);
+
+    ctx.resetForNextRequest();
+    ctx.path = "/api/status";
+    ctx.method = "PUT";
+    matchRouteByPath(ctx.path)(&ctx);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "405 Method Not Allowed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "Allow: GET, HEAD, OPTIONS") != null);
+
+    ctx.resetForNextRequest();
+    ctx.path = "/echo";
+    ctx.method = "OPTIONS";
+    matchRouteByPath(ctx.path)(&ctx);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "204 No Content") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "Allow: GET, HEAD, POST, OPTIONS") != null);
 }
 
 test "router_gen: P4 分发顺序红线：精确路由 > [proxy] 前缀 > 静态/404" {

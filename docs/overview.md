@@ -105,9 +105,9 @@ node = "127.0.0.1:9000"
 ## 6. 已知限制
 
 - 反向代理默认关闭；H1/H2/H3 下游均支持回源 H1、TLS H1、TLS H2（`h2://`/`grpcs://`）、明文 H2（`h2c://`/`grpc://`）与 `h3://` QUIC 上游（`h3://` 仅 IPv4，worker 内按节点复用 QUIC 会话；H2 与 H3 下游 → H2/H2C/TLS H2 上游均支持会话池与建连合并；H1/TLS H1 上游与 H1 下游非 `h3://` 回源仍为每请求/每流一条连接）；H2/H3 下游代理支持小定长可压缩响应压缩；单段 Range 覆盖静态与 H2/H3 内置/动态及 H1 内置路由；H2/H3 大静态文件以 mmap + `body_stable` 分片流式发送。
-- HTTP/3 下游 0-RTT 已在 native QUIC 服务端贯通（`[tls].enable_0rtt`，单次票据防重放；`h3://` 上游客户端与 hybrid/ngtcp2 未接）；H2/H3 服务端推送由响应 `Link: rel=preload` 触发，H2 依赖树优先级调度与 H3 RFC 9218 `PRIORITY_UPDATE` 已接线（限制见 [15-限制与路线图](wiki/15-limitations-roadmap.md)）。
+- HTTP/3 下游 0-RTT 已在 native 与 hybrid/ngtcp2 服务端贯通（`[tls].enable_0rtt`，单次票据防重放；`h3://` 上游客户端 0-RTT 仍为 native）；H2/H3 服务端推送由响应 `Link: rel=preload` 触发，H2 依赖树优先级调度与 H3 RFC 9218 `PRIORITY_UPDATE` 已接线，hybrid/ngtcp2 服务端已对齐 0-RTT/推送/优先级/WebSocket 隧道（限制见 [15-限制与路线图](wiki/15-limitations-roadmap.md)）。
 - 未内置鉴权 / 访问控制层。
-- WebSocket：H1 `Upgrade: websocket`、H2 RFC 8441 扩展 CONNECT 与 H3 RFC 9220 扩展 CONNECT 均可经代理隧道双向透传，回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（H3 下游隧道仅 native QUIC 引擎；`h3://` 隧道复用 worker 级 QUIC 会话池）；本地回环链式验证通过，端到端 `wscat`/双机验证仍归联调。
+- WebSocket：H1 `Upgrade: websocket`、H2 RFC 8441 扩展 CONNECT 与 H3 RFC 9220 扩展 CONNECT 均可经代理隧道双向透传，回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（H3 下游隧道 native 与 hybrid/ngtcp2 服务端均已实现，hybrid 以单测/混合构建验证；`h3://` 隧道复用 worker 级 QUIC 会话池）；本地回环链式验证通过，端到端 `wscat`/双机 H3 专项验证仍归联调。
 - gRPC：H2 下游 → H2C/TLS H2 上游已打通（请求/响应 trailers 透传，回源连接复用已支持）；其余形态与双机验证归联调。
 - `radix_router` 已接入 `[[routes]]` 动态路由；过滤插件与 `task_pool` 仍为未接线脚手架。
 - 内置 TLS 证书为 `TEST-ONLY-INSECURE`，生产必须替换。

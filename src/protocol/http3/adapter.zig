@@ -96,7 +96,6 @@ pub const Http3Adapter = struct {
             @ptrCast(@alignCast(p))
         else
             &server_context.global;
-        _ = allocator;
 
         // 1. 协议适配：将 HTTP/3 二进制帧请求映射为统一协议无关的 HttpRequest
         const method = http_types.Method.parse(h3_req.method) orelse .GET;
@@ -181,7 +180,8 @@ pub const Http3Adapter = struct {
             .body = &.{},
         };
         router_gen.dispatchUnifiedFor(server_ctx, &unified_req, &unified_resp);
-        range_response.apply(&unified_req, &unified_resp);
+        // 多段 Range 的 multipart 正文分配到引擎提供的请求级 allocator（响应编码后回收）。
+        range_response.applyAlloc(allocator, &unified_req, &unified_resp);
         if (unified_resp.defer_response) {
             h3_resp.deferred = true;
             h3_resp.tunnel = unified_resp.tunnel;
@@ -461,4 +461,31 @@ test "adapter: Http3Adapter per-IP guard rate limits 2nd request from same peer 
     try Http3Adapter.dispatch(null, &h3_req, &r2, std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 429), r2.status); // 令牌耗尽 → 帧内 429
     try std.testing.expectEqualStrings("rate limited", r2.body);
+}
+
+test "adapter: Http3Adapter multi-range above 64 KiB uses request allocator" {
+    const allocator = std.testing.allocator;
+    const body = try allocator.alloc(u8, 80 * 1024);
+    defer allocator.free(body);
+    for (body, 0..) |*b, i| b.* = @intCast('a' + (i % 26));
+
+    var h3_req = http3_server.Request{
+        .method = "POST",
+        .path = "/echo",
+        .body = body,
+    };
+    defer h3_req.deinit(allocator);
+    try h3_req.headers.append(allocator, .{ .name = "range", .value = "bytes=0-39999,40000-79999" });
+
+    var resp_arena = std.heap.ArenaAllocator.init(allocator);
+    defer resp_arena.deinit();
+    var h3_resp = http3_server.Response{};
+    try Http3Adapter.dispatch(null, &h3_req, &h3_resp, resp_arena.allocator());
+
+    try std.testing.expectEqual(@as(u16, 206), h3_resp.status);
+    try std.testing.expect(h3_resp.body.len > 64 * 1024);
+    try std.testing.expect(std.mem.startsWith(u8, h3_resp.body, "--zlinkrange\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, h3_resp.body, "Content-Range: bytes 0-39999/81920\r\n\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h3_resp.body, "Content-Range: bytes 40000-79999/81920\r\n\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, h3_resp.body, "--zlinkrange--\r\n"));
 }
