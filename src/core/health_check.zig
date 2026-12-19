@@ -85,7 +85,15 @@ pub fn HealthChecker(comptime Net: type) type {
 
         /// 对单个节点执行握手探测（支持 TCP/UDP/UDS 与 `h3://` QUIC，并定期刷新 DNS 域名解析缓存）
         fn check(self: *Self, node: *proxy.UpstreamNode) bool {
-            if (node.proto == .h3) return self.checkH3(node);
+            if (node.proto == .h3) {
+                // h3 上游仅支持 IPv4；域名节点在探活线程内周期性刷新解析结果。
+                if (!isIpLiteral(node.host)) {
+                    if (proxy.resolveDnsIpv4(node.host, node.port)) |new_ip| {
+                        node.resolved_ip.store(new_ip, .release);
+                    }
+                }
+                return self.checkH3(node);
+            }
             // 定期异步刷新 DNS 域名缓存（Dynamic TTL Refresh，支持 IPv4 与 IPv6）
             if (node.proto == .tcp or node.proto == .udp) {
                 if (node.isIpv6()) {
@@ -150,6 +158,11 @@ pub fn HealthChecker(comptime Net: type) type {
             return ok;
         }
     };
+}
+
+fn isIpLiteral(host: []const u8) bool {
+    if (proxy.parseIpv4(host) != null) return true;
+    return std.mem.indexOfScalar(u8, host, ':') != null;
 }
 
 const MockCheckNet = struct {
@@ -234,4 +247,10 @@ test "health_check: requestStop is observable" {
     try std.testing.expect(!stopRequested());
     requestStop();
     try std.testing.expect(stopRequested());
+}
+
+test "health_check: h3 numeric host skips DNS refresh path" {
+    try std.testing.expect(isIpLiteral("127.0.0.1"));
+    try std.testing.expect(isIpLiteral("2001:db8::1"));
+    try std.testing.expect(!isIpLiteral("upstream.test"));
 }
