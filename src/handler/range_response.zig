@@ -19,6 +19,8 @@ threadlocal var g_cl: [24]u8 = undefined;
 threadlocal var g_body: [1 << 16]u8 = undefined;
 
 const max_multi_ranges: usize = 8;
+/// multipart 正文上限（有 allocator 时也施加同样上限，防大文件多段放大）。
+const max_multi_body_bytes: usize = 1 << 20;
 const multi_boundary = "zlinkrange";
 
 fn isControlled(name: []const u8) bool {
@@ -212,6 +214,7 @@ fn applyMultiRange(
             (r.end_exclusive - r.start) + 2;
     }
     total += 4 + multi_boundary.len + 4;
+    if (total > max_multi_body_bytes) return false;
     var body_buf: []u8 = undefined;
     if (alloc) |a| {
         body_buf = a.alloc(u8, total) catch return false;
