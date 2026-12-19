@@ -192,8 +192,11 @@ fn isHopHeader(name: []const u8, tokens: *const ConnTokens) bool {
     for (standard) |hop| {
         if (std.ascii.eqlIgnoreCase(name, hop)) return true;
     }
-    // Connection 里点名的逐跳头，但保留 Upgrade（WebSocket 透传）与分帧相关头。
-    if (std.ascii.eqlIgnoreCase(name, "connection") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return false;
+    // Connection 里点名的逐跳头，但保留 Upgrade（WebSocket 透传）与分帧/路由关键头。
+    if (std.ascii.eqlIgnoreCase(name, "connection") or
+        std.ascii.eqlIgnoreCase(name, "transfer-encoding") or
+        std.ascii.eqlIgnoreCase(name, "content-length") or
+        std.ascii.eqlIgnoreCase(name, "host")) return false;
     // WebSocket：保留 Upgrade 头与其 Connection 令牌。
     if (std.ascii.eqlIgnoreCase(name, "upgrade")) return false;
     return tokens.contains(name);

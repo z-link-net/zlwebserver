@@ -217,13 +217,17 @@ fn parseRequest(allocator: std.mem.Allocator, data: []const u8) !ParsedRequest {
             const line_end = std.mem.indexOfPos(u8, data, p, "\r\n") orelse break;
             const size_line = data[p..line_end];
             const semi = std.mem.indexOfScalar(u8, size_line, ';');
-            const hex = if (semi) |s| size_line[0..s] else size_line;
-            const chunk_len = std.fmt.parseUnsigned(usize, trimAscii(hex), 16) catch break;
+            const hex = trimAscii(if (semi) |s| size_line[0..s] else size_line);
+            if (hex.len == 0 or hex.len > 16) return error.InvalidRequest;
+            const chunk_len = std.fmt.parseUnsigned(usize, hex, 16) catch return error.InvalidRequest;
             p = line_end + 2;
             if (chunk_len == 0) break;
-            if (p + chunk_len + 2 > data.len) break;
-            try parsed.body_owned.appendSlice(allocator, data[p .. p + chunk_len]);
-            p += chunk_len + 2;
+            if (p > data.len or chunk_len > data.len - p) return error.InvalidRequest;
+            const chunk_end = p + chunk_len;
+            if (data.len - chunk_end < 2) return error.InvalidRequest;
+            if (data[chunk_end] != '\r' or data[chunk_end + 1] != '\n') return error.InvalidRequest;
+            try parsed.body_owned.appendSlice(allocator, data[p..chunk_end]);
+            p = chunk_end + 2;
         }
         parsed.body = parsed.body_owned.items;
     } else if (content_length) |cl| {
@@ -449,12 +453,30 @@ fn taskConsume(task: *Task, n: usize) void {
     task.out_off = 0;
 }
 
+fn validResponseHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or switch (ch) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn validResponseHeaderValue(value: []const u8) bool {
+    for (value) |ch| {
+        if (ch == 0x7f) return false;
+        if (ch < 0x20 and ch != '\t') return false;
+    }
+    return true;
+}
+
 fn appendResponseHeader(task: *Task, name: []const u8, value: []const u8) !void {
     if (name.len == 0 or name[0] == ':') return;
     if (isDroppedResponseHeader(name)) return;
-    for (value) |ch| {
-        if (ch == 0 or ch == '\r' or ch == '\n') return;
-    }
+    if (!validResponseHeaderName(name) or !validResponseHeaderValue(value)) return;
     try task.out.appendSlice(task.allocator, name);
     try task.out.appendSlice(task.allocator, ": ");
     try task.out.appendSlice(task.allocator, value);

@@ -473,9 +473,17 @@ pub fn dispatchUnified(req: *const http_types.HttpRequest, resp: *http_types.Htt
 }
 
 pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const http_types.HttpRequest, resp: *http_types.HttpResponse) void {
+    const p = req.path();
     // RFC 9220 扩展 CONNECT(websocket)：隧道请求不按内置路由/静态回退处理，
-    // 直接交给 H3 流级代理建连（与 H2 扩展 CONNECT 语义一致）。
+    // 必须与普通代理使用同一启用/前缀/站点授权谓词。
     if (req.version == .http3 and req.ws) {
+        const proxy_ok = proxy_mod.isEnabledFor(server_ctx) and
+            (sites_mod.proxyMatchFor(server_ctx, req.host() orelse "", p) or proxy_mod.routeMatchFor(server_ctx, p));
+        if (!proxy_ok) {
+            resp.status = 403;
+            resp.body = "websocket proxy not allowed";
+            return;
+        }
         if (h3_proxy_hook.active()) |host| {
             if (host.enqueue(host.worker, .{
                 .conn_cid = req.h3_conn_cid,
@@ -498,7 +506,6 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
         resp.body = "Bad Gateway";
         return;
     }
-    const p = req.path();
     const h = std.hash.Wyhash.hash(0, p);
     switch (h) {
         std.hash.Wyhash.hash(0, "/") => {

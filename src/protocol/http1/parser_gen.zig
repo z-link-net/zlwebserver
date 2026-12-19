@@ -179,6 +179,43 @@ fn isTchar(c: u8) bool {
     };
 }
 
+/// 头字段值：拒绝 NUL/CR/LF 及除 HTAB 外的控制字符，防止裸 LF/CR 解析差分走私。
+fn validHeaderValue(value: []const u8) bool {
+    for (value) |c| {
+        if (c == 0x7f) return false;
+        if (c < 0x20 and c != '\t') return false;
+    }
+    return true;
+}
+
+/// 请求行必须严格为 `METHOD SP request-target SP HTTP/1.x`，禁止裸控制字符
+/// 与多余 token（版本区不再被静默忽略）。
+fn validateRequestLine(line: []const u8, method: []const u8, path: []const u8) bool {
+    for (line) |c| {
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return false;
+    const after1 = sp1 + 1;
+    const sp2 = std.mem.indexOfScalarPos(u8, line, after1, ' ') orelse return false;
+    if (std.mem.indexOfScalarPos(u8, line, sp2 + 1, ' ') != null) return false;
+    if (!std.mem.eql(u8, line[0..sp1], method)) return false;
+    if (!std.mem.eql(u8, line[after1..sp2], path)) return false;
+    const version = line[sp2 + 1 ..];
+    return std.mem.eql(u8, version, "HTTP/1.1") or std.mem.eql(u8, version, "HTTP/1.0");
+}
+
+/// RFC 9110 §7.6.1：Connection 点名的字段不得包含消息定界/路由关键头。
+fn hasForbiddenConnectionToken(value: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, value, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t");
+        if (std.ascii.eqlIgnoreCase(tok, "content-length") or
+            std.ascii.eqlIgnoreCase(tok, "transfer-encoding") or
+            std.ascii.eqlIgnoreCase(tok, "host")) return true;
+    }
+    return false;
+}
+
 /// 设置精确的请求边界。不支持的传输编码会被拒绝，
 /// 而不是让其编码字节被解释为另一个请求。
 fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end: usize) !bool {
@@ -199,7 +236,8 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
     var connection_upgrade = false;
     var http2_settings_seen = false;
     var lines = std.mem.splitSequence(u8, data[0..header_end], "\r\n");
-    _ = lines.next(); // request line
+    const request_line = lines.next() orelse return error.InvalidRequest;
+    if (!validateRequestLine(request_line, ctx.method, ctx.path)) return error.InvalidRequest;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         // 过时的折叠字段可能向中间层隐藏分帧头部。
@@ -211,6 +249,7 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
             if (!isTchar(c)) return error.InvalidRequest;
         }
         const value = line[colon + 1 ..];
+        if (!validHeaderValue(value)) return error.InvalidRequest;
         if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
             if (has_transfer_encoding or !isChunkedToken(value)) return error.UnsupportedTransferEncoding;
             has_transfer_encoding = true;
@@ -242,6 +281,7 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
         } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
             if (hasToken(value, "h2c")) upgrade_h2c_seen = true;
         } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            if (hasForbiddenConnectionToken(value)) return error.InvalidRequest;
             if (hasToken(value, "upgrade")) connection_upgrade = true;
         } else if (std.ascii.eqlIgnoreCase(name, "http2-settings")) {
             if (std.mem.trim(u8, value, " \t").len > 0) http2_settings_seen = true;

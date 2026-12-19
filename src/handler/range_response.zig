@@ -48,9 +48,6 @@ fn applyAllocInner(
     req: *const http_types.HttpRequest,
     resp: *http_types.HttpResponse,
 ) void {
-    if (req.headers.get("content-encoding")) |enc| {
-        if (enc.len > 0) return;
-    }
     const range_val = req.headers.get("range") orelse return;
     applyRangeValueInner(alloc, range_val, resp);
 }
@@ -75,6 +72,10 @@ fn applyRangeValueInner(
     resp: *http_types.HttpResponse,
 ) void {
     if (resp.status != 200 or resp.defer_response) return;
+    // 已编码表示不做字节切片（避免对压缩正文产生非法 206）；所有入口统一生效。
+    for (resp.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "content-encoding") and h.value.len > 0) return;
+    }
     if (resp.body.len == 0 and resp.file_payload != null) return;
     const size = resp.body.len;
     if (std.mem.indexOfScalar(u8, range_val, ',') != null) {

@@ -350,9 +350,9 @@ fn handleInitialState(engine: *TlsEngine, conn: *TlsConn, conn_id: u64, Net: any
 /// 统一入口：mTLS 下走 Certificate/CertificateVerify/Finished，否则走原 Finished 校验。
 pub fn verifyClientFinishedFor(engine: *TlsEngine, conn: *TlsConn) !usize {
     if (engine.clientAuthRequired()) {
-        const ca: ?[]const u8 = if (engine.clientCaFile().len > 0) engine.clientCaFile() else null;
+        if (engine.clientCaFile().len == 0 or engine.client_trust == null) return error.ClientAuthNotConfigured;
         const io = std.Io.Threaded.global_single_threaded.io();
-        return tls_client_auth.verifyClientAuthAndFinished(&conn.keys, conn.rx_buffer.items, io, engine.allocator, ca, engine.client_trust);
+        return tls_client_auth.verifyClientAuthAndFinished(&conn.keys, conn.rx_buffer.items, io, engine.allocator, engine.clientCaFile(), engine.client_trust);
     }
     return handshake.verifyClientFinished(&conn.keys, conn.rx_buffer.items);
 }

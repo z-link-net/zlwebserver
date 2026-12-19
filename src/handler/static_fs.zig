@@ -34,7 +34,10 @@ pub fn openNoSymlink(root_z: [*:0]const u8, rel: []const u8) ?OpenedFile {
     var it = std.mem.splitScalar(u8, rel, '/');
     while (it.next()) |comp| {
         if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
-        if (ncomp >= comps.len) break;
+        if (ncomp >= comps.len) {
+            _ = std.os.linux.close(fd);
+            return null;
+        }
         comps[ncomp] = comp;
         ncomp += 1;
     }
@@ -47,8 +50,14 @@ pub fn openNoSymlink(root_z: [*:0]const u8, rel: []const u8) ?OpenedFile {
     while (i < ncomp) : (i += 1) {
         const comp = comps[i];
         var seg_buf: [256]u8 = undefined;
-        if (comp.len > seg_buf.len - 1) break;
-        const seg_z = std.fmt.bufPrintZ(&seg_buf, "{s}", .{comp}) catch break;
+        if (comp.len > seg_buf.len - 1) {
+            _ = std.os.linux.close(fd);
+            return null;
+        }
+        const seg_z = std.fmt.bufPrintZ(&seg_buf, "{s}", .{comp}) catch {
+            _ = std.os.linux.close(fd);
+            return null;
+        };
         const last = (i + 1 == ncomp);
         const flags: std.os.linux.O = if (last)
             .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }

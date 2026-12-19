@@ -30,8 +30,9 @@ pub fn buildH1Request(
     trailers: []const http_types.HeaderEntry,
 ) BuildError![]u8 {
     if (method.len == 0 or !isToken(method)) return error.InvalidRequestHead;
-    if (path.len == 0 or path[0] != '/') return error.InvalidRequestHead;
+    if (!isRequestTarget(path)) return error.InvalidRequestHead;
     const host = if (authority.len > 0) authority else (findHeader(headers, "host") orelse return error.MissingAuthority);
+    if (!isAuthorityValue(host)) return error.InvalidRequestHead;
 
     var usable_trailers: usize = 0;
     for (trailers) |t| {
@@ -110,8 +111,9 @@ pub fn buildWsUpgradeRequest(
     authority: []const u8,
     headers: []const http_types.HeaderEntry,
 ) BuildError![]u8 {
-    if (path.len == 0 or path[0] != '/') return error.InvalidRequestHead;
+    if (!isRequestTarget(path)) return error.InvalidRequestHead;
     const host = if (authority.len > 0) authority else (findHeader(headers, "host") orelse return error.MissingAuthority);
+    if (!isAuthorityValue(host)) return error.InvalidRequestHead;
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -161,10 +163,29 @@ fn isToken(s: []const u8) bool {
     return true;
 }
 
-/// 头值不得含 CR/LF/NUL（否则构成 H1 请求走私）。
+/// 请求目标：必须是 origin-form 且不含空白/控制字符，防止 H1 请求行注入。
+fn isRequestTarget(s: []const u8) bool {
+    if (s.len == 0 or s[0] != '/') return false;
+    for (s) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Host/authority：非空且不含空白/控制字符。
+fn isAuthorityValue(v: []const u8) bool {
+    if (v.len == 0) return false;
+    for (v) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+/// 头值不得含 CR/LF/NUL 及除 HTAB 外的控制字符（否则构成 H1 请求走私）。
 fn isFieldValue(v: []const u8) bool {
     for (v) |ch| {
-        if (ch == '\r' or ch == '\n' or ch == 0) return false;
+        if (ch == 0x7f) return false;
+        if (ch < 0x20 and ch != '\t') return false;
     }
     return true;
 }

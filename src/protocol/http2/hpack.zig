@@ -222,18 +222,21 @@ pub const Decoder = struct {
             return .{ .value = value, .consumed = pos };
         }
 
-        // 多字节编码
-        var shift: u6 = 0;
+        // 多字节编码（使用 usize 计数，避免 u6 自增回绕）。
+        var shift: usize = 0;
         while (pos < buf.len) {
+            if (shift >= 64) return error.HpackIntegerOverflow;
             const byte = buf[pos];
             pos += 1;
-            value += @as(u64, byte & 0x7F) << shift;
-            shift += 7;
+            const chunk: u64 = byte & 0x7F;
+            if (shift == 63 and chunk > 1) return error.HpackIntegerOverflow;
+            const part: u64 = chunk << @intCast(shift);
+            value = std.math.add(u64, value, part) catch return error.HpackIntegerOverflow;
 
             if ((byte & 0x80) == 0) {
                 return .{ .value = value, .consumed = pos };
             }
-
+            shift += 7;
             if (shift >= 64) return error.HpackIntegerOverflow;
         }
 
@@ -248,10 +251,10 @@ pub const Decoder = struct {
 
         const huffman_encoded = (buf[0] & 0x80) != 0;
         const len_result = try decodeInt(buf, 7);
+        if (len_result.value > buf.len) return error.HpackIncomplete;
         const str_len: usize = @intCast(len_result.value);
         const data_start = len_result.consumed;
-
-        if (data_start + str_len > buf.len) return error.HpackIncomplete;
+        if (data_start > buf.len or str_len > buf.len - data_start) return error.HpackIncomplete;
 
         const str_data = buf[data_start .. data_start + str_len];
 

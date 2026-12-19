@@ -905,11 +905,13 @@ pub const Session = struct {
                 }
                 break;
             }
-            if (read + size + 2 > req.len) return error.MalformedRequest;
-            if (req[read + size] != '\r' or req[read + size + 1] != '\n') return error.MalformedRequest;
+            if (read > req.len or size > req.len - read) return error.MalformedRequest;
+            const data_end = read + size;
+            if (req.len - data_end < 2) return error.MalformedRequest;
+            if (req[data_end] != '\r' or req[data_end + 1] != '\n') return error.MalformedRequest;
             if (write != read) std.mem.copyForwards(u8, req[write .. write + size], req[read .. read + size]);
             write += size;
-            read += size + 2;
+            read = data_end + 2;
         }
         const trailer_slice: []u8 = if (trailer_block.items.len > 0)
             try self.allocator.dupe(u8, trailer_block.items)

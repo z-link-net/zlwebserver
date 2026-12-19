@@ -20,26 +20,115 @@ const preflight = @import("../../filter/preflight.zig");
 const proxy_request = @import("../../handler/proxy_request.zig");
 const proxy_mod = @import("../../handler/proxy.zig");
 const h2_proxy = @import("../../core/h2_proxy.zig");
+const sites_mod = @import("../../handler/sites.zig");
 
 const c = @import("session_constants.zig");
 const resp = @import("session_response.zig");
 const stream = @import("session_stream.zig");
 const priority = @import("priority.zig");
 
-/// 请求 trailers 字段校验：合法 token 名 + 头值不得含 CR/LF/NUL。
-fn validTrailerField(name: []const u8, value: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |ch| {
+fn isH2Token(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
         const ok = std.ascii.isAlphanumeric(ch) or switch (ch) {
             '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
             else => false,
         };
         if (!ok) return false;
     }
-    for (value) |ch| {
-        if (ch == 0 or ch == '\r' or ch == '\n') return false;
+    return true;
+}
+
+/// HTTP/2 字段名：必须是 lowercase token（RFC 9113 §8.2）。
+fn isH2FieldName(name: []const u8) bool {
+    if (!isH2Token(name)) return false;
+    for (name) |ch| {
+        if (ch >= 'A' and ch <= 'Z') return false;
     }
     return true;
+}
+
+/// 伪头值：非空、无空白/控制字符/CR/LF/NUL。
+fn isH2PseudoValue(v: []const u8) bool {
+    if (v.len == 0) return false;
+    for (v) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+/// 普通头值：不得含 NUL/CR/LF/控制字符（RFC 9110 field-value；允许 HTAB）。
+fn isH2FieldValue(v: []const u8) bool {
+    for (v) |ch| {
+        if (ch == 0x7f) return false;
+        if (ch < 0x20 and ch != '\t') return false;
+    }
+    return true;
+}
+
+fn isForbiddenH2Header(name: []const u8) bool {
+    const forbidden = [_][]const u8{
+        "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade",
+    };
+    for (forbidden) |f| {
+        if (std.ascii.eqlIgnoreCase(name, f)) return true;
+    }
+    return false;
+}
+
+fn validateRequestHeaders(headers: []const hpack.HeaderField) bool {
+    var seen_regular = false;
+    var seen_method = false;
+    var seen_path = false;
+    var seen_scheme = false;
+    var seen_authority = false;
+    var seen_protocol = false;
+    var method: []const u8 = "";
+    for (headers) |h| {
+        if (h.name.len == 0) return false;
+        if (h.name[0] == ':') {
+            if (seen_regular) return false;
+            if (std.mem.eql(u8, h.name, ":method")) {
+                if (seen_method or !isH2PseudoValue(h.value) or !isH2Token(h.value)) return false;
+                seen_method = true;
+                method = h.value;
+            } else if (std.mem.eql(u8, h.name, ":path")) {
+                if (seen_path or !isH2PseudoValue(h.value) or h.value[0] != '/') return false;
+                seen_path = true;
+            } else if (std.mem.eql(u8, h.name, ":scheme")) {
+                if (seen_scheme or !isH2PseudoValue(h.value) or !isH2Token(h.value)) return false;
+                seen_scheme = true;
+            } else if (std.mem.eql(u8, h.name, ":authority")) {
+                if (seen_authority or !isH2PseudoValue(h.value)) return false;
+                seen_authority = true;
+            } else if (std.mem.eql(u8, h.name, ":protocol")) {
+                if (seen_protocol or !isH2PseudoValue(h.value) or !isH2Token(h.value)) return false;
+                seen_protocol = true;
+            } else {
+                return false;
+            }
+        } else {
+            seen_regular = true;
+            if (!isH2FieldName(h.name)) return false;
+            if (isForbiddenH2Header(h.name)) return false;
+            if (std.ascii.eqlIgnoreCase(h.name, "te")) {
+                const v = std.mem.trim(u8, h.value, " \t");
+                if (!std.ascii.eqlIgnoreCase(v, "trailers")) return false;
+            }
+            if (!isH2FieldValue(h.value)) return false;
+        }
+    }
+    // 保持与旧实现一致的默认回退（缺省 method/path 时由后续逻辑按 GET / 处理），
+    // 但任何出现的伪头值都必须合法；:protocol 只能随 CONNECT，扩展 CONNECT 需完整 path/scheme。
+    const is_connect = std.mem.eql(u8, method, "CONNECT");
+    if (seen_protocol and (!is_connect or !seen_path or !seen_scheme)) return false;
+    return true;
+}
+
+/// 请求 trailers 字段校验：合法 token 名 + 头值不得含 CR/LF/NUL。
+fn validTrailerField(name: []const u8, value: []const u8) bool {
+    if (name.len == 0 or !isH2Token(name)) return false;
+    return isH2FieldValue(value);
 }
 
 /// trailers 中不得透传的字段：逐跳头与消息定界/路由头（RFC 9113 §8.1.2）。
@@ -146,8 +235,10 @@ fn dispatchHeaderBlock(
     const n = decoder.decode(block, &hp_headers) catch |err| {
         switch (err) {
             error.HpackTooManyHeaders => {
-                resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
-                return;
+                // HPACK 动态表解码已部分推进；必须作为连接级压缩错误收敛，
+                // 不能仅 RST 流后继续复用失步的解码器。
+                resp.writeGoaway(ctx, c.ERR_COMPRESSION);
+                return error.H2CompressionError;
             },
             else => {
                 std.log.warn("HPACK decode failed conn={} stream={} err={} block_len={}", .{ ctx.id, stream_id, err, block.len });
@@ -201,6 +292,11 @@ fn dispatchHeaderBlock(
         var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
         const held = loadRequestHeaders(existing, entries[0..]);
         respondStream(ctx, existing, stream_id, existing.method, existing.getPath(), existing.body.items, held, trailer_entries[0..tcnt]);
+        return;
+    }
+
+    if (!validateRequestHeaders(hp_headers[0..n])) {
+        resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
         return;
     }
 
@@ -264,6 +360,23 @@ fn dispatchHeaderBlock(
         return;
     }
     if (ws) {
+        var ws_host: []const u8 = req_authority;
+        if (ws_host.len == 0) {
+            for (hp_headers[0..n]) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                    ws_host = h.value;
+                    break;
+                }
+            }
+        }
+        const match_path = if (std.mem.indexOfScalar(u8, req_path, '?')) |q| req_path[0..q] else req_path;
+        const proxy_ok = proxy_mod.isEnabledFor(ctx.server_ctx) and
+            (sites_mod.proxyMatchFor(ctx.server_ctx, ws_host, match_path) or proxy_mod.routeMatchFor(ctx.server_ctx, match_path));
+        if (!proxy_ok) {
+            emitSimpleResponse(ctx, slot, stream_id, 403, "websocket proxy not allowed");
+            return;
+        }
+        if (!handlePreflightH2(ctx, slot, stream_id)) return;
         startWsProxyStream(ctx, slot, stream_id, req_path, req_authority, hp_headers[0..n], end_stream);
         return;
     }
@@ -421,6 +534,30 @@ fn sendPushedResponses(ctx: *ctx_mod.RequestContext, ids: []const u32) void {
     }
 }
 
+fn handlePreflightH2(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, stream_id: u32) bool {
+    switch (preflight.decideCtx(ctx)) {
+        .allow => return true,
+        .firewall_reject => {
+            const msg = "forbidden";
+            if (resp.emitResponseHeaders(ctx, stream_id, 403, msg.len > 0)) {
+                resp.sendResponseBody(ctx, s, stream_id, msg, false);
+            } else {
+                stream.releaseStream(ctx, s);
+            }
+            return false;
+        },
+        .guard_reject => {
+            const msg = "rate limited";
+            if (resp.emitResponseHeaders(ctx, stream_id, 429, msg.len > 0)) {
+                resp.sendResponseBody(ctx, s, stream_id, msg, false);
+            } else {
+                stream.releaseStream(ctx, s);
+            }
+            return false;
+        },
+    }
+}
+
 /// 统一派发 + 响应（含 guard 限流检查）。s 必须为已激活槽位。
 fn respondStream(
     ctx: *ctx_mod.RequestContext,
@@ -435,27 +572,7 @@ fn respondStream(
     // WAF L3/L4 + 令牌桶限流：判定顺序收敛到 filter/preflight.zig（H2 是 TCP 连接，
     // ctx.peer_ip4/peer_known 在 accept 已填）。命中回**帧内** 403/429：
     // 二进制帧不能塞 H1 明文文本，用 emitResponseHeaders 保持分帧正确。
-    switch (preflight.decideCtx(ctx)) {
-        .allow => {},
-        .firewall_reject => {
-            const msg = "forbidden";
-            if (resp.emitResponseHeaders(ctx, stream_id, 403, msg.len > 0)) {
-                resp.sendResponseBody(ctx, s, stream_id, msg, false);
-            } else {
-                stream.releaseStream(ctx, s);
-            }
-            return;
-        },
-        .guard_reject => {
-            const msg = "rate limited";
-            if (resp.emitResponseHeaders(ctx, stream_id, 429, msg.len > 0)) {
-                resp.sendResponseBody(ctx, s, stream_id, msg, false);
-            } else {
-                stream.releaseStream(ctx, s);
-            }
-            return;
-        },
-    }
+    if (!handlePreflightH2(ctx, s, stream_id)) return;
 
     const req = http_types.HttpRequest{
         .method = method,
