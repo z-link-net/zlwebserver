@@ -361,6 +361,15 @@ fn finishCompression(link: *Link, dctx: *ctx_mod.RequestContext, s: *ctx_mod.H2S
                 };
             }
             if (headers_ok) {
+                var has_vary = false;
+                for (link.compress_lines.items) |ln| {
+                    if (std.ascii.eqlIgnoreCase(ln.name, "vary")) has_vary = true;
+                }
+                if (!has_vary) setOrAddLine(link, "vary", "Accept-Encoding") catch {
+                    headers_ok = false;
+                };
+            }
+            if (headers_ok) {
                 body = enc.data;
                 owned_body = enc.data;
             } else {

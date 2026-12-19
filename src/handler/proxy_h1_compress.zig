@@ -122,6 +122,7 @@ pub const State = struct {
         self.out.clearRetainingCapacity();
         try self.out.appendSlice(self.allocator, head[0 .. info.first_eol + 2]);
         var it = std.mem.splitSequence(u8, head[info.first_eol + 2 ..], "\r\n");
+        var has_vary = false;
         while (it.next()) |line| {
             if (line.len == 0) continue;
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse {
@@ -130,6 +131,7 @@ pub const State = struct {
                 continue;
             };
             const name = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(name, "vary")) has_vary = true;
             if (std.ascii.eqlIgnoreCase(name, "content-length") or
                 std.ascii.eqlIgnoreCase(name, "content-encoding") or
                 std.ascii.eqlIgnoreCase(name, "transfer-encoding"))
@@ -141,7 +143,9 @@ pub const State = struct {
         }
         try self.out.appendSlice(self.allocator, "Content-Encoding: ");
         try self.out.appendSlice(self.allocator, coding);
-        try self.out.appendSlice(self.allocator, "\r\nContent-Length: ");
+        try self.out.appendSlice(self.allocator, "\r\n");
+        if (!has_vary) try self.out.appendSlice(self.allocator, "Vary: Accept-Encoding\r\n");
+        try self.out.appendSlice(self.allocator, "Content-Length: ");
         var len_buf: [32]u8 = undefined;
         const len_text = try std.fmt.bufPrint(&len_buf, "{d}\r\n\r\n", .{body.len});
         try self.out.appendSlice(self.allocator, len_text);
@@ -217,6 +221,7 @@ test "proxy_h1_compress: compressible fixed-length response is rewritten" {
     try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, out, "Content-Encoding: gzip") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Content-Length: 2048") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Vary: Accept-Encoding\r\n") != null);
 }
 
 test "proxy_h1_compress: non-compressible response falls back to raw bytes" {

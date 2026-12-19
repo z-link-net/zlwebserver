@@ -199,9 +199,9 @@ pub fn acceptingInput(link: *const Link) bool {
 
 fn isDroppedHeader(name: []const u8) bool {
     const dropped = [_][]const u8{
-        "connection",         "keep-alive", "proxy-connection",
+        "connection",         "keep-alive",          "proxy-connection",
         "proxy-authenticate", "proxy-authorization", "te",
-        "trailer",            "transfer-encoding", "upgrade",
+        "trailer",            "transfer-encoding",   "upgrade",
         "content-length",
     };
     for (dropped) |d| {
@@ -279,6 +279,13 @@ pub fn finishLink(link: *Link) void {
             const cl = std.fmt.bufPrint(&cl_buf, "{d}", .{enc.data.len}) catch "";
             if (setHeaderValue(link, "content-length", cl)) |_| {} else |_| {}
             if (setHeaderValue(link, "content-encoding", enc.coding)) |_| {} else |_| {}
+            var has_vary = false;
+            for (link.headers.items) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "vary")) has_vary = true;
+            }
+            if (!has_vary) {
+                if (setHeaderValue(link, "vary", "Accept-Encoding")) |_| {} else |_| {}
+            }
             h3_server.encodeResponse(.{
                 .status = link.status,
                 .headers = link.headers.items,
