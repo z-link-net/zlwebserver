@@ -379,6 +379,8 @@ pub const RequestContext = struct {
     h2_priority_seq: u32 = 0,
     /// 服务端推送：对端 SETTINGS_ENABLE_PUSH（默认允许）与下一个推送流 ID（偶数）。
     h2_peer_enable_push: bool = true,
+    /// 对端 SETTINGS_MAX_CONCURRENT_STREAMS（限制服务端发起的推送并发流）。
+    h2_peer_max_concurrent_streams: u32 = 0xFFFFFFFF,
     h2_next_push_id: u32 = 2,
     /// 当前请求的 :authority / :scheme（推送 PUSH_PROMISE 复用）。
     h2_authority_buf: [128]u8 = undefined,

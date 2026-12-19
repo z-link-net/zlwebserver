@@ -6,7 +6,7 @@
 
 ## 1. 总体声明
 
-本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 server push（`Link: rel=preload` 触发，每响应 ≤2 条、仅非延迟 200 且正文 ≤64 KiB）与 priority 依赖树调度已实现，h2c Upgrade 已支持（请求/响应 trailers 已支持）；HTTP/3 只做适配，但 native QUIC 引擎侧已支持 H3 server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）、RFC 9218 `PRIORITY_UPDATE` 与 0-RTT；TLS 1.3 已支持 TCP/TLS 与 HTTP/3 下游服务端会话恢复与可选 0-RTT（stateful 票据缓存，`[tls].enable_0rtt`），客户端认证（mTLS）已支持 TCP/TLS 与 HTTP/3/QUIC。选型时请按 §6 汇总表评估。
+本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 server push（`Link: rel=preload` 触发，尊重对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，每响应 ≤2 条、仅非延迟 200 且正文 ≤64 KiB）与 priority 依赖树调度已实现，h2c Upgrade 已支持（请求/响应 trailers 已支持）；HTTP/3 只做适配，但 native QUIC 引擎侧已支持 H3 server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）、RFC 9218 `PRIORITY_UPDATE` 与 0-RTT；TLS 1.3 已支持 TCP/TLS 与 HTTP/3 下游服务端会话恢复与可选 0-RTT（stateful 票据缓存，`[tls].enable_0rtt`），客户端认证（mTLS）已支持 TCP/TLS 与 HTTP/3/QUIC。选型时请按 §6 汇总表评估。
 
 ## 2. HTTP/1.1（RFC 9110 / 9112）
 

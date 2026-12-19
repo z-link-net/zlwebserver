@@ -331,11 +331,22 @@ fn queuePushPromises(
 ) void {
     out_cnt.* = 0;
     if (!ctx.h2_peer_enable_push) return;
+    // 对端 SETTINGS_MAX_CONCURRENT_STREAMS 限制服务端发起的偶数流数量。
+    var active_even: u32 = 0;
+    for (&ctx.h2_streams) |*st| {
+        if (st.active and (st.stream_id & 1) == 0) active_even += 1;
+    }
+    var remaining_push: u32 = if (ctx.h2_peer_max_concurrent_streams > active_even)
+        ctx.h2_peer_max_concurrent_streams - active_even
+    else
+        0;
+    if (remaining_push == 0) return;
     var path_buf: [256]u8 = undefined;
     for (headers) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "link")) continue;
         const ppath = parsePreloadPath(h.value, &path_buf) orelse continue;
         if (out_cnt.* >= max_pushes_per_response) break;
+        if (remaining_push == 0) break;
         if (ctx.h2_next_push_id > 0x7FFFFFFE) break;
         const promised = ctx.h2_next_push_id;
         const slot = stream.openStream(ctx, promised) orelse break;
@@ -367,6 +378,7 @@ fn queuePushPromises(
         }
         out_ids[out_cnt.*] = promised;
         out_cnt.* += 1;
+        remaining_push -= 1;
         ctx.h2_next_push_id = promised + 2;
     }
 }
@@ -615,6 +627,10 @@ pub fn handleSettingsFrame(ctx: *ctx_mod.RequestContext, frame_flags: u8, payloa
                 return error.H2ProtocolError;
             }
             ctx.h2_peer_enable_push = value == 1;
+        }
+        if (id == 3) {
+            // RFC 7540 §6.5.2：对端允许的并发流上限（影响服务端推送流数量）。
+            ctx.h2_peer_max_concurrent_streams = value;
         }
         if (id == 5) {
             // 对端 SETTINGS_MAX_FRAME_SIZE（§6.5.2）：合法范围 [2^14, 2^24-1]，
@@ -959,6 +975,13 @@ test "session_frames: H2 server push emits PUSH_PROMISE for Link rel=preload" {
     queuePushPromises(&ctx, 1, &headers, &ids, &cnt);
     try std.testing.expectEqual(@as(usize, 0), cnt);
     try std.testing.expectEqual(before, ctx.tx_len);
+
+    // 对端 MAX_CONCURRENT_STREAMS=1：已有偶数推送流 2 占用额度，不得再推。
+    ctx.h2_peer_enable_push = true;
+    ctx.h2_peer_max_concurrent_streams = 1;
+    ctx.tx_len = 0;
+    queuePushPromises(&ctx, 1, &headers, &ids, &cnt);
+    try std.testing.expectEqual(@as(usize, 0), cnt);
 }
 
 test "session_frames: H2 weighted scheduler shares connection window by weight" {
