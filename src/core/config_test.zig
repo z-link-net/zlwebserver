@@ -173,7 +173,7 @@ test "config: firewall unknown peer policy parses and rejects invalid values" {
 
     var dflt = Config.init(std.testing.allocator);
     defer dflt.deinit();
-    try std.testing.expectEqual(@as(@TypeOf(dflt.firewall.unknown_peer), .allow), dflt.firewall.unknown_peer);
+    try std.testing.expectEqual(@as(@TypeOf(dflt.firewall.unknown_peer), .reject), dflt.firewall.unknown_peer);
 
     const bad_fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0o600);
     if (std.os.linux.errno(bad_fd) != .SUCCESS) return error.SkipZigTest;
@@ -986,6 +986,28 @@ test "config: auth policies, location ACL/cache and firewall allowlist parse and
     try std.testing.expectEqual(@as(?u32, 30), loc.cache_ttl_secs);
 }
 
+test "config: invalid firewall CIDR fails closed" {
+    const path: [*:0]const u8 = "zig-test-firewall-cidr-bad.toml";
+    const cases = [_][]const u8{
+        "[firewall]\nenabled = true\nblacklist = \"not-a-cidr\"\n",
+        "[firewall]\nenabled = true\nallowlist = \"10.0.0.0/33\"\n",
+        "[firewall]\nenabled = true\nallowlist = \"10.0.0.0/8, 2001:db8::/129\"\n",
+    };
+    for (cases) |body| {
+        const fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+        const sfd: i32 = @intCast(fd);
+        defer _ = std.os.linux.close(sfd);
+        defer _ = std.os.linux.unlink(path);
+        const w = std.os.linux.write(sfd, body.ptr, body.len);
+        if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+        var cfg = Config.init(std.testing.allocator);
+        defer cfg.deinit();
+        try cfg.load("zig-test-firewall-cidr-bad.toml");
+        try std.testing.expectError(error.InvalidFirewallCidr, cfg.validate());
+    }
+}
+
 test "config: invalid auth, ACL and cache settings fail closed" {
     const path: [*:0]const u8 = "zig-test-auth-acl-bad.toml";
     const cases = [_]struct { body: []const u8, expected: anyerror }{
@@ -1037,6 +1059,15 @@ test "config: invalid auth, ACL and cache settings fail closed" {
             ,
             .expected = error.InvalidAuthCredential,
         },
+        .{
+            .body =
+            \\[[auth_policies]]
+            \\name = "type-bad"
+            \\type = "barer"
+            \\tokens = "x"
+            ,
+            .expected = error.InvalidAuthPolicyType,
+        },
     };
     for (cases) |case| {
         const fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
@@ -1052,4 +1083,3 @@ test "config: invalid auth, ACL and cache settings fail closed" {
         try std.testing.expectError(case.expected, cfg.validate());
     }
 }
-

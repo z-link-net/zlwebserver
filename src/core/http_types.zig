@@ -114,6 +114,9 @@ pub const HttpRequest = struct {
     /// 对端 IPv4 身份（H3 由引擎透传；H2/H1 走各自上下文），供转发头占位符使用。
     peer_ip4: u32 = 0,
     peer_known: bool = false,
+    /// 对端 IPv6 身份（H3 由引擎透传；仅 peer_is_v6=true 时有效）。
+    peer_ip6: [16]u8 = [_]u8{0} ** 16,
+    peer_is_v6: bool = false,
     /// 下游请求 scheme（H3 取 :scheme；空串表示未知）。
     scheme: []const u8 = "",
     /// 是否保活

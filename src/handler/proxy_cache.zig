@@ -221,6 +221,27 @@ fn containsNoCacheDirective(value: []const u8) bool {
     return false;
 }
 
+/// 提取 Cache-Control 的 max-age 上限（多条取最严格）；无 max-age 返回 null。
+fn responseMaxAgeSeconds(head: []const u8) ?u32 {
+    var result: ?u32 = null;
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "cache-control")) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        var it = std.mem.splitScalar(u8, value, ',');
+        while (it.next()) |raw| {
+            const tok = std.mem.trim(u8, raw, " \t");
+            if (!std.ascii.startsWithIgnoreCase(tok, "max-age=")) continue;
+            const v = std.fmt.parseUnsigned(u32, tok["max-age=".len..], 10) catch return 0;
+            result = if (result) |cur| @min(cur, v) else v;
+        }
+    }
+    return result;
+}
+
 fn parseContentLength(head: []const u8) ?usize {
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     _ = lines.next();
@@ -312,6 +333,14 @@ pub const Capture = struct {
             if (!headersAllowCache(head)) {
                 self.deactivate();
                 return;
+            }
+            // 源站 max-age 短于 location TTL 时按更短者缓存，避免违反源站缓存策略。
+            if (responseMaxAgeSeconds(head)) |origin_max_age| {
+                if (origin_max_age == 0) {
+                    self.deactivate();
+                    return;
+                }
+                if (origin_max_age < self.ttl_secs) self.ttl_secs = origin_max_age;
             }
             const cl = parseContentLength(head) orelse {
                 self.deactivate();
@@ -455,6 +484,27 @@ pub fn threadCache() ?*WorkerCache {
     return thread_cache;
 }
 
+/// 请求侧缓存旁路：Cache-Control 含 no-cache/no-store/max-age=0，或 Pragma: no-cache。
+pub fn cacheBypassValues(cache_control: ?[]const u8, pragma: ?[]const u8) bool {
+    if (pragma) |p| {
+        var it = std.mem.splitScalar(u8, p, ',');
+        while (it.next()) |raw| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, raw, " \t"), "no-cache")) return true;
+        }
+    }
+    const cc = cache_control orelse return false;
+    var it = std.mem.splitScalar(u8, cc, ',');
+    while (it.next()) |raw| {
+        const tok = std.mem.trim(u8, raw, " \t");
+        if (std.ascii.eqlIgnoreCase(tok, "no-cache") or std.ascii.eqlIgnoreCase(tok, "no-store")) return true;
+        if (std.ascii.startsWithIgnoreCase(tok, "max-age=")) {
+            const v = std.fmt.parseUnsigned(u32, tok["max-age=".len..], 10) catch continue;
+            if (v == 0) return true;
+        }
+    }
+    return false;
+}
+
 fn rawHasHeader(raw: []const u8, name: []const u8) bool {
     const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse raw.len;
     var lines = std.mem.splitSequence(u8, raw[0..head_end], "\r\n");
@@ -477,7 +527,7 @@ pub fn feedCtx(ctx: *ctx_mod.RequestContext, data: []const u8) void {
 pub fn tryServeHit(ctx: *ctx_mod.RequestContext) bool {
     if (ctx.cache_ttl_secs == 0 or ctx.proxy_cache == null or ctx.location_idx == ctx_mod.no_location) return false;
     if (!std.mem.eql(u8, ctx.method, "GET") or ctx.range.len > 0) return false;
-    if (ctx.upgrade_present or ctx.auth_present) return false;
+    if (ctx.upgrade_present or ctx.auth_present or ctx.cache_request_bypass) return false;
     const cache: *WorkerCache = @ptrCast(@alignCast(ctx.proxy_cache.?));
     var key_buf: [max_key_len]u8 = undefined;
     const key = buildKey(&key_buf, ctx.table_gen, ctx.location_idx, ctx.method, ctx.host, ctx.path, ctx.accept_encoding) orelse return false;
@@ -488,6 +538,16 @@ pub fn tryServeHit(ctx: *ctx_mod.RequestContext) bool {
 }
 
 const testing = std.testing;
+
+test "proxy_cache: request cache-control and pragma bypass detection" {
+    try testing.expect(!cacheBypassValues(null, null));
+    try testing.expect(!cacheBypassValues("public, max-age=30", null));
+    try testing.expect(cacheBypassValues("no-cache", null));
+    try testing.expect(cacheBypassValues("public, no-store", null));
+    try testing.expect(cacheBypassValues("max-age=0", null));
+    try testing.expect(cacheBypassValues(null, "no-cache"));
+    try testing.expect(!cacheBypassValues("public", "max-age=10"));
+}
 
 test "proxy_cache: builds bounded lru key and enforces ttl" {
     var buf: [max_key_len]u8 = undefined;
@@ -537,6 +597,11 @@ test "proxy_cache: capture caches fixed 200 and rejects private or chunked" {
     const cap3 = Capture.createFromCtx(arena.allocator(), cache, &ctx).?;
     cap3.feed("HTTP/1.1 200 OK\r\nSet-Cookie: a=b\r\nContent-Length: 2\r\n\r\nok");
     try testing.expect(cap3.stored == false);
+    // 源站 max-age 小于 location TTL 时按源站上限缓存。
+    const cap4 = Capture.createFromCtx(arena.allocator(), cache, &ctx).?;
+    cap4.feed("HTTP/1.1 200 OK\r\nCache-Control: public, max-age=1\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expectEqual(@as(u32, 1), cap4.ttl_secs);
+    try testing.expect(cap4.stored);
 }
 
 test "proxy_cache: serveHitToH1 rebuilds headers with Age and body" {

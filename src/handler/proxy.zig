@@ -75,7 +75,11 @@ pub const groupIndexForLocationFor = upstreams.groupIndexForLocationFor;
 pub const selectStartForGroup = upstreams.selectStartForGroup;
 pub const selectNodeInGroupFor = upstreams.selectNodeInGroupFor;
 pub const selectStartForLocationFor = upstreams.selectStartForLocationFor;
+pub const selectStartForLocationGen = upstreams.selectStartForLocationGen;
 pub const selectNodeForLocationFor = upstreams.selectNodeForLocationFor;
+pub const selectNodeForLocationGen = upstreams.selectNodeForLocationGen;
+pub const upstreamAtGenFor = upstreams.upstreamAtGenFor;
+pub const markUpstreamUnhealthyGenFor = upstreams.markUpstreamUnhealthyGenFor;
 pub const unhealthyAfterForNodeFor = upstreams.unhealthyAfterForNodeFor;
 pub const unhealthyAfterForNodePtrFor = upstreams.unhealthyAfterForNodePtrFor;
 pub const markUpstreamUnhealthyFor = upstreams.markUpstreamUnhealthyFor;
@@ -191,6 +195,11 @@ pub fn captureRequestIfProxied(ctx: *ctx_mod.RequestContext) !void {
         ctx.auth_header = try ctx.arena.allocator().dupe(u8, auth_val);
     }
     ctx.upgrade_present = header_ops.rawHeaderValue(raw_request, "upgrade") != null;
+    const cache_mod = @import("proxy_cache.zig");
+    ctx.cache_request_bypass = cache_mod.cacheBypassValues(
+        header_ops.rawHeaderValue(raw_request, "cache-control"),
+        header_ops.rawHeaderValue(raw_request, "pragma"),
+    );
     const auth_store = @import("../core/auth_store.zig");
     if (route_table.locationAtFor(ctx.server_ctx, resolved)) |loc| {
         // 带鉴权的 location 不参与代理缓存，避免跨用户内容泄漏。

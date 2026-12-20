@@ -14,9 +14,14 @@ const config_types = @import("../core/config_types.zig");
 pub const Decision = enum { allow, unauthorized };
 
 fn constantTimeEql(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
+    var diff: u8 = @intCast(a.len ^ b.len);
+    const max_len = @max(a.len, b.len);
+    var i: usize = 0;
+    while (i < max_len) : (i += 1) {
+        const x: u8 = if (i < a.len) a[i] else 0;
+        const y: u8 = if (i < b.len) b[i] else 0;
+        diff |= x ^ y;
+    }
     return diff == 0;
 }
 
@@ -286,4 +291,11 @@ test "auth: challenge formats realm per policy type" {
     const p_jwt = auth_store.Policy{ .kind = .jwt, .realm = "api" };
     try testing.expectEqualStrings("Bearer realm=\"api\"", challenge(&p_jwt, &buf));
     _ = config_types.AuthPolicyType.basic;
+}
+
+test "auth: constantTimeEql compares equal and mismatched lengths" {
+    try std.testing.expect(constantTimeEql("token", "token"));
+    try std.testing.expect(!constantTimeEql("token", "tokeN"));
+    try std.testing.expect(!constantTimeEql("token", "token-longer"));
+    try std.testing.expect(!constantTimeEql("", "x"));
 }

@@ -117,7 +117,7 @@ pub fn decidePeerForLocation(
     }
     const g = guard.forContext(server_ctx);
     if (!g.allowGlobal()) return .guard_reject;
-    if (!g.allowPerIp(peer_ip4)) return .guard_reject;
+    if (!g.allowPerIpAddr(resolved_peer, peer_known)) return .guard_reject;
     return .allow;
 }
 
@@ -127,7 +127,8 @@ pub inline fn decidePeerFor(server_ctx: *server_context.ServerContext, peer_ip4:
     const g = guard.forContext(server_ctx);
     if (!fw.allowPeer(peer_ip4, peer_known)) return .firewall_reject;
     if (!g.allowGlobal()) return .guard_reject;
-    if (!g.allowPerIp(peer_ip4)) return .guard_reject;
+    const peer_addr: ?ip_acl.IpAddr = if (peer_known) .{ .v4 = peer_ip4 } else null;
+    if (!g.allowPerIpAddr(peer_addr, peer_known)) return .guard_reject;
     return .allow;
 }
 
@@ -202,6 +203,40 @@ test "preflight: H1 location auth reads Authorization header from raw request" {
     ctx.rx_len = ok_req.len;
     ctx.auth_header = @import("../handler/header_ops.zig").rawHeaderValue(rx[0..ctx.rx_len], "authorization").?;
     try std.testing.expectEqual(Decision.allow, decideCtx(&ctx));
+}
+
+test "preflight: IPv6 peer applies location ACL and per-IP guard" {
+    firewall.global.reset();
+    guard.global.configure(false, 0, 0);
+    guard.global.configurePerIp(0, 0);
+    guard.global.configurePerIpLimits(64, 8);
+    defer {
+        firewall.global.reset();
+        guard.global.configure(false, 0, 0);
+        guard.global.configurePerIp(0, 0);
+        guard.global.configurePerIpLimits(64, 8);
+    }
+    var sc = server_context.ServerContext{};
+    const t = sc.tablesMut();
+    t.locations.entries[0] = .{
+        .match = "/v6",
+        .allow_rules = blk: {
+            var rules = [_]ip_acl.Cidr{.{}} ** ip_acl.location_acl_capacity;
+            rules[0] = ip_acl.parseCidr("::1/128").?;
+            break :blk rules;
+        },
+        .allow_count = 1,
+    };
+    t.locations.count = 1;
+    const v6_ok = ip_acl.IpAddr{ .v6 = ip_acl.parseIpv6("::1").? };
+    const v6_out = ip_acl.IpAddr{ .v6 = ip_acl.parseIpv6("2001:db8::1").? };
+    try std.testing.expectEqual(Decision.allow, decidePeerForLocation(&sc, 0, 0, v6_ok, 0, true, null, 0));
+    try std.testing.expectEqual(Decision.acl_reject, decidePeerForLocation(&sc, 0, 0, v6_out, 0, true, null, 0));
+
+    // per-IP 令牌桶对 IPv6 同地址生效：burst=1 首个放行、第二个拒绝。
+    guard.global.configurePerIp(0.0001, 1.0);
+    try std.testing.expectEqual(Decision.allow, decidePeerForLocation(&sc, 0, 0, v6_ok, 0, true, null, 0));
+    try std.testing.expectEqual(Decision.guard_reject, decidePeerForLocation(&sc, 0, 0, v6_ok, 0, true, null, 0));
 }
 
 test "preflight: location acl and auth policy reject unknown and mismatched peers" {

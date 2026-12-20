@@ -276,6 +276,7 @@ pub const Decoder = struct {
     pub fn decode(self: *Decoder, block: []const u8, headers: []HeaderField) !usize {
         var pos: usize = 0;
         var header_count: usize = 0;
+        var saw_field = false;
 
         while (pos < block.len) {
             const b = block[pos];
@@ -284,19 +285,23 @@ pub const Decoder = struct {
                 const r = try decodeIndexedField(self, block, pos, headers, header_count);
                 pos = r.pos;
                 header_count = r.header_count;
+                saw_field = true;
             } else if (b & 0x40 != 0) {
                 // §6.2.1 带增量索引的字面值头部字段
                 const r = try decodeLiteralIncremental(self, block, pos, headers, header_count);
                 pos = r.pos;
                 header_count = r.header_count;
+                saw_field = true;
             } else if (b & 0x20 != 0) {
-                // §6.3 动态表大小更新
+                // §6.3 动态表大小更新：RFC 7541 §4.2 仅允许出现在 header block 开头
+                if (saw_field) return error.HpackInvalidTableUpdate;
                 pos = try decodeTableSizeUpdate(self, block, pos);
             } else {
                 // §6.2.2/§6.2.3 不带索引/永不索引的字面值头部字段
                 const r = try decodeLiteralNoIndex(self, block, pos, headers, header_count);
                 pos = r.pos;
                 header_count = r.header_count;
+                saw_field = true;
             }
         }
 
@@ -670,4 +675,14 @@ test "hpack: HPACK size update within limit shrinks and evicts" {
     try std.testing.expect(dec.dyn_max_size <= max_table_size);
     try std.testing.expect(dec.dyn_current_size <= dec.dyn_max_size);
     dec.reset();
+}
+
+test "hpack: dynamic table size update only allowed at block start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var dec = Decoder.init(arena.allocator());
+    var headers: [8]HeaderField = undefined;
+
+    try std.testing.expectEqual(@as(usize, 1), try dec.decode(&[_]u8{ 0x20, 0x82 }, &headers));
+    try std.testing.expectError(error.HpackInvalidTableUpdate, dec.decode(&[_]u8{ 0x82, 0x20 }, &headers));
 }

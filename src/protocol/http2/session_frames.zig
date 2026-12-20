@@ -374,6 +374,7 @@ fn dispatchHeaderBlock(
             }
         }
         const match_path = if (std.mem.indexOfScalar(u8, req_path, '?')) |q| req_path[0..q] else req_path;
+        slot.table_gen = ctx.server_ctx.tablesGeneration();
         const location_idx = route_table.resolveProxyFor(ctx.server_ctx, ws_host, match_path) orelse {
             emitSimpleResponse(ctx, slot, stream_id, 403, "websocket proxy not allowed");
             return;
@@ -545,11 +546,12 @@ fn handlePreflightH2(
     location_idx: ?u16,
 ) bool {
     const loc = location_idx orelse ctx_mod.no_location;
-    const need_auth = preflight.authPolicyFor(ctx.server_ctx, ctx.table_gen, loc) != null;
+    const gen = s.table_gen;
+    const need_auth = preflight.authPolicyFor(ctx.server_ctx, gen, loc) != null;
     const authz: ?[]const u8 = if (need_auth) auth_mod.authorizationFromPairs(headers) else null;
     switch (preflight.decidePeerForLocation(
         ctx.server_ctx,
-        ctx.table_gen,
+        gen,
         loc,
         ctx.peerAddr(),
         ctx.peer_ip4,
@@ -578,7 +580,7 @@ fn handlePreflightH2(
         },
         .auth_reject => {
             const msg = "unauthorized";
-            const policy = preflight.authPolicyFor(ctx.server_ctx, ctx.table_gen, loc);
+            const policy = preflight.authPolicyFor(ctx.server_ctx, gen, loc);
             var ch_buf: [192]u8 = undefined;
             const ch = if (policy) |p| auth_mod.challenge(p, &ch_buf) else "Bearer realm=\"restricted\"";
             const hdrs = [_]http_types.HeaderEntry{.{ .name = "www-authenticate", .value = ch }};
@@ -603,6 +605,7 @@ fn respondStream(
     hdr_entries: []const http_types.HeaderEntry,
     trailers: []const http_types.HeaderEntry,
 ) void {
+    s.table_gen = ctx.server_ctx.tablesGeneration();
     const req = http_types.HttpRequest{
         .method = method,
         .uri = path,
@@ -697,8 +700,9 @@ fn startWsProxyStream(
         cnt += 1;
     }
     var peer_buf: [64]u8 = undefined;
-    const tf_opt = proxy_request.transformFor(
+    const tf_opt = proxy_request.transformForGen(
         ctx.server_ctx,
+        s.table_gen,
         location_idx,
         ws_host,
         if (ctx.h2_scheme_https) "https" else "http",
@@ -735,8 +739,9 @@ fn tryServeHitH2(
     if (req.method != .GET) return false;
     if (req.headers.get("range") != null) return false;
     if (req.headers.get("authorization") != null) return false;
+    if (proxy_cache_mod.cacheBypassValues(req.headers.get("cache-control"), req.headers.get("pragma"))) return false;
     const cache = proxy_cache_mod.cacheFromCtx(ctx) orelse return false;
-    const gen = ctx.server_ctx.tablesGeneration();
+    const gen = s.table_gen;
     const ttl = proxy_cache_mod.locationTtl(ctx.server_ctx, gen, location_idx);
     if (ttl == 0) return false;
     const host = req.host() orelse "";
@@ -798,8 +803,10 @@ fn startProxyStream(
 ) void {
     var peer_buf: [64]u8 = undefined;
     const host = req.host() orelse "";
-    const tf_opt = proxy_request.transformFor(
+    const gen = s.table_gen;
+    const tf_opt = proxy_request.transformForGen(
         ctx.server_ctx,
+        gen,
         location_idx,
         host,
         if (ctx.h2_scheme_https) "https" else "http",
@@ -833,14 +840,13 @@ fn startProxyStream(
             h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_bad_gateway);
             return;
         };
-    if (out.len > proxy_mod.paramsForLocation(ctx.server_ctx, location_idx).max_buffered_request) {
+    if (out.len > proxy_mod.paramsForLocationGen(ctx.server_ctx, gen, location_idx).max_buffered_request) {
         ctx.conn_gpa.free(out);
         h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_payload_too_large);
         return;
     }
     // 缓存 location（无响应头改写）的 GET 流：创建捕获器，随 Link 捕获原始响应字节。
     if (ctx.proxy_cache != null and req.method == .GET and req.headers.get("range") == null and req.headers.get("authorization") == null) {
-        const gen = ctx.server_ctx.tablesGeneration();
         const ttl = proxy_cache_mod.locationTtl(ctx.server_ctx, gen, location_idx);
         if (ttl > 0) {
             const loc = &ctx.server_ctx.tablesForGen(gen).locations.entries[location_idx];

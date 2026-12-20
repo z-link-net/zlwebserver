@@ -496,7 +496,10 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
                 .trailers = req.trailers,
                 .ws = true,
                 .location_idx = resolved,
+                .table_gen = server_ctx.tablesGeneration(),
                 .peer_ip4 = req.peer_ip4,
+                .peer_ip6 = req.peer_ip6,
+                .peer_is_v6 = req.peer_is_v6,
                 .peer_known = req.peer_known,
                 .scheme = if (req.scheme.len > 0) req.scheme else "https",
             })) {
@@ -563,7 +566,10 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
                             .trailers = req.trailers,
                             .ws = req.ws,
                             .location_idx = location_idx,
+                            .table_gen = server_ctx.tablesGeneration(),
                             .peer_ip4 = req.peer_ip4,
+                            .peer_ip6 = req.peer_ip6,
+                            .peer_is_v6 = req.peer_is_v6,
                             .peer_known = req.peer_known,
                             .scheme = if (req.scheme.len > 0) req.scheme else "https",
                         })) {

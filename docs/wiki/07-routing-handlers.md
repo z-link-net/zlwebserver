@@ -98,11 +98,11 @@
   - 设计细节与决策见 [docs/09_location_routing_design.md](../09_location_routing_design.md)。
 
 - **鉴权 / location ACL / 代理缓存 / 热加载（Phase 2）**：
-  - 访问控制：`[[locations]]` 的 `allow`/`deny` 支持 IPv4/IPv6 CIDR（`core/ip_acl.zig` 统一解析与匹配），`[firewall]` 支持 IPv4/IPv6 CIDR `blacklist` + `allowlist`；posix 后端对端身份扩展为 IPv4 + 原生 IPv6（H1/H2；`peer_known=false` 仍按未知策略处理），H3 对端当前由 QUIC 引擎提供 IPv4；
+  - 访问控制：`[[locations]]` 的 `allow`/`deny` 支持 IPv4/IPv6 CIDR（`core/ip_acl.zig` 统一解析与匹配），`[firewall]` 支持 IPv4/IPv6 CIDR `blacklist` + `allowlist`（非法 CIDR 校验期 fail-closed）；posix 后端对端身份支持 IPv4 + 原生 IPv6（H1/H2），H3 对端由 QUIC 引擎提供 IPv4 + 原生 IPv6；per-IP 令牌桶支持 IPv6 键；`peer_known=false` 仍按未知策略处理；
   - 鉴权：`[[auth_policies]]` 支持 `basic`（静态 `user:pass`）、`bearer`（静态令牌）与 `jwt`（HS256，校验 exp/nbf/iss/aud，拒绝 none/其他 alg），location 以 `auth = "策略名"` 绑定；统一分发顺序为 防火墙 → location ACL → 令牌桶限流 → 鉴权，H1/H2/H3 一致；失败返回 401 + `WWW-Authenticate`（不记录/不回显凭据）；
   - 代理缓存：location `cache_ttl_secs > 0` 启用每 Worker 有界内存 LRU（256 条 / 8 MiB），键含表代际 + location + 方法 + Host + 路径/查询 + `Accept-Encoding`，仅缓存 GET 200 定长响应（跳过 `Set-Cookie`、`Cache-Control: no-store/private/no-cache`、chunked 与不可控 `Vary`），命中回写 `Age`；带 `Authorization` 请求与绑定鉴权的 location 不缓存；H1/H2/H3 下游均支持命中与捕获（H2/H3 对带响应头操作的 location 不捕获原始响应）；
-  - 热加载：`[[auth_policies]]`/`[[upstream_groups]]`/`[[upstreams]]`/`[[locations]]`/`[[redirects]]`/`[[headers]]`/`[[rewrites]]`/`[[sites]]` 以不可变运行时表快照原子换代（`ServerContext.publishTables`），在途请求按捕获代际读旧快照；H2/H3 回源会话池按代际隔离并回收旧空闲会话；监听端口/套件/`[[routes]]`/TLS 启停仍需重启；
-  - 端到端回归：`scripts/phase2_features_check.sh`（JWT/Bearer/Basic、CIDR/IPv4/IPv6 ACL、H1+H2C 缓存命中与 Set-Cookie 不缓存、SIGHUP 热加载响应头/鉴权策略/location ACL/路由与上游节点）与 `scripts/phase2_h3_check.sh`（aioquic HTTP/3 下游鉴权/ACL/缓存）；zlquic native 引擎补齐 H3 请求对端 IPv4 回填。
+  - 热加载：`[[auth_policies]]`/`[[upstream_groups]]`/`[[upstreams]]`/`[[locations]]`/`[[redirects]]`/`[[headers]]`/`[[rewrites]]`/`[[sites]]` 以不可变运行时表快照原子换代（`ServerContext.publishTables`），H1/H2/H3 在途请求/流/回源链路均携带捕获代际读取旧快照的 location 参数、上游组与节点；H2/H3 回源会话池按代际隔离并回收旧空闲会话；监听端口/套件/`[[routes]]`/TLS 启停仍需重启；`[proxy]` 全局开关/前缀/参数热加载仍为原地更新，旧快照保留至进程退出（频繁 SIGHUP 会累积内存）；
+  - 端到端回归：`scripts/phase2_features_check.sh`（29 项：JWT/Bearer/Basic、CIDR/IPv4/IPv6 ACL（H1/H2C）、H1+H2C 缓存命中与 Set-Cookie 不缓存、SIGHUP 热加载响应头/鉴权策略/location ACL/路由与上游节点）与 `scripts/phase2_h3_check.sh`（12 项检查：aioquic HTTP/3 下游 Bearer/JWT、IPv4/IPv6 ACL、缓存捕获/命中、Set-Cookie 不缓存）。
 
 ## 5. Radix 动态路由
 

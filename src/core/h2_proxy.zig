@@ -107,6 +107,8 @@ pub const Link = struct {
     server_ctx: ?*anyopaque = null,
     /// 命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
     location_idx: u16 = ctx_mod.no_location,
+    /// 请求开始时捕获的路由快照代际。
+    table_gen: u64 = 0,
     /// 响应缓存捕获器（*handler/proxy_cache.Capture；仅缓存 location 的非 WS 流）。
     cache_fill: ?*@import("../handler/proxy_cache.zig").Capture = null,
     /// 响应头操作与占位符上下文（由 worker 在创建 Link 后注入）。
@@ -402,13 +404,15 @@ pub fn setTransformContextFromH1(
     link: *Link,
     server_ctx_ptr: *anyopaque,
     location_idx: u16,
+    table_gen: u64,
     peer_ip: []const u8,
     is_https: bool,
 ) void {
     const sc: *const server_context.ServerContext = @ptrCast(@alignCast(server_ctx_ptr));
     link.location_idx = location_idx;
+    link.table_gen = table_gen;
     link.resp_ops = &.{};
-    const locs = &sc.tables().locations;
+    const locs = &sc.tablesForGen(table_gen).locations;
     if (location_idx != ctx_mod.no_location and @as(usize, location_idx) < locs.count) {
         const loc = &locs.entries[location_idx];
         link.resp_ops = loc.respOps();

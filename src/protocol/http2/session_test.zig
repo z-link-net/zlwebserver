@@ -476,7 +476,7 @@ test "session: H2 firewall blocks blacklisted peer with in-frame 403 (no dispatc
     try std.testing.expectEqual(before + 1, firewall_mod.global.blocked.load(.monotonic));
 }
 
-test "session: H2 firewall allows unknown identity (zlstack phase-1) with 200" {
+test "session: H2 firewall rejects unknown identity by default" {
     var rx: [1024]u8 = undefined;
     var tx: [1024]u8 = undefined;
     const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -491,7 +491,7 @@ test "session: H2 firewall allows unknown identity (zlstack phase-1) with 200" {
 
     firewall_mod.global.loadList("10.1.2.3");
     defer firewall_mod.global.reset();
-    ctx.peer_known = false; // 身份未知 → 放行，不误杀
+    ctx.peer_known = false;
     ctx.peer_ip4 = 0;
 
     var p: usize = 0;
@@ -502,8 +502,8 @@ test "session: H2 firewall allows unknown identity (zlstack phase-1) with 200" {
 
     _ = try processHttp2(&ctx);
     const out = tx[0..ctx.tx_len];
-    try std.testing.expect(h2HasStr("Hello Final", out));
-    try std.testing.expect(!h2HasStr("forbidden", out));
+    try std.testing.expect(h2HasStr("forbidden", out));
+    try std.testing.expect(!h2HasStr("Hello Final", out));
 }
 
 test "session: H2 firewall rejects unknown peer with in-frame 403 when configured" {

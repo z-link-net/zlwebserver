@@ -111,7 +111,7 @@ pub fn startPendingH2Proxies(comptime Net: type, self: anytype, down_id: u64, dc
         // 代理响应压缩上下文（从下游 H1 请求头提取 accept-encoding；WS 不压缩）。
         h2_proxy.setCompressionContextFromH1(link, @ptrCast(dctx.server_ctx), link.req);
         var peer_buf: [64]u8 = undefined;
-        h2_proxy.setTransformContextFromH1(link, @ptrCast(dctx.server_ctx), s.proxy_location_idx, dctx.formatPeer(&peer_buf), dctx.h2_scheme_https);
+        h2_proxy.setTransformContextFromH1(link, @ptrCast(dctx.server_ctx), s.proxy_location_idx, s.table_gen, dctx.formatPeer(&peer_buf), dctx.h2_scheme_https);
         // 响应缓存捕获器由请求派发阶段按 location 缓存放行创建，随流进入 Link。
         if (s.cache_fill) |raw| {
             link.cache_fill = @ptrCast(@alignCast(raw));
@@ -119,7 +119,7 @@ pub fn startPendingH2Proxies(comptime Net: type, self: anytype, down_id: u64, dc
         }
         s.proxy_req = &.{}; // 所有权已转移给 Link
         link.location_idx = s.proxy_location_idx;
-        link.start_idx = @intCast(proxy_mod.selectStartForLocationFor(dctx.server_ctx, s.proxy_location_idx, dctx.peer_ip4, dctx.peer_known));
+        link.start_idx = @intCast(proxy_mod.selectStartForLocationGen(dctx.server_ctx, s.table_gen, s.proxy_location_idx, dctx.peer_ip4, dctx.peer_known));
         // 客户端在 HEADERS 上已半关闭：握手完成后关闭上游。
         link.ws_down_end = s.proxy_ws_down_end;
         s.proxy_ws_down_end = false;
@@ -142,22 +142,23 @@ pub fn startH2ProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx
         h2_proxy.failStreamDirect(dctx, s, link.stream_id, h2_proxy.status_bad_gateway);
         return;
     }
-    const idx = proxy_mod.selectNodeForLocationFor(dctx.server_ctx, link.location_idx, link.tries, link.start_idx) orelse {
+    const gen = link.table_gen;
+    const idx = proxy_mod.selectNodeForLocationGen(dctx.server_ctx, gen, link.location_idx, link.tries, link.start_idx) orelse {
         h2ProxyFailLink(Net, self, dctx, link, h2_proxy.status_bad_gateway);
         return;
     };
-    const node = proxy_mod.upstreamAtFor(dctx.server_ctx, idx) orelse {
+    const node = proxy_mod.upstreamAtGenFor(dctx.server_ctx, gen, idx) orelse {
         h2ProxyFailLink(Net, self, dctx, link, h2_proxy.status_bad_gateway);
         return;
     };
     if (node.proto == .h3) {
         link.node = @ptrCast(node);
-        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h2_link, @ptrCast(link), 0, link.req, node, link.location_idx)) {
+        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h2_link, @ptrCast(link), 0, link.req, node, link.location_idx, gen)) {
             link.h3_pending = true;
             return;
         }
         link.tries +%= 1;
-        if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, link.location_idx, link.tries, link.start_idx) != null) {
+        if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, gen, link.location_idx, link.tries, link.start_idx) != null) {
             startH2ProxyConnect(Net, self, down_id, dctx, link);
         } else {
             h2ProxyFailLink(Net, self, dctx, link, h2_proxy.status_bad_gateway);
@@ -195,9 +196,9 @@ pub fn startH2ProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx
     link.node = @ptrCast(node);
     Net.connectAsync(&slot.req) catch {
         slot.used = false;
-        proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, idx);
+        proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, gen, idx);
         link.tries +%= 1;
-        if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, link.location_idx, link.tries, link.start_idx) != null) {
+        if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, gen, link.location_idx, link.tries, link.start_idx) != null) {
             respawnPendingLeader(Net, self, link, link.tries);
             startH2ProxyConnect(Net, self, down_id, dctx, link);
         } else {
@@ -210,7 +211,7 @@ pub fn startH2ProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx
         .conn_id = down_id,
         .slot = slot_idx,
         .node_idx = @intCast(idx),
-        .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsForLocation(dctx.server_ctx, link.location_idx).connect_timeout_ns,
+        .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsForLocationGen(dctx.server_ctx, gen, link.location_idx).connect_timeout_ns,
         .kind = .h2_stream,
         .stream_idx = @intCast(link.stream_idx),
         .pending_slot = link.pending_slot,
@@ -282,16 +283,16 @@ pub fn serviceH2Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
     if (err_opt == null and up_opt != null) {
         finishH2ProxyBridge(Net, self, up_opt.?, dctx, l) catch |err| {
             std.log.warn("Proxy(H2): 建桥失败 conn={}: {}", .{ e.conn_id, err });
-            if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, e.node_idx);
+            if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, l.table_gen, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, l.table_gen, e.node_idx);
             abandonPendingLeader(Net, self, l);
             failPendingBySlot(Net, self, e.pending_slot, e.pending_epoch, h2_proxy.status_bad_gateway);
             h2ProxyFailLink(Net, self, dctx, l, h2_proxy.status_bad_gateway);
         };
         return true;
     }
-    if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, e.node_idx);
+    if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, l.table_gen, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, l.table_gen, e.node_idx);
     l.tries +%= 1;
-    if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, l.location_idx, l.tries, l.start_idx) != null) {
+    if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, l.table_gen, l.location_idx, l.tries, l.start_idx) != null) {
         respawnPendingLeader(Net, self, l, l.tries);
         startH2ProxyConnect(Net, self, e.conn_id, dctx, l);
     } else {
@@ -792,7 +793,7 @@ fn bindLinkToSessionImpl(
     link.sess_sid = sid;
     entry.links += 1;
     entry.idle_since = 0;
-    const link_idle = proxy_mod.paramsForLocation(uctx.server_ctx, link.location_idx).bridge_idle_ns;
+    const link_idle = proxy_mod.paramsForLocationGen(uctx.server_ctx, link.table_gen, link.location_idx).bridge_idle_ns;
     if (link_idle > entry.idle_limit_ns) entry.idle_limit_ns = link_idle;
     flushH2SessionOutput(Net, self, slot, entry, uctx);
     if (comptime kind == .h3) {
@@ -1627,6 +1628,7 @@ pub fn startH1H2(
     };
     dctx.h1_link = @ptrCast(link);
     link.location_idx = dctx.location_idx;
+    link.table_gen = dctx.table_gen;
     dctx.state = .ProxyConnecting;
     dctx.keep_alive = false;
     link.started = true;
@@ -1661,11 +1663,11 @@ pub fn startH1H2(
     link.node = @ptrCast(node);
     Net.connectAsync(&slot.req) catch {
         slot.used = false;
-        proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, node_idx);
+        proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, node_idx);
         dctx.h1_link = null;
         h1_h2_proxy.destroy(link);
         dctx.proxy_tries +%= 1;
-        if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
+        if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
             self.startProxyConnect(down_id, dctx);
         } else {
             h1Fail502(Net, self, dctx);
@@ -1917,13 +1919,13 @@ pub fn serviceH1Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
         return true;
     }
     if (err_opt == null and up_opt != null) {
-        if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| {
+        if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |node| {
             finishH1SessionBridge(Net, self, up_opt.?, dctx, l, node) catch |err| {
                 std.log.warn("Proxy(H1→H2): 建会话失败 conn={}: {}", .{ e.conn_id, err });
                 dctx.h1_link = null;
                 h1_h2_proxy.destroy(l);
                 dctx.proxy_tries +%= 1;
-                if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
+                if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
                     self.startProxyConnect(e.conn_id, dctx);
                 } else {
                     h1Fail502(Net, self, dctx);
@@ -1932,11 +1934,11 @@ pub fn serviceH1Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
             return true;
         }
     }
-    if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, e.node_idx);
+    if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx);
     dctx.h1_link = null;
     h1_h2_proxy.destroy(l);
     dctx.proxy_tries +%= 1;
-    if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
+    if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
         self.startProxyConnect(e.conn_id, dctx);
     } else {
         h1Fail502(Net, self, dctx);

@@ -237,7 +237,7 @@ cache_ttl_secs = 60                  # 可选：[0, 86400]，0/缺省=不缓存�
 - 请求侧改写（头操作/`forwarded_headers`/`strip_prefix`/设置 Host）命中时：H1 下游截断为单请求并注入 `Connection: close`（WS Upgrade 例外）；H2/H3 按流独立应用；
 - 响应头操作贯通 H1 响应过滤器、H2/H3 流级代理与 H1 下游 `h3://` 回源；H2/H3 WS 握手响应头暂不应用；
 - 访问控制与鉴权（Phase 2）：`allow`/`deny` 支持 IPv4/IPv6 CIDR 文本（裸地址视为 /32 或 /128），按「deny 命中拒绝 → allow 非空必须命中 → 否则放行」判定；配置 ACL 时未知对端（`peer_known=false`）fail-closed 拒绝；`auth` 绑定 `[[auth_policies]]` 策略，未命中/无效凭据返回 `401 Unauthorized` + `WWW-Authenticate`（不记录、不回显凭据）；统一分发顺序为 防火墙 → location ACL → 令牌桶限流 → 鉴权（H1/H2/H3 一致，H2/H3 以帧内状态码返回，H1 401 文本响应 + close）；
-- 代理缓存（Phase 2）：`cache_ttl_secs > 0` 时启用每 Worker 有界内存 LRU（256 条 / 8 MiB / 单条 ≤512 KiB，无跨核锁）；键含表代际 + location 索引 + 方法 + Host + 路径/查询 + `Accept-Encoding`；仅缓存 GET 200 且带 `Content-Length` 的响应，带 `Set-Cookie`/`Cache-Control: no-store|private|no-cache|max-age=0`/`Transfer-Encoding` 或 `Vary` 含 `Accept-Encoding` 之外字段的响应不缓存；不缓存带 `Authorization` 的请求及绑定鉴权的 location；命中时回写 `Age` 头；H1/H2/H3 下游均接入缓存命中/回源捕获（H2/H3 仅对无响应头操作的 location 捕获原始响应，带响应头操作时 H2/H3 回源不写缓存，但可复用 H1 写入的缓存）；缓存内容在 `resp_ops` 之后存储/命中（H1 经响应过滤器，H2/H3 仅无 resp_ops 时原始响应等价）；
+- 代理缓存（Phase 2）：`cache_ttl_secs > 0` 时启用每 Worker 有界内存 LRU（256 条 / 8 MiB / 单条 ≤512 KiB，无跨核锁）；键含表代际 + location 索引 + 方法 + Host + 路径/查询 + `Accept-Encoding`；仅缓存 GET 200 且带 `Content-Length` 的响应，带 `Set-Cookie`/`Cache-Control: no-store|private|no-cache|max-age=0`/`Transfer-Encoding` 或 `Vary` 含 `Accept-Encoding` 之外字段的响应不缓存；源站 `Cache-Control: max-age` 小于 location TTL 时按更短者缓存；请求携带 `Cache-Control: no-cache|no-store|max-age=0` 或 `Pragma: no-cache` 跳过缓存命中（下次回源覆盖）；不缓存带 `Authorization` 的请求及绑定鉴权的 location；命中时回写 `Age` 头；H1/H2/H3 下游均接入缓存命中/回源捕获（H2/H3 仅对无响应头操作的 location 捕获原始响应，带响应头操作时 H2/H3 回源不写缓存，但可复用 H1 写入的缓存）；缓存内容在 `resp_ops` 之后存储/命中（H1 经响应过滤器，H2/H3 仅无 resp_ops 时原始响应等价）；
 - 容量：最多 64 条 location、每方向最多 16 条头操作、每 location 最多 16 条 allow / 16 条 deny；违规/未定义组/空组/非法头操作/未知鉴权策略/非法 CIDR/缓存 TTL 超界均在 `Config.validate()` fail-closed；`[[locations]]`/`[[upstream_groups]]`/`[[auth_policies]]` 支持 SIGHUP 热加载（快照换代）。详见 [09_location_routing_design.md](../09_location_routing_design.md)。
 
 ### 6.8 `[[auth_policies]]`（鉴权策略，Phase 2）
@@ -264,6 +264,7 @@ leeway_secs = 5                        # 可选：exp/nbf 时钟偏差容忍（0
 ```
 
 - `type` 缺省按 `basic`，非法值告警后保持默认；basic 凭据必须含 `:` 且用户名非空，bearer 令牌列表非空，jwt 密钥非空；策略数上限 32。
+- `type` 取值非法（非 basic/bearer/jwt）配置校验期直接拒绝（`InvalidAuthPolicyType`），不会静默回退。
 - JWT 必须包含 `exp`（过期拒绝），可选 `nbf`；签名使用 HMAC-SHA256 常量时间比较；Authorization 方案须为 `Bearer`（大小写不敏感）。
 - 401 响应携带 `WWW-Authenticate: Basic realm="..."`（basic）或 `Bearer realm="..."`（bearer/jwt），正文不包含凭据。
 - 支持 SIGHUP 热加载（随运行时表快照换代）；摘要：鉴权仅支持 Basic/Bearer/HS256 JWT，未实现 OAuth/OIDC 与 forward-auth 外发请求。
@@ -274,7 +275,7 @@ leeway_secs = 5                        # 可选：exp/nbf 时钟偏差容忍（0
 
 ## 8. `[firewall]`（L3/L4 CIDR 黑白名单，默认关）
 
-`enabled`(false)、`blacklist`（逗号分隔 IPv4/IPv6 CIDR 拒绝名单，如 `"192.0.2.10, 10.0.0.0/8, 2001:db8::/32"`；裸地址视为 /32 或 /128）、`allowlist`（逗号分隔 IPv4/IPv6 CIDR 允许名单，可选）、`unknown_peer`（`"allow"`，可选 `"reject"`）、`max_entries`（1024，两个名单各自运行时上限 `[1,1024]`）。判定：`deny` 命中即拒绝；`allowlist` 非空时仅允许命中项且未知对端（`peer_known=false`）一律拒绝；`allowlist` 为空时未知对端按 `unknown_peer` 处理。posix 后端支持 IPv4 与原生 IPv6 对端身份（H1/H2）；H3 对端地址由 QUIC 引擎透传（当前引擎接口仅提供 IPv4），zlstack 后端仍无对端身份。`enabled=false` 时策略不生效；非法 CIDR 条目告警跳过。示例：
+`enabled`(false)、`blacklist`（逗号分隔 IPv4/IPv6 CIDR 拒绝名单，如 `"192.0.2.10, 10.0.0.0/8, 2001:db8::/32"`；裸地址视为 /32 或 /128）、`allowlist`（逗号分隔 IPv4/IPv6 CIDR 允许名单，可选）、`unknown_peer`（`"allow"`，可选 `"reject"`）、`max_entries`（1024，两个名单各自运行时上限 `[1,1024]`）。判定：`deny` 命中即拒绝；`allowlist` 非空时仅允许命中项且未知对端（`peer_known=false`）一律拒绝；`allowlist` 为空时未知对端按 `unknown_peer` 处理。posix 后端支持 IPv4 与原生 IPv6 对端身份（H1/H2）；H3 对端地址由 QUIC 引擎透传 IPv4 + 原生 IPv6（native/hybrid），zlstack 后端仍无对端身份；per-IP 令牌桶支持 IPv6 键。`enabled=false` 时策略不生效；非法 CIDR 条目告警跳过。示例：
 
 ```toml
 [firewall]

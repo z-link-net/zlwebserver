@@ -293,6 +293,7 @@ pub fn start(
     h1_request: []const u8,
     node: *proxy_types.UpstreamNode,
     location_idx: u16,
+    table_gen: u64,
 ) bool {
     _ = Net;
     if (self.h3_up_count >= self.h3_up_tasks.len) return false;
@@ -313,7 +314,7 @@ pub fn start(
     const cfg = self.server_ctx.proxy;
     const ca_str = cfg.caFile();
     const ca_opt: ?[]const u8 = if (ca_str.len > 0) ca_str else null;
-    const timeout_ns: u64 = @intCast(@max(proxy_mod.paramsForLocation(self.server_ctx, location_idx).connect_timeout_ns, 1));
+    const timeout_ns: u64 = @intCast(@max(proxy_mod.paramsForLocationGen(self.server_ctx, table_gen, location_idx).connect_timeout_ns, 1));
     const authority = if (parsed.authority.len > 0) parsed.authority else node.host;
     const is_ws = parsed.ws;
     const now_ns = time_util.monotonicNowNs();

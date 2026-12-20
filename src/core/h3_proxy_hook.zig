@@ -24,8 +24,12 @@ pub const ProxyIntent = struct {
     ws: bool = false,
     /// 命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
     location_idx: u16 = ctx_mod.no_location,
-    /// 对端 IPv4 身份与请求 scheme（转发头占位符用）。
+    /// 请求派发时捕获的路由快照代际（热加载后该流继续读旧快照）。
+    table_gen: u64 = 0,
+    /// 对端 IPv4/IPv6 身份与请求 scheme（ACL/转发头占位符用）。
     peer_ip4: u32 = 0,
+    peer_ip6: [16]u8 = [_]u8{0} ** 16,
+    peer_is_v6: bool = false,
     peer_known: bool = false,
     scheme: []const u8 = "https",
 };

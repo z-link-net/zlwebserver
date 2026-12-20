@@ -570,6 +570,8 @@ pub const Config = struct {
         if (self.firewall.max_entries == 0 or self.firewall.max_entries > 1024) { // allow-hardcoded: 校验边界
             return error.InvalidFirewallMaxEntries;
         }
+        try validateFirewallCidrList(self.firewall.blacklist, "blacklist");
+        try validateFirewallCidrList(self.firewall.allowlist, "allowlist");
 
         if (self.tuning.metrics_interval_ms < 100 or self.tuning.metrics_interval_ms > 60_000) { // allow-hardcoded: 校验边界
             return error.InvalidMetricsInterval;
@@ -647,6 +649,20 @@ pub const Config = struct {
         return count;
     }
 
+    /// [firewall] 黑白名单条目校验：非法 CIDR fail-closed（避免 allowlist 拼写错误导致静默失效）。
+    fn validateFirewallCidrList(csv: []const u8, section: []const u8) !void {
+        const ip_acl = @import("ip_acl.zig");
+        var it = std.mem.splitScalar(u8, csv, ',');
+        while (it.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " \t\r");
+            if (trimmed.len == 0) continue;
+            if (ip_acl.parseCidr(trimmed) == null) {
+                std.log.warn("config: firewall.{s} invalid CIDR '{s}'", .{ section, trimmed });
+                return error.InvalidFirewallCidr;
+            }
+        }
+    }
+
     fn authPolicyExists(policies: []const types.AuthPolicyConfig, name: []const u8) bool {
         for (policies) |p| {
             if (std.mem.eql(u8, p.name, name)) return true;
@@ -660,6 +676,7 @@ pub const Config = struct {
             return error.AuthPolicyCapacityExceeded;
         }
         for (self.auth_policies.items, 0..) |p, i| {
+            if (p.invalid_type) return error.InvalidAuthPolicyType;
             if (!types.validAuthPolicyName(p.name)) return error.InvalidAuthPolicyName;
             if (!types.validAuthRealm(p.realm)) return error.InvalidAuthRealm;
             for (self.auth_policies.items[0..i]) |prev| {

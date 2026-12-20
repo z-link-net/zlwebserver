@@ -43,7 +43,7 @@ pub const Firewall = struct {
     allow_count: usize = 0,
     /// 运行时有效容量（<= 编译期容量，分别作用于两个名单）
     capacity: usize = max_blacklist,
-    unknown_peer: UnknownPeerPolicy = .allow,
+    unknown_peer: UnknownPeerPolicy = .reject,
     /// 命中拦截计数（观测）
     blocked: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
@@ -78,9 +78,9 @@ pub const Firewall = struct {
         self.capacity = @min(@max(entries, 1), max_blacklist);
     }
 
-    /// 从逗号分隔黑名单加载；非空有效条目使 enabled=true。
+    /// 从逗号分隔黑名单加载；非空有效条目使 enabled=true，未知对端默认拒绝。
     pub fn loadList(self: *Firewall, csv: []const u8) void {
-        self.configure(true, csv, .allow);
+        self.configure(true, csv, .reject);
     }
 
     /// 兼容入口：仅配置黑名单（allowlist 置空）。
@@ -217,7 +217,7 @@ test "firewall: Firewall parses IPv4 in network byte order" {
     try std.testing.expectEqual(@as(?u32, null), parseIp4("256.0.0.1"));
 }
 
-test "firewall: Firewall blocks blacklisted IPv4 and allows unknown identity" {
+test "firewall: Firewall blocks blacklisted IPv4 and unknown identity by default" {
     var fw = Firewall{};
     fw.loadList("192.168.1.100, 10.0.0.1");
     try std.testing.expect(fw.enabled);
@@ -235,14 +235,14 @@ test "firewall: Firewall blocks blacklisted IPv4 and allows unknown identity" {
         .rx_buffer = rx[0..],
         .tx_buffer = tx[0..],
     };
-    // 身份未知（zlstack 一期）→ 放行
+    // 身份未知默认拒绝，避免黑名单被未知身份绕过
     ctx.peer_known = false;
-    try std.testing.expect(fw.allowCtx(&ctx));
+    try std.testing.expect(!fw.allowCtx(&ctx));
     // 已知且在黑名单 → 拒绝
     ctx.peer_known = true;
     ctx.peer_ip4 = ip;
     try std.testing.expect(!fw.allowCtx(&ctx));
-    try std.testing.expectEqual(@as(u64, 1), fw.blocked.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), fw.blocked.load(.monotonic));
 }
 
 test "firewall: Firewall disabled by default allows all" {

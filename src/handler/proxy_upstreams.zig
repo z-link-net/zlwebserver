@@ -262,9 +262,19 @@ pub fn resetUpstreamsForTest() void {
     resetUpstreamsForTestFor(&server_context.global);
 }
 
+/// 按请求表代际取上游表（仅读取/原子状态更新；旧快照保留至关停）。
+fn stateForGen(server_ctx: *server_context.ServerContext, table_gen: u64) *server_context.UpstreamState {
+    return &server_ctx.tablesMutForGen(table_gen).upstreams;
+}
+
 /// 组内选点：从 start 偏移起线性尝试第 tried 次（跳过死亡节点）。
 pub fn selectNodeInGroupFor(server_ctx: *server_context.ServerContext, group_idx: u8, tried: u8, start: usize) ?usize {
-    const s = state(server_ctx);
+    return selectNodeInGroupGenFor(server_ctx, 0, group_idx, tried, start);
+}
+
+/// 按表代际的组内选点。
+pub fn selectNodeInGroupGenFor(server_ctx: *server_context.ServerContext, table_gen: u64, group_idx: u8, tried: u8, start: usize) ?usize {
+    const s = stateForGen(server_ctx, table_gen);
     if (group_idx >= s.group_count) return null;
     const g = &s.groups[group_idx];
     const count: usize = g.node_count;
@@ -363,7 +373,12 @@ fn ipHashBaseGroup(s: *server_context.UpstreamState, g: *server_context.Upstream
 
 /// 按组策略计算选点基准（返回组内偏移；调用方再经 selectNodeInGroupFor 跳过死亡节点）。
 pub fn selectStartForGroup(server_ctx: *server_context.ServerContext, group_idx: u8, client_ip: u32, peer_known: bool) usize {
-    const s = state(server_ctx);
+    return selectStartForGroupGen(server_ctx, 0, group_idx, client_ip, peer_known);
+}
+
+/// 按表代际的组内选点基准。
+pub fn selectStartForGroupGen(server_ctx: *server_context.ServerContext, table_gen: u64, group_idx: u8, client_ip: u32, peer_known: bool) usize {
+    const s = stateForGen(server_ctx, table_gen);
     if (group_idx >= s.group_count) return 0;
     const g = &s.groups[group_idx];
     return switch (g.strategy) {
@@ -385,26 +400,49 @@ pub fn selectStart(client_ip: u32, peer_known: bool) usize {
 
 /// 由 location 索引解析上游组索引；未命中 location 走隐式默认组。
 pub fn groupIndexForLocationFor(server_ctx: *server_context.ServerContext, location_idx: u16) ?u8 {
-    const s = state(server_ctx);
-    const locs = &server_ctx.tables().locations;
+    return groupIndexForLocationGen(server_ctx, 0, location_idx);
+}
+
+/// 按表代际由 location 索引解析上游组索引。
+pub fn groupIndexForLocationGen(server_ctx: *server_context.ServerContext, table_gen: u64, location_idx: u16) ?u8 {
+    const s = stateForGen(server_ctx, table_gen);
+    const locs = &server_ctx.tablesForGen(table_gen).locations;
     if (location_idx != ctx_mod.no_location and @as(usize, location_idx) < locs.count) {
         const loc = &locs.entries[location_idx];
         if (loc.upstream_group < s.group_count) return loc.upstream_group;
         return null;
     }
-    return defaultGroupIndexFor(server_ctx);
+    if (s.default_group_idx == 0xff or s.default_group_idx >= s.group_count) return null;
+    return s.default_group_idx;
 }
 
 /// 按 location 语义选点基准（H2/H3 Link 与 H1 首次建连共用）。
 pub fn selectStartForLocationFor(server_ctx: *server_context.ServerContext, location_idx: u16, client_ip: u32, peer_known: bool) usize {
-    const g = groupIndexForLocationFor(server_ctx, location_idx) orelse return 0;
-    return selectStartForGroup(server_ctx, g, client_ip, peer_known);
+    return selectStartForLocationGen(server_ctx, 0, location_idx, client_ip, peer_known);
+}
+
+/// 按表代际的 location 选点基准。
+pub fn selectStartForLocationGen(server_ctx: *server_context.ServerContext, table_gen: u64, location_idx: u16, client_ip: u32, peer_known: bool) usize {
+    const g = groupIndexForLocationGen(server_ctx, table_gen, location_idx) orelse return 0;
+    return selectStartForGroupGen(server_ctx, table_gen, g, client_ip, peer_known);
 }
 
 /// 按 location 语义选点（限定在对应上游组内）。
 pub fn selectNodeForLocationFor(server_ctx: *server_context.ServerContext, location_idx: u16, tried: u8, start: usize) ?usize {
-    const g = groupIndexForLocationFor(server_ctx, location_idx) orelse return null;
-    return selectNodeInGroupFor(server_ctx, g, tried, start);
+    return selectNodeForLocationGen(server_ctx, 0, location_idx, tried, start);
+}
+
+/// 按表代际的 location 选点。
+pub fn selectNodeForLocationGen(server_ctx: *server_context.ServerContext, table_gen: u64, location_idx: u16, tried: u8, start: usize) ?usize {
+    const g = groupIndexForLocationGen(server_ctx, table_gen, location_idx) orelse return null;
+    return selectNodeInGroupGenFor(server_ctx, table_gen, g, tried, start);
+}
+
+/// 按表代际取上游节点指针（旧快照保留至关停，指针在在途流期间稳定）。
+pub fn upstreamAtGenFor(server_ctx: *server_context.ServerContext, table_gen: u64, i: usize) ?*UpstreamNode {
+    const s = stateForGen(server_ctx, table_gen);
+    if (i >= s.count) return null;
+    return &s.nodes[i];
 }
 
 /// 节点所属组的 unhealthy_after 阈值；无组信息时回落 [proxy] 默认值。
@@ -425,9 +463,16 @@ pub fn unhealthyAfterForNodePtrFor(server_ctx: *server_context.ServerContext, no
 
 /// 标记节点失败一次（按所属组阈值决定是否下线）。
 pub fn markUpstreamUnhealthyFor(server_ctx: *server_context.ServerContext, node_idx: usize) void {
-    if (upstreamAtFor(server_ctx, node_idx)) |node| {
-        node.markUnhealthy(unhealthyAfterForNodeFor(server_ctx, node_idx));
-    }
+    markUpstreamUnhealthyGenFor(server_ctx, 0, node_idx);
+}
+
+/// 按表代际标记节点失败一次（仅操作旧快照节点原子状态）。
+pub fn markUpstreamUnhealthyGenFor(server_ctx: *server_context.ServerContext, table_gen: u64, node_idx: usize) void {
+    const s = stateForGen(server_ctx, table_gen);
+    if (node_idx >= s.count) return;
+    const node = &s.nodes[node_idx];
+    const threshold = if (node.group_idx < s.group_count) s.groups[node.group_idx].unhealthy_after else server_ctx.proxy.params.unhealthy_after;
+    node.markUnhealthy(threshold);
 }
 
 /// A 层 handler 入口：把请求标记为「代理待建桥」，交由 worker 异步驱动。
@@ -437,9 +482,9 @@ pub fn beginProxy(ctx: *ctx_mod.RequestContext) void {
     ctx.proxy_started = false;
     ctx.proxy_node = null;
     // 不清 proxy_buf：零拷贝分离前已捕获的完整请求负载须保留至建桥。
-    const group_opt = groupIndexForLocationFor(ctx.server_ctx, ctx.location_idx);
+    const group_opt = groupIndexForLocationGen(ctx.server_ctx, ctx.table_gen, ctx.location_idx);
     ctx.proxy_group_idx = group_opt orelse ctx_mod.no_group;
-    const start = if (group_opt) |g| selectStartForGroup(ctx.server_ctx, g, ctx.peer_ip4, ctx.peer_known) else 0;
+    const start = if (group_opt) |g| selectStartForGroupGen(ctx.server_ctx, ctx.table_gen, g, ctx.peer_ip4, ctx.peer_known) else 0;
     ctx.proxy_start_idx = @intCast(start);
     ctx.state = .ProxyConnecting;
 }

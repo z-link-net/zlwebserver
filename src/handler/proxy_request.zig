@@ -43,7 +43,20 @@ pub fn transformFor(
     peer_ip: []const u8,
     peer_known: bool,
 ) ?LocationTransform {
-    const s = &server_ctx.tables().locations;
+    return transformForGen(server_ctx, 0, location_idx, host, scheme, peer_ip, peer_known);
+}
+
+/// 按请求表代际构造请求侧变换参数（热加载后在途 H2/H3 流继续读旧快照）。
+pub fn transformForGen(
+    server_ctx: *const server_context.ServerContext,
+    table_gen: u64,
+    location_idx: u16,
+    host: []const u8,
+    scheme: []const u8,
+    peer_ip: []const u8,
+    peer_known: bool,
+) ?LocationTransform {
+    const s = &server_ctx.tablesForGen(table_gen).locations;
     if (location_idx == ctx_mod.no_location or @as(usize, location_idx) >= s.count) return null;
     const loc = &s.entries[location_idx];
     return .{

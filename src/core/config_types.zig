@@ -77,6 +77,8 @@ pub const AuthPolicyType = enum {
 pub const AuthPolicyConfig = struct {
     name: []const u8 = "",
     kind: AuthPolicyType = .basic,
+    /// 解析期发现 type 取值非法（校验期 fail-closed 拒绝）。
+    invalid_type: bool = false,
     realm: []const u8 = "restricted",
     /// Basic：逗号分隔的 `user:pass` 列表。
     credentials: []const u8 = "",
@@ -471,7 +473,7 @@ pub const GuardConfig = struct {
     per_ip_probe: usize = 16,
 };
 
-/// L3/L4 防火墙配置（[firewall] 段）：默认关闭；未知对端默认放行。
+/// L3/L4 防火墙配置（[firewall] 段）：默认关闭；启用后未知对端默认拒绝。
 pub const FirewallConfig = struct {
     enabled: bool = false,
     /// 逗号分隔 IPv4/IPv6 CIDR 黑名单（如 "1.2.3.4, 10.0.0.0/8, 2001:db8::/32"）
@@ -479,7 +481,7 @@ pub const FirewallConfig = struct {
     /// 逗号分隔 IPv4/IPv6 CIDR 白名单；非空时仅允许命中项（未知对端一律拒绝）。
     allowlist: []const u8 = "",
     /// peer_known=false（包括无 IPv4 身份的后端）时的决策。
-    unknown_peer: @import("../filter/firewall.zig").UnknownPeerPolicy = .allow,
+    unknown_peer: @import("../filter/firewall.zig").UnknownPeerPolicy = .reject,
     /// 每个名单的条目运行时上限（不得超过编译期容量 1024）
     max_entries: usize = 1024, // allow-hardcoded: 防火墙默认值单一事实源
 };

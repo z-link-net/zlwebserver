@@ -28,6 +28,8 @@ pub const Link = struct {
     start_idx: u16 = 0,
     /// 命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
     location_idx: u16 = @import("../pipeline/context.zig").no_location,
+    /// 请求开始时捕获的路由快照代际。
+    table_gen: u64 = 0,
     down_gone: bool = false,
     started: bool = false,
     done: bool = false,

@@ -97,11 +97,13 @@ pub const Link = struct {
     retry_connect: bool = false,
     /// 命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
     location_idx: u16 = @import("../pipeline/context.zig").no_location,
+    /// 请求开始时捕获的路由快照代际。
+    table_gen: u64 = 0,
     /// 响应缓存捕获器（*handler/proxy_cache.Capture；非 WS 缓存 location）。
     cache_fill: ?*@import("../handler/proxy_cache.zig").Capture = null,
     /// 响应头操作与占位符上下文（由 worker 在 enqueue 时注入）。
     resp_ops: []const header_ops.Op = &.{},
-    ph_peer: [16]u8 = undefined,
+    ph_peer: [64]u8 = undefined,
     ph_peer_len: u8 = 0,
     ph_host: [256]u8 = undefined,
     ph_host_len: u16 = 0,
@@ -134,22 +136,22 @@ pub fn setTransformContext(
     link: *Link,
     server_ctx_ptr: *anyopaque,
     location_idx: u16,
+    table_gen: u64,
     host: []const u8,
     scheme: []const u8,
-    peer_ip4: u32,
-    peer_known: bool,
+    peer_ip: []const u8,
 ) void {
     const sc: *const server_context.ServerContext = @ptrCast(@alignCast(server_ctx_ptr));
     link.location_idx = location_idx;
+    link.table_gen = table_gen;
     link.resp_ops = &.{};
-    const locs = &sc.tables().locations;
+    const locs = &sc.tablesForGen(table_gen).locations;
     if (location_idx != @import("../pipeline/context.zig").no_location and @as(usize, location_idx) < locs.count) {
         link.resp_ops = locs.entries[location_idx].respOps();
     }
-    var peer_buf: [16]u8 = undefined;
-    const peer = header_ops.formatPeerIp4(&peer_buf, peer_ip4, peer_known);
-    link.ph_peer_len = @intCast(peer.len);
-    @memcpy(link.ph_peer[0..peer.len], peer);
+    const peer_len = @min(peer_ip.len, link.ph_peer.len);
+    link.ph_peer_len = @intCast(peer_len);
+    @memcpy(link.ph_peer[0..peer_len], peer_ip[0..peer_len]);
     const hlen = @min(host.len, link.ph_host.len);
     @memcpy(link.ph_host[0..hlen], host[0..hlen]);
     link.ph_host_len = @intCast(hlen);

@@ -110,6 +110,8 @@ pub const H2StreamState = struct {
     proxy_location_idx: u16 = no_location,
     /// H2 流级代理的响应缓存捕获器（*handler/proxy_cache.Capture；流结束/复用时清理）。
     cache_fill: ?*anyopaque = null,
+    /// 本流请求开始时捕获的路由快照代际（热加载后在途流继续读旧快照）。
+    table_gen: u64 = 0,
 
     pub fn getPath(self: *const H2StreamState) []const u8 {
         return self.path_buf[0..self.path_len];
@@ -142,6 +144,7 @@ pub const H2StreamState = struct {
         self.proxy_ws_down_end = false;
         self.proxy_location_idx = no_location;
         self.cache_fill = null;
+        self.table_gen = 0;
         self.pend_borrowed = null;
         self.pend_off = 0;
         self.pend_fin = false;
@@ -334,6 +337,8 @@ pub const RequestContext = struct {
     auth_present: bool = false,
     /// 入站请求是否携带 Upgrade 头（WebSocket 升级不参与缓存）。
     upgrade_present: bool = false,
+    /// 入站请求携带 Cache-Control: no-cache/no-store 或 Pragma: no-cache（跳过缓存命中）。
+    cache_request_bypass: bool = false,
     /// 所属 Worker 的代理缓存（*handler/proxy_cache.WorkerCache）；未启用/非代理为空。
     proxy_cache: ?*anyopaque = null,
     /// 本请求命中 location 的缓存 TTL（秒，0 = 不缓存）。
@@ -690,6 +695,7 @@ pub const RequestContext = struct {
         self.auth_header = "";
         self.auth_present = false;
         self.upgrade_present = false;
+        self.cache_request_bypass = false;
         self.cache_ttl_secs = 0;
         self.cache_fill = null;
         self.cache_hit = false;

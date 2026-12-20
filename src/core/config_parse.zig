@@ -616,7 +616,9 @@ fn parseAuthPolicyKey(self: *Config, key: []const u8, val: []const u8) !void {
     if (std.mem.eql(u8, key, "type")) {
         if (types.AuthPolicyType.parse(val)) |kind| {
             last.kind = kind;
+            last.invalid_type = false;
         } else {
+            last.invalid_type = true;
             std.log.warn("config: auth_policies.type={s} invalid (basic|bearer|jwt)", .{val});
         }
         return;

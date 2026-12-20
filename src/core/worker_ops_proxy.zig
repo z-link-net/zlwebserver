@@ -150,11 +150,11 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         self.proxyFail502(down_id, dctx);
         return;
     }
-    const idx = proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) orelse {
+    const idx = proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) orelse {
         self.proxyFail502(down_id, dctx);
         return;
     };
-    const node = proxy_mod.upstreamAtFor(dctx.server_ctx, idx) orelse {
+    const node = proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, idx) orelse {
         self.proxyFail502(down_id, dctx);
         return;
     };
@@ -172,13 +172,13 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
             )) |f| @ptrCast(f) else null;
         }
         // 由非阻塞任务流式合成响应并经 bridgeForward 写出。
-        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h1_ctx, @ptrCast(dctx), dctx.id, dctx.proxy_buf, node, dctx.location_idx)) {
+        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h1_ctx, @ptrCast(dctx), dctx.id, dctx.proxy_buf, node, dctx.location_idx, dctx.table_gen)) {
             dctx.synthetic_upstream = true;
             dctx.synthetic_tunnel = @import("worker_ops_h3_upstream.zig").ownerIsTunnel(self, @ptrCast(dctx));
             return;
         }
         dctx.proxy_tries +%= 1;
-        if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
+        if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
             self.startProxyConnect(down_id, dctx);
         } else {
             self.proxyFail502(down_id, dctx);
@@ -205,9 +205,9 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         slot.used = false;
         // 同步失败（如 ECONNREFUSED 立即返回）：与异步失败同口径，标记节点并轮换
         // 下一节点；直接 502 会让多上游容灾在"同步拒绝"路径上失效。
-        if (proxy_mod.upstreamAtFor(dctx.server_ctx, idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, idx);
+        if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, idx);
         dctx.proxy_tries +%= 1;
-        if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
+        if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
             self.startProxyConnect(down_id, dctx);
         } else {
             self.proxyFail502(down_id, dctx);
@@ -369,15 +369,15 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
         }
         if (err_opt == null and up_opt != null) {
             // 记录命中节点供建桥后增量 active_conns（least_conn）。
-            dctx.proxy_node = if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |n| @ptrCast(n) else null;
+            dctx.proxy_node = if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |n| @ptrCast(n) else null;
             self.finishProxyBridge(e.conn_id, dctx, up_opt.?) catch |err| {
                 std.log.warn("Proxy: 建桥失败 conn={}: {}", .{ e.conn_id, err });
-                if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, e.node_idx);
+                if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx);
                 dctx.close_reason = .bridge_error;
                 self.closeConnection(e.conn_id); // P1 级联会一并关闭已注册的上游端
             };
             if (self.conn_map.get(up_opt.?)) |uctx| {
-                if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| {
+                if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |node| {
                     if (node.proto == .udp or node.proto == .unix_dgram) {
                         uctx.is_dgram = true;
                     }
@@ -386,7 +386,7 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
             continue;
         }
         // 真实失败：标记节点并轮换下一尝试（全灭 → startProxyConnect 内部 502 收敛）。
-        if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, e.node_idx);
+        if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx);
         dctx.proxy_tries +%= 1;
         self.startProxyConnect(e.conn_id, dctx);
     }

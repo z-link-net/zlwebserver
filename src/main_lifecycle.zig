@@ -237,9 +237,9 @@ fn applyHotReload(server_ctx: *server_context.ServerContext) void {
             guard_mod.global.configurePerIp(nc.guard.per_ip_rate, nc.guard.per_ip_burst);
             firewall_mod.global.setMaxEntries(nc.firewall.max_entries);
             firewall_mod.global.configureRules(nc.firewall.enabled, nc.firewall.blacklist, nc.firewall.allowlist, nc.firewall.unknown_peer);
-            if (nc.firewall.enabled and nc.firewall.unknown_peer == .allow) std.log.warn("firewall: unknown peer identities bypass the IPv4 blacklist", .{});
-            if (nc.firewall.enabled and nc.firewall.unknown_peer == .reject) std.log.warn("firewall: rejecting peers without IPv4 identity; zlstack and unsupported IPv6 paths may all receive 403", .{});
-            if (nc.guard.per_ip_rate > 0) std.log.warn("guard: per-IP limiting does not protect requests with unknown peer identity", .{});
+            if (nc.firewall.enabled and nc.firewall.unknown_peer == .allow) std.log.warn("firewall: unknown peer identities are explicitly allowed to bypass the blacklist", .{});
+            if (nc.firewall.enabled and nc.firewall.unknown_peer == .reject) std.log.warn("firewall: rejecting peers without peer identity; zlstack paths must provide peer metadata or explicitly set unknown_peer=allow", .{});
+            if (nc.guard.per_ip_rate > 0) std.log.warn("guard: per-IP limiting applies a shared bucket to requests with unknown peer identity", .{});
             runtime_tuning.apply(server_ctx, nc);
             server_ctx.lifecycle_drain_timeout_secs = env.parseDrainTimeoutSecs(nc.tuning.drain_timeout_secs);
             access_log_mod.configureFor(server_ctx, nc.access_log.enabled, nc.access_log.path);

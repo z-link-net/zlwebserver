@@ -433,6 +433,18 @@ pub const ServerContext = struct {
         return self.tables_pub.load(.acquire) orelse &self.tables_inline;
     }
 
+    /// 按请求捕获的代际查找可变快照入口（仅原子字段更新：健康/连接数/游标）。
+    pub fn tablesMutForGen(self: *ServerContext, gen: u64) *RuntimeTables {
+        if (gen == 0) return self.tablesMut();
+        var cur = self.tables_pub.load(.acquire);
+        while (cur) |t| {
+            if (t.generation == gen) return t;
+            cur = t.prev;
+        }
+        if (gen == self.tables_inline.generation) return &self.tables_inline;
+        return self.tablesMut();
+    }
+
     /// 按请求捕获的代际查找快照；未找到回退当前快照。
     pub fn tablesForGen(self: *const ServerContext, gen: u64) *const RuntimeTables {
         if (gen == 0) return self.tables();

@@ -206,6 +206,13 @@ fn formatPeer(buf: []u8, ip4: u32, known: bool) []const u8 {
     }) catch "-";
 }
 
+/// 请求上下文对端文本化（IPv4/IPv6 均支持）；未知来源输出 "-"。
+fn formatPeerForCtx(ctx: *const ctx_mod.RequestContext, buf: *[64]u8) []const u8 {
+    if (!ctx.peer_known) return "-";
+    const text = ctx.formatPeer(buf);
+    return if (text.len > 0) text else "-";
+}
+
 /// 从 H1 响应缓冲区首行提取状态码；非 H1 报文或未就绪返回 0。
 fn responseStatus(ctx: *const ctx_mod.RequestContext) u16 {
     const wire = ctx.tx_buffer[0..@min(ctx.tx_len, ctx.tx_buffer.len)];
@@ -224,8 +231,8 @@ pub const AccessLogFilter = struct {
         const method = if (ctx.method.len == 0) "-" else ctx.method;
         const path = if (ctx.path.len == 0) "-" else ctx.path;
         const req_seq = ctx.request_count + 1;
-        var peer_buf: [16]u8 = undefined;
-        const peer = formatPeer(&peer_buf, ctx.peer_ip4, ctx.peer_known);
+        var peer_buf: [64]u8 = undefined;
+        const peer = formatPeerForCtx(ctx, &peer_buf);
 
         var buf: [640]u8 = undefined;
         const line = std.fmt.bufPrint(
@@ -250,8 +257,8 @@ pub const AccessLogFilter = struct {
         const method = if (ctx.method.len == 0) "-" else ctx.method;
         const path = if (ctx.path.len == 0) "-" else ctx.path;
         const req_seq = ctx.request_count + 1;
-        var peer_buf: [16]u8 = undefined;
-        const peer = formatPeer(&peer_buf, ctx.peer_ip4, ctx.peer_known);
+        var peer_buf: [64]u8 = undefined;
+        const peer = formatPeerForCtx(ctx, &peer_buf);
         const status = responseStatus(ctx);
 
         var buf: [640]u8 = undefined;
@@ -366,6 +373,14 @@ test "access_log: peer and response status are recorded" {
     const ip_bytes = [_]u8{ 10, 1, 2, 3 };
     const ip4 = std.mem.readInt(u32, &ip_bytes, .little);
     try std.testing.expectEqualStrings("10.1.2.3", formatPeer(&peer_buf, ip4, true));
+
+    // IPv6 对端日志文本化
+    var ctx6: ctx_mod.RequestContext = undefined;
+    ctx6.peer_known = true;
+    ctx6.peer_is_v6 = true;
+    ctx6.peer_ip6 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    var buf6: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("2001:db8:0:0:0:0:0:1", formatPeerForCtx(&ctx6, &buf6));
 
     const a = std.testing.allocator;
     const sc = try a.create(server_context.ServerContext);

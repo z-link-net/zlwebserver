@@ -113,15 +113,15 @@ pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config
     }
     if (cfg.guard.per_ip_rate > 0) {
         std.log.info("guard: per-IP limiting enabled rate={d:.0}/s burst={d:.0}", .{ cfg.guard.per_ip_rate, cfg.guard.per_ip_burst });
-        std.log.warn("guard: per-IP limiting does not protect requests with unknown peer identity", .{});
+        std.log.warn("guard: per-IP limiting applies a shared bucket to requests with unknown peer identity", .{});
     }
-    // WAF L3/L4：未知对端默认放行，可通过 [firewall].unknown_peer 显式拒绝。
+    // WAF L3/L4：未知对端默认拒绝；确需放行时显式配置 [firewall].unknown_peer = "allow"。
     firewall.setMaxEntries(cfg.firewall.max_entries);
     firewall.configureRules(cfg.firewall.enabled, cfg.firewall.blacklist, cfg.firewall.allowlist, cfg.firewall.unknown_peer);
     if (cfg.firewall.enabled and cfg.firewall.unknown_peer == .allow) {
-        std.log.warn("firewall: unknown peer identities bypass the IPv4 blacklist, including unsupported IPv6 or backend paths", .{});
+        std.log.warn("firewall: unknown peer identities are explicitly allowed to bypass the blacklist", .{});
     } else if (cfg.firewall.enabled and cfg.firewall.unknown_peer == .reject) {
-        std.log.warn("firewall: rejecting peers without IPv4 identity; zlstack and unsupported IPv6 paths may all receive 403", .{});
+        std.log.warn("firewall: rejecting peers without peer identity; zlstack paths must provide peer metadata or explicitly set unknown_peer=allow", .{});
     }
 }
 

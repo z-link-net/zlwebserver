@@ -89,6 +89,7 @@ fn fillFromCache(
     if (req.headers.get("range") != null) return false;
     if (req.headers.get("authorization") != null) return false;
     const cache_mod = @import("../../handler/proxy_cache.zig");
+    if (cache_mod.cacheBypassValues(req.headers.get("cache-control"), req.headers.get("pragma"))) return false;
     const cache = cache_mod.threadCache() orelse return false;
     const gen = server_ctx.tablesGeneration();
     const ttl = cache_mod.locationTtl(server_ctx, gen, location_idx);
@@ -202,6 +203,8 @@ pub const Http3Adapter = struct {
             .ws = method == .CONNECT,
             .peer_ip4 = h3_req.peer_ip4,
             .peer_known = h3_req.peer_known,
+            .peer_ip6 = h3_req.peer_ip6,
+            .peer_is_v6 = h3_req.peer_is_v6,
             .scheme = h3_req.scheme,
         };
         g_req_entry_count = n;
@@ -210,13 +213,16 @@ pub const Http3Adapter = struct {
         // 对端地址经 zlquic 引擎连接级透传（Request.peer_ip4/peer_known）。
         const loc_opt = route_table.resolveProxyFor(server_ctx, unified_req.host() orelse "", unified_req.uri);
         const loc_idx: u16 = loc_opt orelse ctx_const.no_location;
-        const need_auth = preflight.authPolicyFor(server_ctx, 0, loc_idx) != null;
+        const table_gen = server_ctx.tablesGeneration();
+        const need_auth = preflight.authPolicyFor(server_ctx, table_gen, loc_idx) != null;
         const authz: ?[]const u8 = if (need_auth) auth_mod.authorizationFromEntries(unified_req.headers.entries) else null;
+        const ip_acl = @import("../../core/ip_acl.zig");
+        const peer_addr: ?ip_acl.IpAddr = if (!h3_req.peer_known) null else if (h3_req.peer_is_v6) .{ .v6 = h3_req.peer_ip6 } else .{ .v4 = h3_req.peer_ip4 };
         switch (preflight.decidePeerForLocation(
             server_ctx,
-            0,
+            table_gen,
             loc_idx,
-            null,
+            peer_addr,
             h3_req.peer_ip4,
             h3_req.peer_known,
             authz,
@@ -484,15 +490,15 @@ test "adapter: Http3Adapter firewall blocks blacklisted peer with 403" {
     try std.testing.expectEqualStrings("forbidden", h3_resp.body);
 }
 
-test "adapter: Http3Adapter firewall allows unknown peer with 200" {
+test "adapter: Http3Adapter firewall rejects unknown peer by default" {
     firewall_mod.global.loadList("10.1.2.3");
     defer firewall_mod.global.reset();
 
     var h3_req = http3_server.Request{ .method = "GET", .path = "/", .peer_known = false };
     var h3_resp = http3_server.Response{};
     try Http3Adapter.dispatch(null, &h3_req, &h3_resp, std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 200), h3_resp.status);
-    try std.testing.expectEqualStrings("Hello Final", h3_resp.body);
+    try std.testing.expectEqual(@as(u16, 403), h3_resp.status);
+    try std.testing.expectEqualStrings("forbidden", h3_resp.body);
 }
 
 test "adapter: Http3Adapter firewall rejects unknown peer with 403 when configured" {
