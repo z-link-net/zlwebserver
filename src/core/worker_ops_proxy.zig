@@ -164,11 +164,19 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
     if (node.proto == .h3) {
         // H1 下游回源 H3/QUIC 上游：响应头操作/压缩过滤器与普通桥一致。
         if (dctx.proxy_h1_filter == null) {
+            const sticky_hdr = proxy_mod.sticky.allocSetCookieForLocationNodeGen(
+                dctx.arena.allocator(),
+                dctx.server_ctx,
+                dctx.table_gen,
+                dctx.location_idx,
+                node,
+            );
             dctx.proxy_h1_filter = if (proxy_mod.createH1ResponseFilterFor(
                 dctx,
                 dctx.accept_encoding,
                 dctx.range.len > 0,
                 dctx.isHead(),
+                sticky_hdr,
             )) |f| @ptrCast(f) else null;
         }
         // 由非阻塞任务流式合成响应并经 bridgeForward 写出。
@@ -281,11 +289,16 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     const h2_upstream = if (upstream_node) |node| node.h2 else false;
     // H1 透明桥响应过滤：响应头操作或压缩候选（非 H2 上游）。
     if (!h2_upstream) {
+        const sticky_hdr = if (upstream_node) |n|
+            proxy_mod.sticky.allocSetCookieForLocationNodeGen(dctx.arena.allocator(), dctx.server_ctx, dctx.table_gen, dctx.location_idx, n)
+        else
+            null;
         dctx.proxy_h1_filter = if (proxy_mod.createH1ResponseFilterFor(
             dctx,
             dctx.accept_encoding,
             dctx.range.len > 0,
             dctx.isHead(),
+            sticky_hdr,
         )) |f| @ptrCast(f) else null;
     }
     if (tls_upstream or h2_upstream) {
@@ -370,12 +383,14 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
         if (err_opt == null and up_opt != null) {
             // 记录命中节点供建桥后增量 active_conns（least_conn）。
             dctx.proxy_node = if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |n| @ptrCast(n) else null;
-            self.finishProxyBridge(e.conn_id, dctx, up_opt.?) catch |err| {
+            if (self.finishProxyBridge(e.conn_id, dctx, up_opt.?)) |_| {
+                proxy_mod.markUpstreamSuccessGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx);
+            } else |err| {
                 std.log.warn("Proxy: 建桥失败 conn={}: {}", .{ e.conn_id, err });
                 if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx);
                 dctx.close_reason = .bridge_error;
                 self.closeConnection(e.conn_id); // P1 级联会一并关闭已注册的上游端
-            };
+            }
             if (self.conn_map.get(up_opt.?)) |uctx| {
                 if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |node| {
                     if (node.proto == .udp or node.proto == .unix_dgram) {

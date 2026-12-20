@@ -223,7 +223,10 @@ fn applyHotReload(server_ctx: *server_context.ServerContext) void {
                     .bridge_idle_ns = @as(i128, nc.proxy.bridge_idle_timeout_ms) * std.time.ns_per_ms,
                     .max_buffered_request = nc.proxy.max_buffered_request,
                     .unhealthy_after = nc.proxy.unhealthy_after,
+                    .health_check_timeout_ns = @as(i128, nc.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
+                    .health_check_healthy_after = nc.proxy.health_check_healthy_after,
                 });
+                proxy_mod.configureHealthPathFor(server_ctx, nc.proxy.health_check_path);
                 std.log.info("[CONFIG] 运行时表快照已换代 generation={d} groups={d} locations={d}", .{
                     server_ctx.tablesGeneration(),
                     @import("handler/proxy_upstreams.zig").groupCountFor(server_ctx),

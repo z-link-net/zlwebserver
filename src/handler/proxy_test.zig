@@ -498,3 +498,127 @@ test "proxy: h2 upstream flag is snapshotted with tls variant" {
     const plain_node = upstreamAtFor(&sc, 1).?;
     try std.testing.expect(!plain_node.tls and plain_node.h2);
 }
+
+test "proxy: weighted least_conn prefers higher weight for equal load" {
+    var a = server_context.ServerContext{};
+    proxy.resetUpstreamsForTestFor(&a);
+    defer proxy.resetUpstreamsForTestFor(&a);
+    try std.testing.expect(proxy.addUpstreamWithProtoFor(&a, .tcp, "127.0.0.1", 8080));
+    try std.testing.expect(proxy.addUpstreamWithProtoFor(&a, .tcp, "127.0.0.2", 8080));
+    proxy.upstreamAtFor(&a, 0).?.weight = 3;
+    proxy.upstreamAtFor(&a, 1).?.weight = 1;
+    proxy.setLbStrategyFor(&a, .least_conn);
+    // 2/3 < 1/1：权重 3 的节点即使连接数更多也优先。
+    proxy.upstreamAtFor(&a, 0).?.active_conns.store(2, .monotonic);
+    proxy.upstreamAtFor(&a, 1).?.active_conns.store(1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 0), proxy.selectStartFor(&a, 0, false));
+    // 4/3 > 1/1：改选低负载节点。
+    proxy.upstreamAtFor(&a, 0).?.active_conns.store(4, .monotonic);
+    try std.testing.expectEqual(@as(usize, 1), proxy.selectStartFor(&a, 0, false));
+}
+
+test "proxy: sticky cookie selects matched node and falls back on dead or invalid" {
+    var a = server_context.ServerContext{};
+    proxy.resetUpstreamsForTestFor(&a);
+    defer proxy.resetUpstreamsForTestFor(&a);
+    const g = proxy.addGroupWithStickyFor(&a, "default", .round_robin, 3, "zl_sticky", 60).?;
+    try std.testing.expect(proxy.addUpstreamInGroupFor(&a, g, .tcp, "127.0.0.1", 9000, false, false, 1));
+    try std.testing.expect(proxy.addUpstreamInGroupFor(&a, g, .tcp, "127.0.0.2", 9000, false, false, 1));
+    var id_buf: [proxy.sticky.node_id_hex_len]u8 = undefined;
+    const node1_hex = proxy.sticky.formatNodeStickyId(proxy.upstreamAtFor(&a, 1).?, &id_buf);
+
+    var rx: [8]u8 = undefined;
+    var tx: [8]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = ctx_mod.RequestContext{ .id = 7, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..], .server_ctx = &a };
+    var req_buf: [256]u8 = undefined;
+    ctx.proxy_buf = try std.fmt.bufPrint(&req_buf, "GET /api HTTP/1.1\r\nHost: x\r\nCookie: zl_sticky={s}\r\n\r\n", .{node1_hex});
+    beginProxy(&ctx);
+    try std.testing.expectEqual(@as(u16, 1), ctx.proxy_start_idx);
+
+    // 目标节点死亡：粘性失效，回落 LB 合法起点。
+    proxy.upstreamAtFor(&a, 1).?.is_alive.store(false, .monotonic);
+    beginProxy(&ctx);
+    try std.testing.expect(ctx.proxy_start_idx < 2);
+
+    // 无 Cookie / 畸形值：回落 LB 合法起点。
+    ctx.proxy_buf = "GET /api HTTP/1.1\r\nHost: x\r\n\r\n";
+    beginProxy(&ctx);
+    try std.testing.expect(ctx.proxy_start_idx < 2);
+    ctx.proxy_buf = "GET /api HTTP/1.1\r\nHost: x\r\nCookie: zl_sticky=zzzz\r\n\r\n";
+    beginProxy(&ctx);
+    try std.testing.expect(ctx.proxy_start_idx < 2);
+}
+
+test "proxy: passive success resets consecutive failure count" {
+    var a = server_context.ServerContext{};
+    proxy.resetUpstreamsForTestFor(&a);
+    defer proxy.resetUpstreamsForTestFor(&a);
+    try std.testing.expect(proxy.addUpstreamWithProtoFor(&a, .tcp, "127.0.0.1", 9000));
+    const node = proxy.upstreamAtFor(&a, 0).?;
+    proxy.markUpstreamUnhealthyFor(&a, 0);
+    proxy.markUpstreamUnhealthyFor(&a, 0);
+    try std.testing.expectEqual(@as(u32, 2), node.fail_count.load(.monotonic));
+    try std.testing.expect(node.is_alive.load(.monotonic));
+    proxy.markUpstreamSuccessFor(&a, 0);
+    try std.testing.expectEqual(@as(u32, 0), node.fail_count.load(.monotonic));
+    // 后续失败重新从 0 累计，不会因历史失败立刻下线。
+    proxy.markUpstreamUnhealthyFor(&a, 0);
+    try std.testing.expect(node.is_alive.load(.monotonic));
+}
+
+test "proxy: H1 response filter injects sticky set-cookie header" {
+    var sc = server_context.ServerContext{};
+    var rx: [8]u8 = undefined;
+    var tx: [8]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = ctx_mod.RequestContext{ .id = 9, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..], .server_ctx = &sc };
+    defer ctx.deinit();
+    const st = proxy.createH1ResponseFilterFor(&ctx, "", false, false, "zl_sticky=0123456789abcdef; Path=/; HttpOnly") orelse return error.TestUnexpectedResult;
+    const raw = "HTTP/1.1 200 OK\r\nServer: up\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n";
+    const out = try st.feed(raw);
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "Set-Cookie: zl_sticky=0123456789abcdef; Path=/; HttpOnly\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out, "\r\n\r\n4\r\ntest\r\n0\r\n\r\n"));
+}
+
+test "proxy: hash strategy maps by uri, header and cookie with round-robin fallback" {
+    var a = server_context.ServerContext{};
+    proxy.resetUpstreamsForTestFor(&a);
+    defer proxy.resetUpstreamsForTestFor(&a);
+    try std.testing.expect(proxy.addUpstreamWithProtoFor(&a, .tcp, "127.0.0.1", 8080));
+    try std.testing.expect(proxy.addUpstreamWithProtoFor(&a, .tcp, "127.0.0.2", 8080));
+    proxy.setLbStrategyFor(&a, .hash);
+    const g = proxy.groupIndexByNameFor(&a, "default").?;
+    try std.testing.expectEqualStrings("uri", proxy.groupAtFor(&a, g).?.hash_key);
+
+    // 同一 URI 稳定落到同一节点。
+    const r1 = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api/a HTTP/1.1\r\nHost: x\r\n\r\n");
+    const r2 = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api/a HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expectEqual(r1, r2);
+    try std.testing.expect(r1 < 2);
+
+    // 请求头键：同头值稳定；缺失头回落轮询（仍在合法范围）。
+    proxy.groupAtFor(&a, g).?.hash_key = "header:X-Tenant";
+    const h1 = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api HTTP/1.1\r\nHost: x\r\nX-Tenant: t1\r\n\r\n");
+    const h2 = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api HTTP/1.1\r\nHost: x\r\nX-Tenant: t1\r\n\r\n");
+    try std.testing.expectEqual(h1, h2);
+    const missing = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(missing < 2);
+
+    // Cookie 键。
+    proxy.groupAtFor(&a, g).?.hash_key = "cookie:tenant";
+    const c1 = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api HTTP/1.1\r\nHost: x\r\nCookie: tenant=t1\r\n\r\n");
+    const c2 = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api HTTP/1.1\r\nHost: x\r\nCookie: tenant=t1\r\n\r\n");
+    try std.testing.expectEqual(c1, c2);
+    try std.testing.expect(c1 < 2);
+
+    // ip 键：未知对端回落轮询；已知对端稳定。
+    proxy.groupAtFor(&a, g).?.hash_key = "ip";
+    const ip_unknown = proxy.selectStartForGroupReqGen(&a, 0, g, 0, false, "GET /api HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(ip_unknown < 2);
+    const ip_known = proxy.selectStartForGroupReqGen(&a, 0, g, 0x0a000001, true, "GET /api HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(ip_known < 2);
+}

@@ -17,6 +17,9 @@ pub const ProxyState = struct {
     upstream_verify_tls: bool = true,
     ca_buf: [std.fs.max_path_bytes]u8 = undefined,
     ca_len: usize = 0,
+    /// HTTP 主动探活路径（[proxy].health_check_path；空 = 仅 TCP/QUIC 连接探测）。
+    health_check_path_buf: [256]u8 = undefined, // allow-hardcoded: 探活路径静态缓冲上限
+    health_check_path_len: usize = 0,
     /// 预加载的 TLS 回源信任库（zlquic.client_peer_verify.TrustStore）。
     upstream_trust: ?*anyopaque = null,
     upstream_trust_deinit: ?*const fn (?*anyopaque, std.mem.Allocator) void = null,
@@ -46,6 +49,18 @@ pub const ProxyState = struct {
         } else {
             self.prefix_len = 0;
         }
+    }
+
+    /// 生效的 HTTP 主动探活路径（空 = 关闭 HTTP 层探活）。
+    pub fn healthCheckPath(self: *const ProxyState) []const u8 {
+        return self.health_check_path_buf[0..self.health_check_path_len];
+    }
+
+    /// 写入 HTTP 主动探活路径快照（超长截断到缓冲上限）。
+    pub fn setHealthCheckPath(self: *ProxyState, value: []const u8) void {
+        const n = @min(value.len, self.health_check_path_buf.len);
+        if (n > 0) @memcpy(self.health_check_path_buf[0..n], value[0..n]);
+        self.health_check_path_len = n;
     }
 };
 
@@ -142,6 +157,20 @@ pub const UpstreamGroup = struct {
     node_count: u16 = 0,
     strategy: proxy_types.LbStrategy = .round_robin,
     unhealthy_after: u32 = proxy_types.default_unhealthy_after,
+    /// 组级粘性会话 cookie 名（空 = 关闭）；指向快照静态池。
+    sticky_cookie: []const u8 = "",
+    /// 粘性 cookie Max-Age（秒，0 = 会话级 cookie）。
+    sticky_ttl_secs: u32 = 0,
+    /// 通用 hash 策略键规格（uri / ip / header:<name> / cookie:<name>）；指向快照静态池。
+    hash_key: []const u8 = "uri",
+    /// 组级 HTTP 主动探活路径（仅 health_check_path_set=true 时覆盖全局）；指向快照静态池。
+    health_check_path: []const u8 = "",
+    /// 是否显式配置了组级探活路径（true 时空串表示关闭该组的 HTTP 探活）。
+    health_check_path_set: bool = false,
+    /// 组级主动探活超时（纳秒，0 = 继承 [proxy] 值）。
+    health_check_timeout_ns: i128 = 0,
+    /// 组级主动探活恢复阈值（连续成功次数，0 = 继承 [proxy] 值）。
+    health_check_healthy_after: u32 = 0,
     rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
@@ -161,6 +190,15 @@ pub const UpstreamState = struct {
     default_group_idx: u8 = 0xff,
     group_name_pool: [512]u8 = undefined, // allow-hardcoded: 上游组名静态池
     group_name_used: usize = 0,
+    /// 组级粘性 cookie 名静态池（空串不占用）。
+    sticky_pool: [512]u8 = undefined, // allow-hardcoded: 上游组粘性 cookie 名静态池
+    sticky_used: usize = 0,
+    /// 组级 hash 键规格静态池。
+    hash_pool: [512]u8 = undefined, // allow-hardcoded: 上游组 hash 键规格静态池
+    hash_used: usize = 0,
+    /// 组级探活路径静态池。
+    hc_path_pool: [512]u8 = undefined, // allow-hardcoded: 上游组探活路径静态池
+    hc_path_used: usize = 0,
 };
 
 /// location 路由条目：最长前缀匹配目标 + 位置级生效参数 + 请求/响应头操作。

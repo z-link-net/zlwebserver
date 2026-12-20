@@ -90,6 +90,8 @@ test {
     _ = @import("handler/static.zig");
     _ = @import("handler/static_conn_test.zig");
     _ = @import("handler/proxy.zig");
+    _ = @import("handler/proxy_sticky.zig");
+    _ = @import("handler/proxy_hash.zig");
     _ = @import("handler/proxy_test.zig");
     _ = @import("handler/proxy_request.zig");
     _ = @import("handler/proxy_cache.zig");

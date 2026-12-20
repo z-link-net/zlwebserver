@@ -32,6 +32,18 @@ pub const UpstreamGroupConfig = struct {
     name: []const u8 = "",
     lb: ?proxy_types.LbStrategy = null,
     unhealthy_after: ?u32 = null,
+    /// 组级粘性会话 cookie 名（null/空 = 继承 [proxy].sticky_cookie）。
+    sticky_cookie: ?[]const u8 = null,
+    /// 组级粘性 cookie Max-Age 秒数（null = 继承 [proxy].sticky_ttl_secs）。
+    sticky_ttl_secs: ?u32 = null,
+    /// 组级通用 hash 键规格（null = 继承 [proxy].hash_key）。
+    hash_key: ?[]const u8 = null,
+    /// 组级 HTTP 主动探活路径（null = 继承 [proxy].health_check_path）。
+    health_check_path: ?[]const u8 = null,
+    /// 组级主动探活超时毫秒（null = 继承 [proxy].health_check_timeout_ms）。
+    health_check_timeout_ms: ?u32 = null,
+    /// 组级主动探活恢复阈值（null = 继承 [proxy].health_check_healthy_after）。
+    health_check_healthy_after: ?u32 = null,
 };
 
 /// location 级头操作配置（[[locations]] 内重复键展开）。
@@ -114,6 +126,29 @@ pub fn validGroupName(name: []const u8) bool {
     for (name) |ch| {
         const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-';
         if (!ok) return false;
+    }
+    return true;
+}
+
+/// 粘性会话 cookie 名合法：RFC 6265 token 字符、长度 1..64；空串表示关闭（由调用方判定）。
+pub fn validCookieName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false; // allow-hardcoded: cookie 名长度上限
+    for (name) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or switch (ch) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// 主动探活路径合法：以 '/' 开头、≤256 字节、仅可见 ASCII 且不含空白/控制字符。
+pub fn validHealthCheckPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 256) return false; // allow-hardcoded: 探活路径长度上限
+    if (path[0] != '/') return false;
+    for (path) |ch| {
+        if (ch <= 0x20 or ch >= 0x7f) return false;
     }
     return true;
 }
@@ -433,6 +468,16 @@ pub const ProxyConfig = struct {
     max_buffered_request: usize = proxy_types.default_max_buffered_request,
     /// 主动健康检查间隔（毫秒）
     health_check_interval_ms: u32 = proxy_types.default_health_check_interval_ms,
+    /// 主动健康检查单次探测超时（毫秒）
+    health_check_timeout_ms: u32 = proxy_types.default_health_check_timeout_ms,
+    /// 主动健康检查连续成功达到该次数后恢复节点
+    health_check_healthy_after: u32 = proxy_types.default_health_check_healthy_after,
+    /// HTTP 主动探活路径（如 "/healthz"；空 = 仅连接级探测）
+    health_check_path: []const u8 = "",
+    /// 粘性会话 cookie 名（空 = 关闭）；作为各上游组的默认值
+    sticky_cookie: []const u8 = "",
+    /// 粘性 cookie Max-Age（秒，0 = 会话级 cookie）
+    sticky_ttl_secs: u32 = 0,
     /// 上游域名 DNS 解析超时（毫秒）
     dns_timeout_ms: u32 = proxy_types.default_dns_timeout_ms,
     /// 上游节点表运行时上限（不得超过编译期容量 64）
@@ -443,8 +488,10 @@ pub const ProxyConfig = struct {
     dns_poll_interval_us: u32 = proxy_types.default_dns_poll_interval_us,
     /// DNS 用户态重试间隔（微秒）
     dns_retry_interval_us: u32 = proxy_types.default_dns_retry_interval_us,
-    /// 负载均衡策略：round_robin（默认）/ least_conn / ip_hash
+    /// 负载均衡策略：round_robin（默认）/ least_conn / ip_hash / hash
     lb: proxy_types.LbStrategy = .round_robin,
+    /// 通用 hash 策略键规格：uri（默认）/ ip / header:<name> / cookie:<name>
+    hash_key: []const u8 = "uri",
     /// TLS 回源是否校验证书链/主机名（默认开启）
     upstream_verify_tls: bool = true,
     /// TLS 回源 CA 文件（PEM/DER）；空串使用系统信任库

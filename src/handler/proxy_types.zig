@@ -21,6 +21,9 @@ pub const default_bridge_idle_timeout_ms: u32 = 300_000; // allow-hardcoded: 代
 pub const default_max_buffered_request: usize = 128 * 1024; // allow-hardcoded: 代理默认参数单一事实源
 pub const default_dns_timeout_ms: u32 = 5000; // allow-hardcoded: 代理默认参数单一事实源
 pub const default_health_check_interval_ms: u32 = 5000; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_health_check_timeout_ms: u32 = 2000; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_health_check_healthy_after: u32 = 1; // allow-hardcoded: 代理默认参数单一事实源
+pub const default_health_check_timeout_ns: i128 = @as(i128, default_health_check_timeout_ms) * std.time.ns_per_ms;
 pub const default_unhealthy_after: u32 = 3;
 pub const default_dns_poll_interval_us: u32 = 1000; // allow-hardcoded: 代理默认参数单一事实源
 pub const default_dns_retry_interval_us: u32 = 500;
@@ -41,6 +44,8 @@ pub const LbStrategy = enum(u8) {
     round_robin = 0,
     least_conn = 1,
     ip_hash = 2,
+    /// 按请求键（`hash_key`：uri / header:<name> / cookie:<name> / ip）哈希选点。
+    hash = 3,
 };
 
 /// 上游节点配置
@@ -70,6 +75,8 @@ pub const UpstreamNode = struct {
     is_alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     /// 连续失败次数（用于健康检查决策）
     fail_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// 主动探活连续成功次数（恢复阈值判定用，失败时清零）
+    ok_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// 所属上游组索引（装配期写入；用于组级 unhealthy_after 判定）。
     group_idx: u8 = 0,
     /// 是否属于 IPv6 上游节点
@@ -87,7 +94,24 @@ pub const UpstreamNode = struct {
     /// 标记节点恢复健康（由健康检查器调用）
     pub fn markHealthy(self: *UpstreamNode) void {
         self.fail_count.store(0, .monotonic);
+        self.ok_count.store(0, .monotonic);
         self.is_alive.store(true, .monotonic);
+    }
+    /// 主动探活成功：累计连续成功次数，达到 `healthy_after` 后才恢复存活并清零失败计数。
+    /// 未达到阈值前保留当前存活状态，避免探测抖动造成节点反复上下线。
+    pub fn markProbeSuccess(self: *UpstreamNode, healthy_after: u32) void {
+        self.fail_count.store(0, .monotonic);
+        const oks = self.ok_count.fetchAdd(1, .monotonic) + 1;
+        if (oks >= @max(1, healthy_after)) self.is_alive.store(true, .monotonic);
+    }
+    /// 主动探活失败：清零连续成功计数并按 `unhealthy_after` 累计失败次数。
+    pub fn markProbeFailure(self: *UpstreamNode, unhealthy_after: u32) void {
+        self.ok_count.store(0, .monotonic);
+        self.markUnhealthy(unhealthy_after);
+    }
+    /// 被动成功（建桥/回源连接建立成功）：清零连续失败计数，避免瞬时失败长期累积。
+    pub fn notePassiveSuccess(self: *UpstreamNode) void {
+        self.fail_count.store(0, .monotonic);
     }
 };
 
@@ -111,4 +135,8 @@ pub const ProxyParams = struct {
     bridge_idle_ns: i128 = default_bridge_idle_ns,
     /// 连续失败达到该次数后标记节点不健康（[proxy].unhealthy_after）
     unhealthy_after: u32 = default_unhealthy_after,
+    /// 主动探活超时（[proxy].health_check_timeout_ms）
+    health_check_timeout_ns: i128 = default_health_check_timeout_ns,
+    /// 主动探活连续成功达到该次数后恢复节点（[proxy].health_check_healthy_after）
+    health_check_healthy_after: u32 = default_health_check_healthy_after,
 };

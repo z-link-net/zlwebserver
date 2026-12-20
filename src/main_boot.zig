@@ -228,13 +228,31 @@ pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const co
         .bridge_idle_ns = @as(i128, cfg.proxy.bridge_idle_timeout_ms) * std.time.ns_per_ms,
         .max_buffered_request = cfg.proxy.max_buffered_request,
         .unhealthy_after = cfg.proxy.unhealthy_after,
+        .health_check_timeout_ns = @as(i128, cfg.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
+        .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
     });
+    proxy_mod.configureHealthPathFor(server_ctx, cfg.proxy.health_check_path);
     if (!cfg.proxy.enabled) return;
     // 先按配置顺序装配显式上游组（每组节点连续存放），最后装配隐式默认组。
     for (cfg.upstream_groups.items) |g| {
         const strategy = g.lb orelse cfg.proxy.lb;
         const unhealthy = g.unhealthy_after orelse cfg.proxy.unhealthy_after;
-        const gidx = proxy_mod.addGroupFor(server_ctx, g.name, strategy, unhealthy) orelse {
+        const sticky_name = g.sticky_cookie orelse cfg.proxy.sticky_cookie;
+        const sticky_ttl = g.sticky_ttl_secs orelse cfg.proxy.sticky_ttl_secs;
+        const hash_key = g.hash_key orelse cfg.proxy.hash_key;
+        const hc_path = g.health_check_path orelse cfg.proxy.health_check_path;
+        const hc_timeout_ms = g.health_check_timeout_ms orelse cfg.proxy.health_check_timeout_ms;
+        const hc_healthy = g.health_check_healthy_after orelse cfg.proxy.health_check_healthy_after;
+        const gidx = proxy_mod.addGroupWithOptionsFor(server_ctx, g.name, .{
+            .strategy = strategy,
+            .unhealthy_after = unhealthy,
+            .sticky_cookie = sticky_name,
+            .sticky_ttl_secs = sticky_ttl,
+            .hash_key = hash_key,
+            .health_check_path = hc_path,
+            .health_check_timeout_ns = @as(i128, hc_timeout_ms) * std.time.ns_per_ms,
+            .health_check_healthy_after = hc_healthy,
+        }) orelse {
             std.log.warn("proxy: 上游组快照失败(表满/重名/池满): {s}", .{g.name});
             continue;
         };
@@ -250,7 +268,16 @@ pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const co
         if (u.group.len == 0 or std.mem.eql(u8, u.group, "default")) has_default = true;
     }
     if (has_default) {
-        if (proxy_mod.addGroupFor(server_ctx, "default", cfg.proxy.lb, cfg.proxy.unhealthy_after)) |dg| {
+        if (proxy_mod.addGroupWithOptionsFor(server_ctx, "default", .{
+            .strategy = cfg.proxy.lb,
+            .unhealthy_after = cfg.proxy.unhealthy_after,
+            .sticky_cookie = cfg.proxy.sticky_cookie,
+            .sticky_ttl_secs = cfg.proxy.sticky_ttl_secs,
+            .hash_key = cfg.proxy.hash_key,
+            .health_check_path = cfg.proxy.health_check_path,
+            .health_check_timeout_ns = @as(i128, cfg.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
+            .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
+        })) |dg| {
             for (cfg.upstreams.items) |u| {
                 if (u.group.len != 0 and !std.mem.eql(u8, u.group, "default")) continue;
                 if (!proxy_mod.addUpstreamInGroupFor(server_ctx, dg, u.proto, u.host, u.port, u.tls, u.h2, u.weight)) {

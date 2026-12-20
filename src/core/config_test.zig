@@ -876,6 +876,88 @@ test "config: upstream_groups and locations parse with defaults and header ops" 
     try std.testing.expectEqual(@as(@TypeOf(loc.resp_ops.items[1].kind), .remove), loc.resp_ops.items[1].kind);
 }
 
+test "config: proxy HA keys (health probe + sticky) parse and validate" {
+    const tmp: [*:0]const u8 = "zig-test-proxy-ha.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[proxy]
+        \\enabled = true
+        \\lb = "hash"
+        \\hash_key = "header:X-Tenant"
+        \\health_check_path = "/healthz"
+        \\health_check_timeout_ms = 1200
+        \\health_check_healthy_after = 2
+        \\sticky_cookie = "zl_sticky"
+        \\sticky_ttl_secs = 3600
+        \\[[upstream_groups]]
+        \\name = "api"
+        \\sticky_cookie = "api_sticky"
+        \\sticky_ttl_secs = 60
+        \\hash_key = "uri"
+        \\health_check_path = "/group-healthz"
+        \\health_check_timeout_ms = 800
+        \\health_check_healthy_after = 3
+        \\[[upstreams]]
+        \\node = "127.0.0.1:9000"
+        \\group = "api"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-proxy-ha.toml");
+    try cfg.validate();
+    try std.testing.expectEqualStrings("/healthz", cfg.proxy.health_check_path);
+    try std.testing.expectEqual(@as(u32, 1200), cfg.proxy.health_check_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 2), cfg.proxy.health_check_healthy_after);
+    try std.testing.expectEqualStrings("zl_sticky", cfg.proxy.sticky_cookie);
+    try std.testing.expectEqual(@as(u32, 3600), cfg.proxy.sticky_ttl_secs);
+    try std.testing.expectEqual(LbStrategy.hash, cfg.proxy.lb);
+    try std.testing.expectEqualStrings("header:X-Tenant", cfg.proxy.hash_key);
+    try std.testing.expectEqualStrings("api_sticky", cfg.upstream_groups.items[0].sticky_cookie.?);
+    try std.testing.expectEqual(@as(u32, 60), cfg.upstream_groups.items[0].sticky_ttl_secs.?);
+    try std.testing.expectEqualStrings("uri", cfg.upstream_groups.items[0].hash_key.?);
+    try std.testing.expectEqualStrings("/group-healthz", cfg.upstream_groups.items[0].health_check_path.?);
+    try std.testing.expectEqual(@as(u32, 800), cfg.upstream_groups.items[0].health_check_timeout_ms.?);
+    try std.testing.expectEqual(@as(u32, 3), cfg.upstream_groups.items[0].health_check_healthy_after.?);
+}
+
+test "config: proxy HA invalid values fail closed" {
+    const path: [*:0]const u8 = "zig-test-proxy-ha-bad.toml";
+    const cases = [_]struct { body: []const u8, expected: anyerror }{
+        .{ .body = "[proxy]\nhealth_check_path = \"healthz\"\n", .expected = error.InvalidHealthCheckPath },
+        .{ .body = "[proxy]\nhealth_check_timeout_ms = 99\n", .expected = error.InvalidHealthCheckTimeout },
+        .{ .body = "[proxy]\nhealth_check_healthy_after = 0\n", .expected = error.InvalidHealthCheckHealthyAfter },
+        .{ .body = "[proxy]\nsticky_cookie = \"bad cookie\"\n", .expected = error.InvalidStickyCookie },
+        .{ .body = "[proxy]\nsticky_ttl_secs = 31536001\n", .expected = error.InvalidStickyTtl },
+        .{ .body = "[proxy]\nhash_key = \"header:\"\n", .expected = error.InvalidHashKey },
+        .{ .body = "[proxy]\nhash_key = \"path\"\n", .expected = error.InvalidHashKey },
+        .{ .body = "[[upstream_groups]]\nname = \"api\"\nhash_key = \"cookie:bad name\"\n", .expected = error.InvalidHashKey },
+        .{ .body = "[[upstream_groups]]\nname = \"api\"\nhealth_check_path = \"relative\"\n", .expected = error.InvalidHealthCheckPath },
+        .{ .body = "[[upstream_groups]]\nname = \"api\"\nhealth_check_timeout_ms = 50\n", .expected = error.InvalidHealthCheckTimeout },
+        .{ .body = "[[upstream_groups]]\nname = \"api\"\nhealth_check_healthy_after = 101\n", .expected = error.InvalidHealthCheckHealthyAfter },
+    };
+    for (cases) |case| {
+        const fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+        const sfd: i32 = @intCast(fd);
+        defer _ = std.os.linux.close(sfd);
+        defer _ = std.os.linux.unlink(path);
+        const w = std.os.linux.write(sfd, case.body.ptr, case.body.len);
+        if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+        var cfg = Config.init(std.testing.allocator);
+        defer cfg.deinit();
+        try cfg.load("zig-test-proxy-ha-bad.toml");
+        try std.testing.expectError(case.expected, cfg.validate());
+    }
+}
+
 test "config: invalid location references and header ops fail closed" {
     const path: [*:0]const u8 = "zig-test-locations-bad.toml";
     const cases = [_]struct { body: []const u8, expected: anyerror }{

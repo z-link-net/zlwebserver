@@ -103,6 +103,9 @@ pub const Link = struct {
     cache_fill: ?*@import("../handler/proxy_cache.zig").Capture = null,
     /// 响应头操作与占位符上下文（由 worker 在 enqueue 时注入）。
     resp_ops: []const header_ops.Op = &.{},
+    /// 粘性会话 Set-Cookie 头值（选定节点后由 worker 写入；空 = 不注入）。
+    sticky_cookie: [128]u8 = undefined, // allow-hardcoded: Set-Cookie 头值内联缓冲
+    sticky_cookie_len: u8 = 0,
     ph_peer: [64]u8 = undefined,
     ph_peer_len: u8 = 0,
     ph_host: [256]u8 = undefined,
@@ -164,6 +167,13 @@ fn placeholderFor(link: *const Link) header_ops.PlaceholderCtx {
         .host = link.ph_host[0..link.ph_host_len],
         .scheme = if (link.ph_scheme_https) "https" else "http",
     };
+}
+
+/// 写入粘性会话 Set-Cookie 头值（超长截断；空串清除）。
+pub fn setStickyHeader(link: *Link, value: []const u8) void {
+    const n = @min(value.len, link.sticky_cookie.len);
+    if (n > 0) @memcpy(link.sticky_cookie[0..n], value[0..n]);
+    link.sticky_cookie_len = @intCast(n);
 }
 
 pub fn create(
@@ -447,7 +457,18 @@ const CollectSink = struct {
                 return false;
             };
         }
-        var transformed = header_ops.buildHeaders(self.allocator, base.items, link.resp_ops, placeholderFor(link), false, false) catch {
+        var ops_buf: [header_ops.max_ops_per_direction + 1]header_ops.Op = undefined;
+        var op_count: usize = 0;
+        for (link.resp_ops) |op| {
+            if (op_count >= ops_buf.len - 1) break;
+            ops_buf[op_count] = op;
+            op_count += 1;
+        }
+        if (link.sticky_cookie_len > 0) {
+            ops_buf[op_count] = .{ .kind = .add, .name = "Set-Cookie", .value = link.sticky_cookie[0..link.sticky_cookie_len] };
+            op_count += 1;
+        }
+        var transformed = header_ops.buildHeaders(self.allocator, base.items, ops_buf[0..op_count], placeholderFor(link), false, false) catch {
             failLink(link, 502);
             return false;
         };
@@ -504,7 +525,7 @@ const CollectSink = struct {
     pub fn head(self: *CollectSink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
         const link = self.link;
         if (link.head_encoded) return true;
-        if (link.resp_ops.len > 0) return self.headTransformed(status, lines, has_body);
+        if (link.resp_ops.len > 0 or link.sticky_cookie_len > 0) return self.headTransformed(status, lines, has_body);
         link.status = status;
         for (lines) |line| {
             if (line.name.len == 0 or line.name.len > 256) continue;

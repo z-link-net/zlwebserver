@@ -114,6 +114,13 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
     h3_proxy.setTransformContext(link, @ptrCast(self.server_ctx), intent.location_idx, intent.table_gen, intent.authority, intent.scheme, peer_fmt_text);
     link.location_idx = intent.location_idx;
     link.table_gen = intent.table_gen;
+    var cookie_hdr: ?[]const u8 = null;
+    for (intent.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "cookie")) {
+            cookie_hdr = h.value;
+            break;
+        }
+    }
     // 缓存 location（无响应头改写）的 GET 流：挂载响应捕获器，随上游字节写入缓存。
     if (!intent.ws and std.mem.eql(u8, intent.method, "GET")) {
         var has_range = false;
@@ -150,7 +157,9 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
             }
         }
     }
-    link.start_idx = @intCast(proxy_mod.selectStartForLocationGen(self.server_ctx, intent.table_gen, intent.location_idx, intent.peer_ip4, intent.peer_known));
+    const lb_start = proxy_mod.selectStartForLocationReqGen(self.server_ctx, intent.table_gen, intent.location_idx, intent.peer_ip4, intent.peer_known, link.req);
+    const sticky_start = proxy_mod.sticky.startIndexForLocationGen(self.server_ctx, intent.table_gen, intent.location_idx, cookie_hdr);
+    link.start_idx = @intCast(sticky_start orelse lb_start);
     self.next_h3_link_id +%= 1;
     self.h3_links[self.h3_link_count] = link;
     self.h3_link_count += 1;
@@ -180,6 +189,8 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
         failH3Link(link, 502);
         return;
     };
+    var sticky_buf: [proxy_mod.sticky.set_cookie_max_len]u8 = undefined;
+    h3_proxy.setStickyHeader(link, proxy_mod.sticky.setCookieForLocationNodeGen(self.server_ctx, gen, link.location_idx, node, &sticky_buf));
     if (node.proto == .h3) {
         link.node = @ptrCast(node);
         if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h3_link, @ptrCast(link), 0, link.req, node, link.location_idx, gen)) {
@@ -291,7 +302,9 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
         return true;
     }
     if (err_opt == null and up_opt != null) {
-        finishH3ProxyBridge(Net, self, up_opt.?, l) catch |err| {
+        if (finishH3ProxyBridge(Net, self, up_opt.?, l)) |_| {
+            proxy_mod.markUpstreamSuccessGenFor(self.server_ctx, l.table_gen, e.node_idx);
+        } else |err| {
             std.log.warn("Proxy(H3): 建桥失败 id={}: {}", .{ l.id, err });
             if (proxy_mod.upstreamAtGenFor(self.server_ctx, l.table_gen, e.node_idx)) |_| {
                 proxy_mod.markUpstreamUnhealthyGenFor(self.server_ctx, l.table_gen, e.node_idx);
@@ -299,7 +312,7 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
             if (l.pending_slot != worker_proxy_types.h2_session_none) ops_proxy_h2.abandonPendingLeaderH3(Net, self, l);
             ops_proxy_h2.failPendingBySlotForH3(Net, self, e.pending_slot, e.pending_epoch, 502);
             failH3Link(l, 502);
-        };
+        }
         return true;
     }
     if (proxy_mod.upstreamAtGenFor(self.server_ctx, l.table_gen, e.node_idx)) |_| {

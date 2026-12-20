@@ -66,6 +66,8 @@ pub const selectStartFor = upstreams.selectStartFor;
 pub const selectStart = upstreams.selectStart;
 pub const beginProxy = upstreams.beginProxy;
 pub const addGroupFor = upstreams.addGroupFor;
+pub const addGroupWithStickyFor = upstreams.addGroupWithStickyFor;
+pub const addGroupWithOptionsFor = upstreams.addGroupWithOptionsFor;
 pub const addUpstreamInGroupFor = upstreams.addUpstreamInGroupFor;
 pub const groupCountFor = upstreams.groupCountFor;
 pub const groupAtFor = upstreams.groupAtFor;
@@ -73,16 +75,25 @@ pub const groupIndexByNameFor = upstreams.groupIndexByNameFor;
 pub const defaultGroupIndexFor = upstreams.defaultGroupIndexFor;
 pub const groupIndexForLocationFor = upstreams.groupIndexForLocationFor;
 pub const selectStartForGroup = upstreams.selectStartForGroup;
+pub const selectStartForGroupReqGen = upstreams.selectStartForGroupReqGen;
 pub const selectNodeInGroupFor = upstreams.selectNodeInGroupFor;
 pub const selectStartForLocationFor = upstreams.selectStartForLocationFor;
 pub const selectStartForLocationGen = upstreams.selectStartForLocationGen;
+pub const selectStartForLocationReqGen = upstreams.selectStartForLocationReqGen;
 pub const selectNodeForLocationFor = upstreams.selectNodeForLocationFor;
 pub const selectNodeForLocationGen = upstreams.selectNodeForLocationGen;
 pub const upstreamAtGenFor = upstreams.upstreamAtGenFor;
 pub const markUpstreamUnhealthyGenFor = upstreams.markUpstreamUnhealthyGenFor;
+pub const markUpstreamSuccessGenFor = upstreams.markUpstreamSuccessGenFor;
+pub const markUpstreamSuccessFor = upstreams.markUpstreamSuccessFor;
 pub const unhealthyAfterForNodeFor = upstreams.unhealthyAfterForNodeFor;
 pub const unhealthyAfterForNodePtrFor = upstreams.unhealthyAfterForNodePtrFor;
+pub const healthCheckPathForNodePtrFor = upstreams.healthCheckPathForNodePtrFor;
+pub const healthCheckTimeoutForNodePtrFor = upstreams.healthCheckTimeoutForNodePtrFor;
+pub const healthCheckHealthyAfterForNodePtrFor = upstreams.healthCheckHealthyAfterForNodePtrFor;
 pub const markUpstreamUnhealthyFor = upstreams.markUpstreamUnhealthyFor;
+pub const sticky = @import("proxy_sticky.zig");
+pub const hash = @import("proxy_hash.zig");
 
 fn state() *server_context.ProxyState {
     return &server_context.global.proxy;
@@ -137,6 +148,16 @@ pub fn configureProxyFor(server_ctx: *server_context.ServerContext, enabled: boo
 pub fn configureUpstreamTlsFor(server_ctx: *server_context.ServerContext, verify: bool, ca_file: []const u8) void {
     server_ctx.proxy.upstream_verify_tls = verify;
     server_ctx.proxy.setCaFile(ca_file);
+}
+
+/// HTTP 主动探活路径快照（空串 = 关闭 HTTP 层探活，退回连接级探测）。
+pub fn configureHealthPathFor(server_ctx: *server_context.ServerContext, path: []const u8) void {
+    server_ctx.proxy.setHealthCheckPath(path);
+}
+
+/// 当前生效的 HTTP 主动探活路径。
+pub fn healthCheckPathFor(server_ctx: *const server_context.ServerContext) []const u8 {
+    return server_ctx.proxy.healthCheckPath();
 }
 pub fn configureProxy(enabled: bool, prefix: []const u8) void {
     configureProxyFor(&server_context.global, enabled, prefix);
@@ -384,16 +405,20 @@ fn sanitizeProxyRequest(ctx: *ctx_mod.RequestContext) ![]const u8 {
     return out[0..w];
 }
 
-/// 构造 H1 下游响应过滤器（响应头操作 + 可选压缩）；无需处理时返回 null。
+/// 构造 H1 下游响应过滤器（响应头操作 + 可选粘性 Set-Cookie + 可选压缩）；无需处理时返回 null。
+/// `sticky_header` 非空时追加一条 `add Set-Cookie` 操作，由过滤器与响应头操作合并执行。
 pub fn createH1ResponseFilterFor(
     ctx: *ctx_mod.RequestContext,
     accept_encoding: []const u8,
     has_range: bool,
     is_head: bool,
+    sticky_header: ?[]const u8,
 ) ?*proxy_h1_compress.State {
     const sc = ctx.server_ctx;
     const loc = route_table.locationAtGenFor(sc, ctx.table_gen, ctx.location_idx);
-    const need_ops = if (loc) |l| l.resp_op_count > 0 else false;
+    const loc_ops = if (loc) |l| l.respOps() else &[_]header_ops.Op{};
+    const has_sticky = if (sticky_header) |s| s.len > 0 else false;
+    const need_ops = loc_ops.len > 0 or has_sticky;
     if (!need_ops and accept_encoding.len == 0) return null;
     const allocator = ctx.arena.allocator();
     if (need_ops) {
@@ -403,13 +428,20 @@ pub fn createH1ResponseFilterFor(
             .host = ctx.host,
             .scheme = if (ctx.is_tls) "https" else "http",
         };
+        const ops = allocator.alloc(header_ops.Op, loc_ops.len + @as(usize, if (has_sticky) 1 else 0)) catch return null;
+        for (loc_ops, 0..) |op, i| ops[i] = op;
+        var op_count = loc_ops.len;
+        if (has_sticky) {
+            ops[op_count] = .{ .kind = .add, .name = "Set-Cookie", .value = sticky_header.? };
+            op_count += 1;
+        }
         return proxy_h1_compress.createWithTransform(
             allocator,
             sc,
             accept_encoding,
             has_range,
             is_head,
-            loc.?.respOps(),
+            ops[0..op_count],
             ph,
         );
     }

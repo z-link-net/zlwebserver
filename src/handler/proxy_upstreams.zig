@@ -9,6 +9,8 @@ const std = @import("std");
 const ctx_mod = @import("../pipeline/context.zig");
 const types = @import("proxy_types.zig");
 const dns = @import("proxy_dns.zig");
+const sticky = @import("proxy_sticky.zig");
+const hash_lb = @import("proxy_hash.zig");
 const server_context = @import("../core/server_context.zig");
 
 const max_upstreams = types.max_upstreams;
@@ -43,6 +45,42 @@ pub fn setLbStrategy(strategy: types.LbStrategy) void {
 /// 创建上游组（装配期调用）；返回组索引；表满/重名/池满/非法名返回 null。
 /// 组节点区间在首次追加节点时确定，装配期需保证同组节点连续追加。
 pub fn addGroupFor(server_ctx: *server_context.ServerContext, name: []const u8, strategy: types.LbStrategy, unhealthy_after: u32) ?u8 {
+    return addGroupWithStickyFor(server_ctx, name, strategy, unhealthy_after, "", 0);
+}
+
+/// 上游组装配选项：策略、健康阈值、粘性会话、通用 hash 键与组级探活配置。
+pub const GroupOptions = struct {
+    strategy: types.LbStrategy,
+    unhealthy_after: u32,
+    sticky_cookie: []const u8 = "",
+    sticky_ttl_secs: u32 = 0,
+    hash_key: []const u8 = hash_lb.default_key,
+    health_check_path: ?[]const u8 = null,
+    health_check_timeout_ns: i128 = 0,
+    health_check_healthy_after: u32 = 0,
+};
+
+/// 创建上游组并写入组级粘性会话配置（sticky_cookie 为空 = 关闭）。
+/// 组名与 cookie 名都拷贝进静态池，热加载重建快照后旧请求仍可安全读取。
+pub fn addGroupWithStickyFor(
+    server_ctx: *server_context.ServerContext,
+    name: []const u8,
+    strategy: types.LbStrategy,
+    unhealthy_after: u32,
+    sticky_cookie: []const u8,
+    sticky_ttl_secs: u32,
+) ?u8 {
+    return addGroupWithOptionsFor(server_ctx, name, .{
+        .strategy = strategy,
+        .unhealthy_after = unhealthy_after,
+        .sticky_cookie = sticky_cookie,
+        .sticky_ttl_secs = sticky_ttl_secs,
+    });
+}
+
+/// 创建上游组（完整选项）：组名、粘性 cookie 名与 hash 键规格均拷贝进静态池，
+/// 热加载重建快照后旧请求仍可安全读取。
+pub fn addGroupWithOptionsFor(server_ctx: *server_context.ServerContext, name: []const u8, opts: GroupOptions) ?u8 {
     const s = state(server_ctx);
     if (name.len == 0 or s.group_count >= s.groups.len) return null;
     for (s.groups[0..s.group_count]) |g| {
@@ -50,16 +88,45 @@ pub fn addGroupFor(server_ctx: *server_context.ServerContext, name: []const u8, 
     }
     if (std.mem.eql(u8, name, "default") and s.default_group_idx != 0xff) return null;
     if (s.group_name_used + name.len > s.group_name_pool.len) return null;
+    if (s.sticky_used + opts.sticky_cookie.len > s.sticky_pool.len) return null;
+    if (s.hash_used + opts.hash_key.len > s.hash_pool.len) return null;
+    const hc_path = opts.health_check_path orelse "";
+    if (s.hc_path_used + hc_path.len > s.hc_path_pool.len) return null;
     @memcpy(s.group_name_pool[s.group_name_used..][0..name.len], name);
     const stored = s.group_name_pool[s.group_name_used..][0..name.len];
     s.group_name_used += name.len;
+    var stored_sticky: []const u8 = "";
+    if (opts.sticky_cookie.len > 0) {
+        @memcpy(s.sticky_pool[s.sticky_used..][0..opts.sticky_cookie.len], opts.sticky_cookie);
+        stored_sticky = s.sticky_pool[s.sticky_used..][0..opts.sticky_cookie.len];
+        s.sticky_used += opts.sticky_cookie.len;
+    }
+    var stored_hash: []const u8 = hash_lb.default_key;
+    if (opts.hash_key.len > 0) {
+        @memcpy(s.hash_pool[s.hash_used..][0..opts.hash_key.len], opts.hash_key);
+        stored_hash = s.hash_pool[s.hash_used..][0..opts.hash_key.len];
+        s.hash_used += opts.hash_key.len;
+    }
+    var stored_hc_path: []const u8 = "";
+    if (hc_path.len > 0) {
+        @memcpy(s.hc_path_pool[s.hc_path_used..][0..hc_path.len], hc_path);
+        stored_hc_path = s.hc_path_pool[s.hc_path_used..][0..hc_path.len];
+        s.hc_path_used += hc_path.len;
+    }
     const idx: u8 = @intCast(s.group_count);
     s.groups[s.group_count] = .{
         .name = stored,
         .node_start = 0,
         .node_count = 0,
-        .strategy = strategy,
-        .unhealthy_after = unhealthy_after,
+        .strategy = opts.strategy,
+        .unhealthy_after = opts.unhealthy_after,
+        .sticky_cookie = stored_sticky,
+        .sticky_ttl_secs = opts.sticky_ttl_secs,
+        .hash_key = stored_hash,
+        .health_check_path = stored_hc_path,
+        .health_check_path_set = opts.health_check_path != null,
+        .health_check_timeout_ns = opts.health_check_timeout_ns,
+        .health_check_healthy_after = opts.health_check_healthy_after,
     };
     s.group_count += 1;
     if (std.mem.eql(u8, name, "default")) s.default_group_idx = idx;
@@ -256,6 +323,9 @@ pub fn resetUpstreamsForTestFor(server_ctx: *server_context.ServerContext) void 
     s.group_count = 0;
     s.default_group_idx = 0xff;
     s.group_name_used = 0;
+    s.sticky_used = 0;
+    s.hash_used = 0;
+    s.hc_path_used = 0;
 }
 
 pub fn resetUpstreamsForTest() void {
@@ -337,28 +407,47 @@ fn rrBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGrou
     return 0;
 }
 
-/// 组内 least_conn 基准（返回组内偏移）；并列按组游标轮转。
+/// 组内 least_conn 基准（返回组内偏移）；按 active_conns / weight 取最小，
+/// 权重越大可承载的并发越多；并列按组游标轮转。
 fn leastConnBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup) usize {
     const nodes = groupNodes(s, g);
     const count = nodes.len;
     if (count == 0) return 0;
     var alive: usize = 0;
-    var min_conns: u32 = std.math.maxInt(u32);
-    for (nodes) |*n| {
+    var best_i: usize = 0;
+    var best_conns: u64 = std.math.maxInt(u64);
+    var best_weight: u64 = 1;
+    for (nodes, 0..) |*n, i| {
         if (!n.is_alive.load(.monotonic)) continue;
+        const conns: u64 = n.active_conns.load(.monotonic);
+        const weight: u64 = @max(@as(u64, n.weight), 1);
+        if (alive == 0 or conns * best_weight < best_conns * weight) {
+            best_i = i;
+            best_conns = conns;
+            best_weight = weight;
+        }
         alive += 1;
-        min_conns = @min(min_conns, n.active_conns.load(.monotonic));
     }
     if (alive == 0) return rrBaseGroup(s, g);
-    const pick = g.rr_cursor.fetchAdd(1, .monotonic) % alive;
+    // 统计与最优分数并列的节点，按组游标轮转选点，避免恒选首节点。
+    var ties: usize = 0;
+    for (nodes) |*n| {
+        if (!n.is_alive.load(.monotonic)) continue;
+        const conns: u64 = n.active_conns.load(.monotonic);
+        const weight: u64 = @max(@as(u64, n.weight), 1);
+        if (conns * best_weight == best_conns * weight) ties += 1;
+    }
+    const pick = g.rr_cursor.fetchAdd(1, .monotonic) % ties;
     var seen: usize = 0;
     for (nodes, 0..) |*n, i| {
         if (!n.is_alive.load(.monotonic)) continue;
-        if (n.active_conns.load(.monotonic) != min_conns) continue;
+        const conns: u64 = n.active_conns.load(.monotonic);
+        const weight: u64 = @max(@as(u64, n.weight), 1);
+        if (conns * best_weight != best_conns * weight) continue;
         if (seen == pick) return i;
         seen += 1;
     }
-    return 0;
+    return best_i;
 }
 
 /// 组内 ip_hash 基准（返回组内偏移）；未知对端退回轮询。
@@ -376,8 +465,13 @@ pub fn selectStartForGroup(server_ctx: *server_context.ServerContext, group_idx:
     return selectStartForGroupGen(server_ctx, 0, group_idx, client_ip, peer_known);
 }
 
-/// 按表代际的组内选点基准。
+/// 按表代际的组内选点基准（无请求字节；hash 策略因取不到键回落轮询）。
 pub fn selectStartForGroupGen(server_ctx: *server_context.ServerContext, table_gen: u64, group_idx: u8, client_ip: u32, peer_known: bool) usize {
+    return selectStartForGroupReqGen(server_ctx, table_gen, group_idx, client_ip, peer_known, "");
+}
+
+/// 按表代际 + 请求字节的组内选点基准：hash 策略从 raw_head 提取 URI/头/Cookie 键。
+pub fn selectStartForGroupReqGen(server_ctx: *server_context.ServerContext, table_gen: u64, group_idx: u8, client_ip: u32, peer_known: bool, raw_head: []const u8) usize {
     const s = stateForGen(server_ctx, table_gen);
     if (group_idx >= s.group_count) return 0;
     const g = &s.groups[group_idx];
@@ -385,6 +479,10 @@ pub fn selectStartForGroupGen(server_ctx: *server_context.ServerContext, table_g
         .round_robin => rrBaseGroup(s, g),
         .least_conn => leastConnBaseGroup(s, g),
         .ip_hash => if (peer_known) ipHashBaseGroup(s, g, client_ip) else rrBaseGroup(s, g),
+        .hash => if (hash_lb.hashRequest(g.hash_key, raw_head, client_ip, peer_known)) |h|
+            hash_lb.hashBaseGroup(s, g, h)
+        else
+            rrBaseGroup(s, g),
     };
 }
 
@@ -427,6 +525,12 @@ pub fn selectStartForLocationGen(server_ctx: *server_context.ServerContext, tabl
     return selectStartForGroupGen(server_ctx, table_gen, g, client_ip, peer_known);
 }
 
+/// 按表代际 + 请求字节的 location 选点基准（hash 策略从 raw_head 取键）。
+pub fn selectStartForLocationReqGen(server_ctx: *server_context.ServerContext, table_gen: u64, location_idx: u16, client_ip: u32, peer_known: bool, raw_head: []const u8) usize {
+    const g = groupIndexForLocationGen(server_ctx, table_gen, location_idx) orelse return 0;
+    return selectStartForGroupReqGen(server_ctx, table_gen, g, client_ip, peer_known, raw_head);
+}
+
 /// 按 location 语义选点（限定在对应上游组内）。
 pub fn selectNodeForLocationFor(server_ctx: *server_context.ServerContext, location_idx: u16, tried: u8, start: usize) ?usize {
     return selectNodeForLocationGen(server_ctx, 0, location_idx, tried, start);
@@ -461,6 +565,36 @@ pub fn unhealthyAfterForNodePtrFor(server_ctx: *server_context.ServerContext, no
     return server_ctx.proxy.params.unhealthy_after;
 }
 
+/// 按节点所属组取 HTTP 主动探活路径（健康检查线程用）；组未显式覆盖时回落 [proxy] 值。
+pub fn healthCheckPathForNodePtrFor(server_ctx: *server_context.ServerContext, node: *const UpstreamNode) []const u8 {
+    const s = state(server_ctx);
+    if (node.group_idx < s.group_count) {
+        const g = &s.groups[node.group_idx];
+        if (g.health_check_path_set) return g.health_check_path;
+    }
+    return server_ctx.proxy.healthCheckPath();
+}
+
+/// 按节点所属组取主动探活超时（纳秒）；组未覆盖（0）时回落 [proxy] 值。
+pub fn healthCheckTimeoutForNodePtrFor(server_ctx: *server_context.ServerContext, node: *const UpstreamNode) i128 {
+    const s = state(server_ctx);
+    if (node.group_idx < s.group_count) {
+        const g = &s.groups[node.group_idx];
+        if (g.health_check_timeout_ns > 0) return g.health_check_timeout_ns;
+    }
+    return server_ctx.proxy.params.health_check_timeout_ns;
+}
+
+/// 按节点所属组取主动探活恢复阈值；组未覆盖（0）时回落 [proxy] 值。
+pub fn healthCheckHealthyAfterForNodePtrFor(server_ctx: *server_context.ServerContext, node: *const UpstreamNode) u32 {
+    const s = state(server_ctx);
+    if (node.group_idx < s.group_count) {
+        const g = &s.groups[node.group_idx];
+        if (g.health_check_healthy_after > 0) return g.health_check_healthy_after;
+    }
+    return server_ctx.proxy.params.health_check_healthy_after;
+}
+
 /// 标记节点失败一次（按所属组阈值决定是否下线）。
 pub fn markUpstreamUnhealthyFor(server_ctx: *server_context.ServerContext, node_idx: usize) void {
     markUpstreamUnhealthyGenFor(server_ctx, 0, node_idx);
@@ -475,6 +609,18 @@ pub fn markUpstreamUnhealthyGenFor(server_ctx: *server_context.ServerContext, ta
     node.markUnhealthy(threshold);
 }
 
+/// 按表代际记录一次被动成功（建桥/回源连接建立成功），清零连续失败计数。
+pub fn markUpstreamSuccessGenFor(server_ctx: *server_context.ServerContext, table_gen: u64, node_idx: usize) void {
+    const s = stateForGen(server_ctx, table_gen);
+    if (node_idx >= s.count) return;
+    s.nodes[node_idx].notePassiveSuccess();
+}
+
+/// 标记节点被动成功（旧式单表入口）。
+pub fn markUpstreamSuccessFor(server_ctx: *server_context.ServerContext, node_idx: usize) void {
+    markUpstreamSuccessGenFor(server_ctx, 0, node_idx);
+}
+
 /// A 层 handler 入口：把请求标记为「代理待建桥」，交由 worker 异步驱动。
 /// 不做任何网络调用（同步 connect 会卡 worker 事件循环——P2 修的根本问题）。
 pub fn beginProxy(ctx: *ctx_mod.RequestContext) void {
@@ -484,7 +630,15 @@ pub fn beginProxy(ctx: *ctx_mod.RequestContext) void {
     // 不清 proxy_buf：零拷贝分离前已捕获的完整请求负载须保留至建桥。
     const group_opt = groupIndexForLocationGen(ctx.server_ctx, ctx.table_gen, ctx.location_idx);
     ctx.proxy_group_idx = group_opt orelse ctx_mod.no_group;
-    const start = if (group_opt) |g| selectStartForGroupGen(ctx.server_ctx, ctx.table_gen, g, ctx.peer_ip4, ctx.peer_known) else 0;
+    const lb_start = if (group_opt) |g| selectStartForGroupReqGen(ctx.server_ctx, ctx.table_gen, g, ctx.peer_ip4, ctx.peer_known, ctx.proxy_buf) else 0;
+    // 粘性会话优先：Cookie 命中存活节点时以其组内偏移为起点，否则回落 LB 起点。
+    const sticky_start = sticky.startIndexForLocationGen(
+        ctx.server_ctx,
+        ctx.table_gen,
+        ctx.location_idx,
+        sticky.cookieHeaderFromRawHead(ctx.proxy_buf),
+    );
+    const start = sticky_start orelse lb_start;
     ctx.proxy_start_idx = @intCast(start);
     ctx.state = .ProxyConnecting;
 }

@@ -197,6 +197,8 @@ fn setProxyLb(self: *Config, val: []const u8) anyerror!void {
         self.proxy.lb = .least_conn;
     } else if (std.mem.eql(u8, val, "ip_hash") or std.mem.eql(u8, val, "ip-hash")) {
         self.proxy.lb = .ip_hash;
+    } else if (std.mem.eql(u8, val, "hash")) {
+        self.proxy.lb = .hash;
     } else {
         std.log.warn("config: unknown proxy.lb={s}, keep round_robin", .{val});
         self.proxy.lb = .round_robin;
@@ -310,12 +312,18 @@ fn parseProxySection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"bridge_idle_timeout_ms"}, .field = "bridge_idle_timeout_ms", .kind = .u32 },
         .{ .names = &.{"max_buffered_request"}, .field = "max_buffered_request", .kind = .usize },
         .{ .names = &.{"health_check_interval_ms"}, .field = "health_check_interval_ms", .kind = .u32 },
+        .{ .names = &.{"health_check_timeout_ms"}, .field = "health_check_timeout_ms", .kind = .u32 },
+        .{ .names = &.{"health_check_healthy_after"}, .field = "health_check_healthy_after", .kind = .u32 },
+        .{ .names = &.{"health_check_path"}, .field = "health_check_path", .kind = .string },
+        .{ .names = &.{"sticky_cookie"}, .field = "sticky_cookie", .kind = .string },
+        .{ .names = &.{"sticky_ttl_secs"}, .field = "sticky_ttl_secs", .kind = .u32 },
         .{ .names = &.{"dns_timeout_ms"}, .field = "dns_timeout_ms", .kind = .u32 },
         .{ .names = &.{"max_upstreams"}, .field = "max_upstreams", .kind = .usize },
         .{ .names = &.{"unhealthy_after"}, .field = "unhealthy_after", .kind = .u32 },
         .{ .names = &.{"dns_poll_interval_us"}, .field = "dns_poll_interval_us", .kind = .u32 },
         .{ .names = &.{"dns_retry_interval_us"}, .field = "dns_retry_interval_us", .kind = .u32 },
         .{ .names = &.{"lb"}, .custom = setProxyLb },
+        .{ .names = &.{"hash_key"}, .field = "hash_key", .kind = .string },
         .{ .names = &.{"upstream_verify_tls"}, .field = "upstream_verify_tls", .kind = .boolean },
         .{ .names = &.{"upstream_ca_file"}, .field = "upstream_ca_file", .kind = .string },
         .{ .names = &.{"upstream_client_cert_file"}, .field = "upstream_client_cert_file", .kind = .string },
@@ -420,6 +428,7 @@ fn parseLbStrategy(val: []const u8) ?proxy_types.LbStrategy {
     if (std.mem.eql(u8, val, "round_robin") or std.mem.eql(u8, val, "round-robin") or std.mem.eql(u8, val, "rr")) return .round_robin;
     if (std.mem.eql(u8, val, "least_conn") or std.mem.eql(u8, val, "least-conn")) return .least_conn;
     if (std.mem.eql(u8, val, "ip_hash") or std.mem.eql(u8, val, "ip-hash")) return .ip_hash;
+    if (std.mem.eql(u8, val, "hash")) return .hash;
     return null;
 }
 
@@ -451,6 +460,51 @@ fn parseUpstreamGroupKey(self: *Config, key: []const u8, val: []const u8) !void 
             return;
         };
         last.unhealthy_after = ua;
+        return;
+    }
+    if (std.mem.eql(u8, key, "sticky_cookie")) {
+        if (last.sticky_cookie) |old| {
+            if (old.len > 0) self.allocator.free(old);
+        }
+        last.sticky_cookie = if (val.len > 0) try self.allocator.dupe(u8, val) else null;
+        return;
+    }
+    if (std.mem.eql(u8, key, "sticky_ttl_secs")) {
+        const ttl = std.fmt.parseUnsigned(u32, val, 10) catch {
+            std.log.warn("config: upstream_groups.sticky_ttl_secs={s} invalid, keep default", .{val});
+            return;
+        };
+        last.sticky_ttl_secs = ttl;
+        return;
+    }
+    if (std.mem.eql(u8, key, "hash_key")) {
+        if (last.hash_key) |old| {
+            if (old.len > 0) self.allocator.free(old);
+        }
+        last.hash_key = if (val.len > 0) try self.allocator.dupe(u8, val) else null;
+        return;
+    }
+    if (std.mem.eql(u8, key, "health_check_path")) {
+        if (last.health_check_path) |old| {
+            if (old.len > 0) self.allocator.free(old);
+        }
+        last.health_check_path = if (val.len > 0) try self.allocator.dupe(u8, val) else null;
+        return;
+    }
+    if (std.mem.eql(u8, key, "health_check_timeout_ms")) {
+        const timeout = std.fmt.parseUnsigned(u32, val, 10) catch {
+            std.log.warn("config: upstream_groups.health_check_timeout_ms={s} invalid, keep default", .{val});
+            return;
+        };
+        last.health_check_timeout_ms = timeout;
+        return;
+    }
+    if (std.mem.eql(u8, key, "health_check_healthy_after")) {
+        const healthy = std.fmt.parseUnsigned(u32, val, 10) catch {
+            std.log.warn("config: upstream_groups.health_check_healthy_after={s} invalid, keep default", .{val});
+            return;
+        };
+        last.health_check_healthy_after = healthy;
         return;
     }
     warnUnknownKey("upstream_groups", key);

@@ -113,6 +113,9 @@ pub const Link = struct {
     cache_fill: ?*@import("../handler/proxy_cache.zig").Capture = null,
     /// 响应头操作与占位符上下文（由 worker 在创建 Link 后注入）。
     resp_ops: []const header_ops.Op = &.{},
+    /// 粘性会话 Set-Cookie 头值（选定节点后由 worker 写入；空 = 不注入）。
+    sticky_cookie: [128]u8 = undefined, // allow-hardcoded: Set-Cookie 头值内联缓冲
+    sticky_cookie_len: u8 = 0,
     ph_peer: [16]u8 = undefined,
     ph_peer_len: u8 = 0,
     ph_host: [256]u8 = undefined,
@@ -218,7 +221,7 @@ const Sink = struct {
     pub fn head(self: *Sink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
         const link = self.link;
         if (link.err_status != null) return false; // 已转入错误收尾
-        if (link.resp_ops.len > 0) return self.headTransformed(status, lines, has_body);
+        if (link.resp_ops.len > 0 or link.sticky_cookie_len > 0) return self.headTransformed(status, lines, has_body);
         if (!link.hdr_encoded and has_body and status == 200 and !link.ws and
             link.server_ctx != null and link.accept_encoding_len > 0)
         {
@@ -286,7 +289,18 @@ const Sink = struct {
                 return false;
             };
         }
-        var transformed = header_ops.buildHeaders(link.allocator, base.items, link.resp_ops, placeholderFor(link), false, false) catch {
+        var ops_buf: [header_ops.max_ops_per_direction + 1]header_ops.Op = undefined;
+        var op_count: usize = 0;
+        for (link.resp_ops) |op| {
+            if (op_count >= ops_buf.len - 1) break;
+            ops_buf[op_count] = op;
+            op_count += 1;
+        }
+        if (link.sticky_cookie_len > 0) {
+            ops_buf[op_count] = .{ .kind = .add, .name = "Set-Cookie", .value = link.sticky_cookie[0..link.sticky_cookie_len] };
+            op_count += 1;
+        }
+        var transformed = header_ops.buildHeaders(link.allocator, base.items, ops_buf[0..op_count], placeholderFor(link), false, false) catch {
             link.err_status = status_bad_gateway;
             return false;
         };
@@ -433,6 +447,13 @@ fn placeholderFor(link: *const Link) header_ops.PlaceholderCtx {
         .host = link.ph_host[0..link.ph_host_len],
         .scheme = if (link.ph_scheme_https) "https" else "http",
     };
+}
+
+/// 写入粘性会话 Set-Cookie 头值（超长截断；空串清除）。
+pub fn setStickyHeader(link: *Link, value: []const u8) void {
+    const n = @min(value.len, link.sticky_cookie.len);
+    if (n > 0) @memcpy(link.sticky_cookie[0..n], value[0..n]);
+    link.sticky_cookie_len = @intCast(n);
 }
 
 fn findRespLine(lines: []const resp_parse.Line, name: []const u8) ?[]const u8 {
@@ -949,6 +970,28 @@ test "h2_proxy: head + body translate into HEADERS/DATA/END_STREAM frames" {
     try testing.expectEqual(@as(u8, 0x01), dctx.tx_buffer[3]);
     try testing.expect(std.mem.indexOf(u8, dctx.tx_buffer[0..dctx.tx_len], ":status") != null);
     try testing.expect(std.mem.indexOf(u8, dctx.tx_buffer[0..dctx.tx_len], "200") != null);
+}
+
+test "h2_proxy: sticky set-cookie header is injected into translated response" {
+    var rx: [16]u8 = undefined;
+    var tx: [512]u8 = undefined;
+    var dctx = testCtx(rx[0..], tx[0..]);
+    defer dctx.deinit();
+    dctx.h2_streams[0] = .{ .active = true, .stream_id = 1, .tx_window = 65535 };
+    defer dctx.h2_streams[0].reset(testing.allocator);
+    const slot = &dctx.h2_streams[0];
+
+    const req = try testing.allocator.dupe(u8, "GET / HTTP/1.1\r\nHost: up\r\n\r\n");
+    const link = try create(testing.allocator, 1, 0, 1, req, false, false, 4096);
+    defer destroy(link);
+    setStickyHeader(link, "zl_sticky=0123456789abcdef; Path=/; HttpOnly");
+
+    const input = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    @memcpy(link.stage[0..input.len], input);
+    link.stage_len = input.len;
+    _ = try driveResponse(link, &dctx, slot);
+    try testing.expect(std.mem.indexOf(u8, dctx.tx_buffer[0..dctx.tx_len], "set-cookie") != null);
+    try testing.expect(std.mem.indexOf(u8, dctx.tx_buffer[0..dctx.tx_len], "zl_sticky=0123456789abcdef") != null);
 }
 
 test "h2_proxy: window exhaustion blocks body and resumes without re-sending headers" {

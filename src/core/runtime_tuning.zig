@@ -65,11 +65,14 @@ pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Confi
     // 代理运行参数：worker 建桥与健康检查每次读取。
     proxy_mod.configureDnsTimeout(cfg.proxy.dns_timeout_ms);
     proxy_mod.configureDnsPacing(cfg.proxy.dns_poll_interval_us, cfg.proxy.dns_retry_interval_us);
+    proxy_mod.configureHealthPathFor(server_ctx, cfg.proxy.health_check_path);
     proxy_mod.setParamsFor(server_ctx, .{
         .connect_timeout_ns = @as(i128, @intCast(cfg.proxy.connect_timeout_ms)) * std.time.ns_per_ms,
         .max_buffered_request = cfg.proxy.max_buffered_request,
         .bridge_idle_ns = @as(i128, @intCast(cfg.proxy.bridge_idle_timeout_ms)) * std.time.ns_per_ms,
         .unhealthy_after = cfg.proxy.unhealthy_after,
+        .health_check_timeout_ns = @as(i128, @intCast(cfg.proxy.health_check_timeout_ms)) * std.time.ns_per_ms,
+        .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
     });
 }
 

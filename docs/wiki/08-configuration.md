@@ -111,12 +111,18 @@ mTLS 同时覆盖 TCP/TLS 与 HTTP/3/QUIC（`client_auth=require` 可与 `enable
 | `bridge_idle_timeout_ms` | 300000 | 已建桥长连接空闲上限（WS 友好）；同时作为 H2 回源复用会话的空闲回收与卡死判定上限 |
 | `max_buffered_request` | 131072 | 请求字节缓存上限，超限 fail-closed |
 | `health_check_interval_ms` | 5000 | 主动健康检查间隔 |
+| `health_check_timeout_ms` | 2000 | 单次主动探活超时（毫秒），取值 `[100, 60000]` |
+| `health_check_healthy_after` | 1 | 主动探活连续成功达到该次数后恢复节点，取值 `[1, 100]`（避免探测抖动反复上下线） |
+| `health_check_path` | `""` | HTTP 层主动探活路径（如 `"/healthz"`）；非空时按上游协议探活：明文 H1 发 `GET <path>`；TLS H1 经 TLS(ALPN `http/1.1`) 发 `GET <path>`；H2/H2C 上游经 H2 帧发 GET 并解析响应 `:status`（TLS 时 ALPN `h2`）；`h3://` 节点以 `HEAD <path>` 探活；2xx/3xx 判活；空串 = 仅连接级探测 |
+| `sticky_cookie` | `""` | 粘性会话 cookie 名（RFC 6265 token，≤64）；非空时按 Cookie 亲和到原节点，未命中/节点下线回落负载均衡；各上游组可覆盖 |
+| `sticky_ttl_secs` | 0 | 粘性 cookie `Max-Age`（秒，≤31536000）；0 = 会话级 cookie |
 | `dns_timeout_ms` | 5000 | 上游域名 DNS 解析超时，取值 `[1, 60000]`；同时作用于健康检查与上游注册 |
 | `max_upstreams` | 64 | 上游节点表运行时上限，取值 `[1, 64]`；超出部分注册失败并告警 |
 | `unhealthy_after` | 3 | 连续失败达到该次数后标记节点不健康，取值 `[1, 100]` |
 | `dns_poll_interval_us` | 1000 | 用户态 DNS 轮询间隔（微秒），取值 `[50, 1000000]` |
 | `dns_retry_interval_us` | 500 | 用户态 DNS 无结果重试间隔（微秒），取值 `[50, 1000000]` |
-| `lb` | `round_robin` | 负载均衡策略：`round_robin`（按节点 `weight` 加权轮询）/ `least_conn`（最少活跃桥接，计数建桥 +1、关闭 -1）/ `ip_hash`（同客户端 IP 固定落点，未知对端退回轮询） |
+| `lb` | `round_robin` | 负载均衡策略：`round_robin`（按节点 `weight` 加权轮询）/ `least_conn`（按 `active_conns / weight` 取最小，计数建桥 +1、关闭 -1）/ `ip_hash`（同客户端 IP 固定落点，未知对端退回轮询）/ `hash`（按 `hash_key` 取键，加权 Rendezvous（HRW）哈希选点，取不到键回落轮询） |
+| `hash_key` | `"uri"` | `lb = "hash"` 时的哈希键：`uri`（请求目标 path+query）/ `ip`（客户端 IP）/ `header:<name>`（请求头值）/ `cookie:<name>`（Cookie 值）；头名/Cookie 名须为 token 且 ≤64；各上游组可覆盖 |
 | `upstream_verify_tls` | true | TLS 回源是否校验证书链/主机名；关闭仅用于受控内网调试 |
 | `upstream_ca_file` | `""` | TLS 回源 CA 文件（PEM，可含多张）；启动期预加载，空串使用系统信任库 |
 | `upstream_client_cert_file` | `""` | 回源 mTLS 客户端证书（PEM）；与 `upstream_client_key_file` 需同时配置，对 TLS/H2 与 `h3://` QUIC 上游均生效 |
@@ -203,9 +209,15 @@ body = "{\"created\":true}"
 name = "api"            # 锚点键，须先出现；1..32 字节 [A-Za-z0-9_-]；唯一；"default" 为保留名
 lb = "least_conn"       # 可选：round_robin / least_conn / ip_hash；缺省继承 [proxy].lb
 unhealthy_after = 2     # 可选：1..100；缺省继承 [proxy].unhealthy_after
+sticky_cookie = "api_sid" # 可选：组级粘性 cookie 名；缺省继承 [proxy].sticky_cookie
+sticky_ttl_secs = 3600  # 可选：组级粘性 cookie Max-Age；缺省继承 [proxy].sticky_ttl_secs
+hash_key = "uri"        # 可选：组级 hash 键（uri/ip/header:<name>/cookie:<name>）；缺省继承 [proxy].hash_key
+health_check_path = "/healthz"  # 可选：组级 HTTP 探活路径；缺省继承 [proxy].health_check_path（空串显式关闭该组 HTTP 探活）
+health_check_timeout_ms = 1500  # 可选：[100, 60000]；缺省继承 [proxy].health_check_timeout_ms
+health_check_healthy_after = 2  # 可选：[1, 100]；缺省继承 [proxy].health_check_healthy_after
 ```
 
-- 组内节点按配置顺序连续存放，拥有独立 LB 游标与健康阈值；健康检查/建连失败按节点所属组阈值标记；
+- 组内节点按配置顺序连续存放，拥有独立 LB 游标、健康阈值、粘性会话、hash 键与探活配置；健康检查/建连失败按节点所属组阈值标记；
 - 选点/故障转移只在组内轮换，全灭即按现有语义收敛 502/504，**不跨组回退**；
 - 最多 16 个组（含隐式默认组）；显式声明的组允许为空但被 `[[locations]]` 引用时必须非空；
 - 支持 SIGHUP 热加载：重建运行时表快照并原子换代，在途请求按捕获代际继续读旧快照；H2/H3 回源会话池按代际隔离（旧空闲会话自动回收）。
@@ -358,7 +370,7 @@ allow_unknown_peer = false
 | `static_max_age_secs` / `alt_svc_*` | ✅ | `runtime_tuning.apply` 重写 `ServerContext` 与 Alt-Svc 模板，后续响应生效 |
 | `static_runtime_compress` / `static_runtime_compress_{min,max}_bytes` | ✅ | `runtime_tuning.apply` 写入 `ServerContext`（上限钳制到每线程 256 KiB 输出缓冲），后续静态响应立即生效 |
 | `[tuning]` 的 `h2_max_headers` / `h2_max_header_block_bytes` / `h3_max_*` / `h2_max_streams` | ✅ | 同上；`h2_max_streams` 只影响新连接 SETTINGS |
-| `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、DNS 超时与轮询间隔、`enabled`/`path_prefix`/`lb` | ✅ | `runtime_tuning.apply` 更新 `ProxyParams`/DNS；`applyHotReload` 更新开关与前缀并重建默认组/上游组快照（`lb` 对新建快照生效） |
+| `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、`health_check_timeout_ms`/`health_check_healthy_after`/`health_check_path`、DNS 超时与轮询间隔、`enabled`/`path_prefix`/`lb`/`hash_key`/`sticky_cookie`/`sticky_ttl_secs` | ✅ | `runtime_tuning.apply` 更新 `ProxyParams`/探活路径/DNS；`applyHotReload` 更新开关与前缀并重建默认组/上游组快照（`lb`/hash/粘性配置对新建快照生效，健康检查每轮读取最新参数） |
 | `[proxy].upstream_verify_tls` / `upstream_ca_file` / mTLS 客户端凭据 | ❌ | 启动期快照进 `ProxyState`（信任库/凭据预加载），变更需重启 |
 | `[[upstream_groups]]` / `[[upstreams]]`（节点、组、权重、组级 lb/threshold） | ✅ | `buildRuntimeTables` 重建运行时表快照并原子换代；旧快照保留供在途请求读取；H2/H3 回源会话池按代际过滤并回收旧空闲会话；健康检查读取当前快照 |
 | `[[locations]]`（含 `auth`/`allow`/`deny`/`cache_ttl_secs`/头操作/参数覆盖） | ✅ | 同上（运行时表快照换代；缓存键含代际，新请求不命中旧代际条目） |
@@ -407,7 +419,7 @@ done
 | `[tls]` 的 `enabled` / `port` / `cipher_suite` | main_boot.zig `initTlsEngine`（setup 参数） | ✅ |
 | `[tls]` 的 `cert_file` / `key_file` / `ocsp_file` | `TlsEngine.setup` → `quic_credentials.createWithOcsp`；握手使用 `credentials.cert_entries`/`ocsp_response` | ✅（EC 链 ≤7600B，ML-DSA 叶+CA 链 ≤12000B；`ocsp_file` 可选，DER staple） |
 | `[tls]` 的 `min_version` / `prefer_hardware_offload` | —（键已移除） | ❌ 已移除；旧键按未知键告警 |
-| `[proxy]` 12 键 / `[[upstreams]]` (含 `weight`) / `[[upstream_groups]]` | `runtime_tuning.apply` → `ProxyParams`/DNS pacing；`applyHotReload` 重建运行时表快照（含 `max_upstreams`/`path_prefix`/组与节点） | ✅（运行参数与路由/上游表热加载；`upstream_verify_tls`/CA/客户端凭据需重启） |
+| `[proxy]` 全部键 / `[[upstreams]]` (含 `weight`) / `[[upstream_groups]]`（含组级 `lb`/`unhealthy_after`/粘性配置） | `runtime_tuning.apply` → `ProxyParams`/DNS pacing/探活路径；`applyHotReload` 重建运行时表快照（含 `max_upstreams`/`path_prefix`/组与节点） | ✅（运行参数与路由/上游表热加载；`upstream_verify_tls`/CA/客户端凭据需重启） |
 | `[[locations]]`（含 `auth`/`allow`/`deny`/`cache_ttl_secs`） / `[[auth_policies]]` / `[firewall].allowlist` | `router/route_table.zig` → `ServerContext` 运行时表快照；`filter/preflight.zig` 门禁；`handler/proxy_cache.zig` 缓存 | ✅（含热加载） |
 | `[guard]` / `[firewall]` | main_boot.zig `wireFilters`、main_lifecycle.zig `applyHotReload` | ✅（含热加载） |
 | `[logging] level` | `runtime_tuning.apply` → `core/log_level.set`（`main.zig` filterLog 读取） | ✅（启动 + SIGHUP 热加载；编译期上限 info） |

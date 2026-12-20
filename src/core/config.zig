@@ -212,6 +212,15 @@ pub const Config = struct {
         self.upstreams.deinit(self.allocator);
         for (self.upstream_groups.items) |item| {
             if (item.name.len > 0) self.allocator.free(item.name);
+            if (item.sticky_cookie) |sc| {
+                if (sc.len > 0) self.allocator.free(sc);
+            }
+            if (item.hash_key) |hk| {
+                if (hk.len > 0) self.allocator.free(hk);
+            }
+            if (item.health_check_path) |hp| {
+                if (hp.len > 0) self.allocator.free(hp);
+            }
         }
         self.upstream_groups.deinit(self.allocator);
         for (self.locations.items) |*item| {
@@ -551,6 +560,25 @@ pub const Config = struct {
         if (self.proxy.unhealthy_after == 0 or self.proxy.unhealthy_after > 100) {
             return error.InvalidUnhealthyAfter;
         }
+        if (self.proxy.health_check_timeout_ms < 100 or self.proxy.health_check_timeout_ms > 60_000) { // allow-hardcoded: 校验边界
+            return error.InvalidHealthCheckTimeout;
+        }
+        if (self.proxy.health_check_healthy_after == 0 or self.proxy.health_check_healthy_after > 100) {
+            return error.InvalidHealthCheckHealthyAfter;
+        }
+        if (self.proxy.health_check_path.len > 0 and !types.validHealthCheckPath(self.proxy.health_check_path)) {
+            return error.InvalidHealthCheckPath;
+        }
+        if (self.proxy.sticky_cookie.len > 0 and !types.validCookieName(self.proxy.sticky_cookie)) {
+            return error.InvalidStickyCookie;
+        }
+        if (self.proxy.sticky_ttl_secs > 31_536_000) { // allow-hardcoded: 校验边界（最长一年）
+            return error.InvalidStickyTtl;
+        }
+        if (!@import("../handler/proxy_hash.zig").validHashKeySpec(self.proxy.hash_key)) {
+            std.log.warn("config: proxy.hash_key='{s}' invalid (uri|ip|header:<name>|cookie:<name>)", .{self.proxy.hash_key});
+            return error.InvalidHashKey;
+        }
         if (self.proxy.dns_poll_interval_us < 50 or self.proxy.dns_poll_interval_us > 1_000_000) { // allow-hardcoded: 校验边界
             return error.InvalidDnsPollInterval;
         }
@@ -734,6 +762,24 @@ pub const Config = struct {
             }
             if (g.unhealthy_after) |ua| {
                 if (ua == 0 or ua > 100) return error.InvalidUnhealthyAfter;
+            }
+            if (g.sticky_cookie) |sc| {
+                if (sc.len > 0 and !types.validCookieName(sc)) return error.InvalidStickyCookie;
+            }
+            if (g.sticky_ttl_secs) |ttl| {
+                if (ttl > 31_536_000) return error.InvalidStickyTtl; // allow-hardcoded: 校验边界（最长一年）
+            }
+            if (g.hash_key) |hk| {
+                if (hk.len > 0 and !@import("../handler/proxy_hash.zig").validHashKeySpec(hk)) return error.InvalidHashKey;
+            }
+            if (g.health_check_path) |hp| {
+                if (hp.len > 0 and !types.validHealthCheckPath(hp)) return error.InvalidHealthCheckPath;
+            }
+            if (g.health_check_timeout_ms) |t| {
+                if (t < 100 or t > 60_000) return error.InvalidHealthCheckTimeout; // allow-hardcoded: 校验边界
+            }
+            if (g.health_check_healthy_after) |h| {
+                if (h == 0 or h > 100) return error.InvalidHealthCheckHealthyAfter;
             }
         }
         const group_total = self.upstream_groups.items.len + @as(usize, if (has_default) 1 else 0);
