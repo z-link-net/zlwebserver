@@ -195,6 +195,7 @@ pub fn captureRequestIfProxied(ctx: *ctx_mod.RequestContext) !void {
         ctx.auth_header = try ctx.arena.allocator().dupe(u8, auth_val);
     }
     ctx.upgrade_present = header_ops.rawHeaderValue(raw_request, "upgrade") != null;
+    ctx.cookie_present = header_ops.rawHeaderValue(raw_request, "cookie") != null;
     const cache_mod = @import("proxy_cache.zig");
     ctx.cache_request_bypass = cache_mod.cacheBypassValues(
         header_ops.rawHeaderValue(raw_request, "cache-control"),
@@ -320,8 +321,8 @@ fn collectConnTokens(raw_head: []const u8) ConnTokens {
 
 fn isHopHeader(name: []const u8, tokens: *const ConnTokens) bool {
     const standard = [_][]const u8{
-        "expect",            "proxy-connection", "proxy-authenticate", "proxy-authorization",
-        "keep-alive",        "te",               "trailer",
+        "expect",     "proxy-connection", "proxy-authenticate", "proxy-authorization",
+        "keep-alive", "te",               "trailer",
     };
     for (standard) |hop| {
         if (std.ascii.eqlIgnoreCase(name, hop)) return true;

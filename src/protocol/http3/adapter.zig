@@ -87,7 +87,7 @@ fn fillFromCache(
 ) bool {
     if (req.method != .GET) return false;
     if (req.headers.get("range") != null) return false;
-    if (req.headers.get("authorization") != null) return false;
+    if (req.headers.get("authorization") != null or req.headers.get("cookie") != null) return false;
     const cache_mod = @import("../../handler/proxy_cache.zig");
     if (cache_mod.cacheBypassValues(req.headers.get("cache-control"), req.headers.get("pragma"))) return false;
     const cache = cache_mod.threadCache() orelse return false;

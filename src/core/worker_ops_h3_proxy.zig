@@ -118,12 +118,14 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
     if (!intent.ws and std.mem.eql(u8, intent.method, "GET")) {
         var has_range = false;
         var has_auth = false;
+        var has_cookie = false;
         for (intent.headers) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "range")) has_range = true;
             if (std.ascii.eqlIgnoreCase(h.name, "authorization")) has_auth = true;
+            if (std.ascii.eqlIgnoreCase(h.name, "cookie")) has_cookie = true;
         }
         const cache_mod = @import("../handler/proxy_cache.zig");
-        if (!has_range and !has_auth) {
+        if (!has_range and !has_auth and !has_cookie) {
             if (cache_mod.threadCache()) |cache| {
                 const gen = intent.table_gen;
                 const ttl = cache_mod.locationTtl(self.server_ctx, gen, intent.location_idx);

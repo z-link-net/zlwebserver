@@ -267,7 +267,7 @@ pub const Capture = struct {
 
     /// 为可缓存请求创建捕获器；不可缓存返回 null（不占用资源）。
     pub fn createFromCtx(allocator: std.mem.Allocator, cache: *WorkerCache, ctx: *const ctx_mod.RequestContext) ?*Capture {
-        if (ctx.auth_present) return null;
+        if (ctx.auth_present or ctx.cookie_present) return null;
         return createForRequest(allocator, cache, ctx.table_gen, ctx.location_idx, ctx.method, ctx.host, ctx.path, ctx.accept_encoding, ctx.cache_ttl_secs);
     }
 
@@ -527,7 +527,7 @@ pub fn feedCtx(ctx: *ctx_mod.RequestContext, data: []const u8) void {
 pub fn tryServeHit(ctx: *ctx_mod.RequestContext) bool {
     if (ctx.cache_ttl_secs == 0 or ctx.proxy_cache == null or ctx.location_idx == ctx_mod.no_location) return false;
     if (!std.mem.eql(u8, ctx.method, "GET") or ctx.range.len > 0) return false;
-    if (ctx.upgrade_present or ctx.auth_present or ctx.cache_request_bypass) return false;
+    if (ctx.upgrade_present or ctx.auth_present or ctx.cookie_present or ctx.cache_request_bypass) return false;
     const cache: *WorkerCache = @ptrCast(@alignCast(ctx.proxy_cache.?));
     var key_buf: [max_key_len]u8 = undefined;
     const key = buildKey(&key_buf, ctx.table_gen, ctx.location_idx, ctx.method, ctx.host, ctx.path, ctx.accept_encoding) orelse return false;
@@ -581,6 +581,9 @@ test "proxy_cache: capture caches fixed 200 and rejects private or chunked" {
     ctx.host = "example.com";
     ctx.path = "/x";
     ctx.accept_encoding = "gzip";
+    ctx.cookie_present = true;
+    try testing.expect(Capture.createFromCtx(arena.allocator(), cache, &ctx) == null);
+    ctx.cookie_present = false;
     const cap = Capture.createFromCtx(arena.allocator(), cache, &ctx).?;
     cap.feed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n");
     cap.feed("ok");

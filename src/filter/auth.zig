@@ -74,7 +74,12 @@ fn jsonFieldInt(value: std.json.Value, key: []const u8) ?i64 {
     const field = jsonField(value, key) orelse return null;
     return switch (field) {
         .integer => |v| v,
-        .float => |v| @intFromFloat(v),
+        .float => |v| blk: {
+            if (!std.math.isFinite(v)) return null;
+            if (v != @trunc(v)) return null;
+            if (v < -9223372036854775808.0 or v >= 9223372036854775808.0) return null;
+            break :blk @intFromFloat(v);
+        },
         else => null,
     };
 }
@@ -143,9 +148,9 @@ fn checkJwt(policy: *const auth_store.Policy, header: []const u8, now_secs: i64)
     const payload = parsed_payload.value;
     const exp = jsonFieldInt(payload, "exp") orelse return .unauthorized;
     const leeway: i64 = @intCast(policy.leeway_secs);
-    if (now_secs > exp + leeway) return .unauthorized;
+    if (now_secs > exp +| leeway) return .unauthorized;
     if (jsonFieldInt(payload, "nbf")) |nbf| {
-        if (now_secs + leeway < nbf) return .unauthorized;
+        if (now_secs +| leeway < nbf) return .unauthorized;
     }
     if (policy.issuer.len > 0 and !jsonFieldMatchesString(payload, "iss", policy.issuer)) return .unauthorized;
     if (policy.audience.len > 0 and !jsonFieldMatchesString(payload, "aud", policy.audience)) return .unauthorized;
@@ -298,4 +303,37 @@ test "auth: constantTimeEql compares equal and mismatched lengths" {
     try std.testing.expect(!constantTimeEql("token", "tokeN"));
     try std.testing.expect(!constantTimeEql("token", "token-longer"));
     try std.testing.expect(!constantTimeEql("", "x"));
+}
+
+test "auth: JWT numeric claims reject NaN/Inf/out-of-range and saturate exp" {
+    var parsed_big = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"exp\":1e300}", .{});
+    defer parsed_big.deinit();
+    try testing.expect(jsonFieldInt(parsed_big.value, "exp") == null);
+
+    var parsed_neg = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"exp\":-1e300}", .{});
+    defer parsed_neg.deinit();
+    try testing.expect(jsonFieldInt(parsed_neg.value, "exp") == null);
+
+    var parsed_frac = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"exp\":1.5}", .{});
+    defer parsed_frac.deinit();
+    try testing.expect(jsonFieldInt(parsed_frac.value, "exp") == null);
+
+    const policy = auth_store.Policy{
+        .kind = .jwt,
+        .secret = "topsecret",
+        .leeway_secs = 5,
+    };
+    const header_b64 = "eyJhbGciOiJIUzI1NiJ9";
+    const payload_json = "{\"exp\":9223372036854775807}";
+    var payload_buf: [128]u8 = undefined;
+    const payload_b64 = std.base64.url_safe_no_pad.Encoder.encode(&payload_buf, payload_json);
+    var input_buf: [256]u8 = undefined;
+    const input = try std.fmt.bufPrint(&input_buf, "{s}.{s}", .{ header_b64, payload_b64 });
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, input, policy.secret);
+    var sig_buf: [64]u8 = undefined;
+    const sig = std.base64.url_safe_no_pad.Encoder.encode(&sig_buf, &mac);
+    var req_buf: [384]u8 = undefined;
+    const req = try std.fmt.bufPrint(&req_buf, "Bearer {s}.{s}", .{ input, sig });
+    try testing.expectEqual(Decision.allow, check(&policy, req, 1700000000));
 }

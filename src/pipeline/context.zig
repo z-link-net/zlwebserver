@@ -335,6 +335,8 @@ pub const RequestContext = struct {
     auth_header: []const u8 = "",
     /// 是否携带 Authorization（区分“无头”与“空值头”）。
     auth_present: bool = false,
+    /// 入站请求是否携带 Cookie（默认不参与共享缓存，避免个性化内容跨用户复用）。
+    cookie_present: bool = false,
     /// 入站请求是否携带 Upgrade 头（WebSocket 升级不参与缓存）。
     upgrade_present: bool = false,
     /// 入站请求携带 Cache-Control: no-cache/no-store 或 Pragma: no-cache（跳过缓存命中）。
@@ -694,6 +696,7 @@ pub const RequestContext = struct {
         self.proxy_group_idx = no_group;
         self.auth_header = "";
         self.auth_present = false;
+        self.cookie_present = false;
         self.upgrade_present = false;
         self.cache_request_bypass = false;
         self.cache_ttl_secs = 0;

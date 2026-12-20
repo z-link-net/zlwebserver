@@ -738,7 +738,7 @@ fn tryServeHitH2(
 ) bool {
     if (req.method != .GET) return false;
     if (req.headers.get("range") != null) return false;
-    if (req.headers.get("authorization") != null) return false;
+    if (req.headers.get("authorization") != null or req.headers.get("cookie") != null) return false;
     if (proxy_cache_mod.cacheBypassValues(req.headers.get("cache-control"), req.headers.get("pragma"))) return false;
     const cache = proxy_cache_mod.cacheFromCtx(ctx) orelse return false;
     const gen = s.table_gen;
@@ -846,7 +846,7 @@ fn startProxyStream(
         return;
     }
     // 缓存 location（无响应头改写）的 GET 流：创建捕获器，随 Link 捕获原始响应字节。
-    if (ctx.proxy_cache != null and req.method == .GET and req.headers.get("range") == null and req.headers.get("authorization") == null) {
+    if (ctx.proxy_cache != null and req.method == .GET and req.headers.get("range") == null and req.headers.get("authorization") == null and req.headers.get("cookie") == null) {
         const ttl = proxy_cache_mod.locationTtl(ctx.server_ctx, gen, location_idx);
         if (ttl > 0) {
             const loc = &ctx.server_ctx.tablesForGen(gen).locations.entries[location_idx];
