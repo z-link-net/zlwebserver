@@ -345,7 +345,7 @@ fn handleSyntheticDownstreamRecv(comptime Net: type, self: anytype, id: u64, ctx
             break;
         }
         if (ctx.synthetic_tunnel) {
-            if (@import("worker_ops_h3_upstream.zig").queueTunnelDataForOwner(self, @ptrCast(ctx), buf[0..n]) != n) {
+            if (@import("worker_ops_upstream_h3.zig").queueTunnelDataForOwner(self, @ptrCast(ctx), buf[0..n]) != n) {
                 ctx.close_reason = .bridge_error;
                 self.closeConnection(id);
                 return;
@@ -354,7 +354,7 @@ fn handleSyntheticDownstreamRecv(comptime Net: type, self: anytype, id: u64, ctx
     }
     if (peer_closed) {
         if (ctx.synthetic_tunnel) {
-            @import("worker_ops_h3_upstream.zig").queueTunnelEndForOwner(self, @ptrCast(ctx));
+            @import("worker_ops_upstream_h3.zig").queueTunnelEndForOwner(self, @ptrCast(ctx));
         }
         ctx.close_reason = .completion_closed;
         self.closeConnection(id);

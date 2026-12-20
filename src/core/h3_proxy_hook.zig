@@ -39,6 +39,8 @@ pub const ProxyIntent = struct {
 pub const Host = struct {
     server_ctx: *server_context.ServerContext,
     worker: *anyopaque,
+    /// 当前 Worker 的代理响应缓存句柄（*handler/proxy_cache.WorkerCache；未启用为 null）。
+    proxy_cache: ?*anyopaque = null,
     enqueue: *const fn (worker: *anyopaque, intent: ProxyIntent) bool,
     tunnel_data: *const fn (worker: *anyopaque, conn_cid: []const u8, stream_id: i64, data: []const u8) void,
     tunnel_end: *const fn (worker: *anyopaque, conn_cid: []const u8, stream_id: i64) void,

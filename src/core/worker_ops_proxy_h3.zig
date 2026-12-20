@@ -14,6 +14,7 @@ const ctx_mod = @import("../pipeline/context.zig");
 const h3_proxy = @import("h3_proxy.zig");
 const h3_proxy_hook = @import("h3_proxy_hook.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_sticky = @import("../handler/proxy_sticky.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
 const proxy_request = @import("../handler/proxy_request.zig");
 const header_ops = @import("../handler/header_ops.zig");
@@ -21,6 +22,7 @@ const upstream_tls = @import("upstream_tls.zig");
 const worker_bridge = @import("worker_bridge.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
 const ops_proxy_h2 = @import("worker_ops_proxy_h2.zig");
+const ops_session_h3 = @import("worker_ops_session_h3.zig");
 const ops_udp = @import("worker_ops_udp.zig");
 const shared = @import("shared_state.zig");
 const swallowed = @import("swallowed.zig");
@@ -158,7 +160,7 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
         }
     }
     const lb_start = proxy_mod.selectStartForLocationReqGen(self.server_ctx, intent.table_gen, intent.location_idx, intent.peer_ip4, intent.peer_known, link.req);
-    const sticky_start = proxy_mod.sticky.startIndexForLocationGen(self.server_ctx, intent.table_gen, intent.location_idx, cookie_hdr);
+    const sticky_start = proxy_sticky.startIndexForLocationGen(self.server_ctx, intent.table_gen, intent.location_idx, cookie_hdr);
     link.start_idx = @intCast(sticky_start orelse lb_start);
     h3_proxy.enableRetry(link, proxy_mod.paramsForLocationGen(self.server_ctx, intent.table_gen, intent.location_idx).retry);
     self.next_h3_link_id +%= 1;
@@ -190,11 +192,11 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
         failH3Link(link, 502);
         return;
     };
-    var sticky_buf: [proxy_mod.sticky.set_cookie_max_len]u8 = undefined;
-    h3_proxy.setStickyHeader(link, proxy_mod.sticky.setCookieForLocationNodeGen(self.server_ctx, gen, link.location_idx, node, &sticky_buf));
+    var sticky_buf: [proxy_sticky.set_cookie_max_len]u8 = undefined;
+    h3_proxy.setStickyHeader(link, proxy_sticky.setCookieForLocationNodeGen(self.server_ctx, gen, link.location_idx, node, &sticky_buf));
     if (node.proto == .h3) {
         link.node = @ptrCast(node);
-        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h3_link, @ptrCast(link), 0, link.req, node, link.location_idx, gen)) {
+        if (@import("worker_ops_upstream_h3.zig").start(Net, self, .h3_link, @ptrCast(link), 0, link.req, node, link.location_idx, gen)) {
             link.h3_up_pending = true;
             return;
         }
@@ -362,7 +364,7 @@ fn finishH3ProxyBridge(comptime Net: type, self: anytype, up_id: u64, link: *h3_
         if (n.proto == .udp or n.proto == .unix_dgram) return error.UnsupportedUpstreamProto;
         _ = n.active_conns.fetchAdd(1, .monotonic);
         if (n.h2) {
-            return ops_proxy_h2.finishH3SessionBridge(Net, self, up_id, uctx, link, n);
+            return ops_session_h3.finishH3SessionBridge(Net, self, up_id, uctx, link, n);
         }
     }
     uctx.h3_link = @ptrCast(link);
@@ -501,7 +503,7 @@ fn retryH3LinkOnStatusImpl(comptime Net: type, self: anytype, link: *h3_proxy.Li
     if (!link.retry_requested) return false;
     const next_tries: u8 = link.tries +% 1;
     if (link.h3_up_pending) {
-        @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(link));
+        @import("worker_ops_upstream_h3.zig").cancelForOwner(self, @ptrCast(link));
         link.h3_up_pending = false;
     }
     if (link.sess_slot != worker_proxy_types.h2_session_none or link.pending_slot != worker_proxy_types.h2_session_none) {
@@ -707,7 +709,7 @@ fn pumpH3Out(comptime Net: type, self: anytype, link: *h3_proxy.Link, final: boo
 
 fn cleanupH3Link(comptime Net: type, self: anytype, i: usize, link: *h3_proxy.Link) void {
     if (link.h3_up_pending) {
-        @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(link));
+        @import("worker_ops_upstream_h3.zig").cancelForOwner(self, @ptrCast(link));
         link.h3_up_pending = false;
     }
     if (link.sess_slot != worker_proxy_types.h2_session_none or
@@ -747,17 +749,17 @@ pub fn serviceH3Proxy(comptime Net: type, self: anytype, now: i128) void {
         }
         // 会话池承载的流：WS 上行泵送到会话流，响应由会话按流搬运。
         if (link.sess_slot != worker_proxy_types.h2_session_none) {
-            ops_proxy_h2.serviceH3SessionLink(Net, self, link);
+            ops_session_h3.serviceH3SessionLink(Net, self, link);
         }
         // WS 隧道 → h3:// 上游任务：下行 DATA 队列泵到上游流，半关闭时补 FIN。
         if (link.ws and link.h3_up_pending and !link.failed) {
             const pending = h3_proxy.wsUpstreamPending(link);
             if (pending.len > 0) {
-                const sent = @import("worker_ops_h3_upstream.zig").queueTunnelDataForOwner(self, @ptrCast(link), pending);
+                const sent = @import("worker_ops_upstream_h3.zig").queueTunnelDataForOwner(self, @ptrCast(link), pending);
                 if (sent > 0) h3_proxy.consumeWsUpstream(link, sent);
             }
             if (link.ws_down_end and h3_proxy.wsUpstreamPending(link).len == 0) {
-                @import("worker_ops_h3_upstream.zig").queueTunnelEndForOwner(self, @ptrCast(link));
+                @import("worker_ops_upstream_h3.zig").queueTunnelEndForOwner(self, @ptrCast(link));
             }
         }
         if (link.up_id != 0) {

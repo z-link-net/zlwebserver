@@ -210,10 +210,10 @@ fn findHeader(headers: []const http_types.HeaderEntry, name: []const u8) ?[]cons
 /// 逐跳头 + 由本模块重写的头：H2 伪头之外必须整体丢弃的集合。
 fn isDroppedHeader(name: []const u8) bool {
     const dropped = [_][]const u8{
-        "connection",          "keep-alive",          "proxy-connection",
-        "proxy-authenticate",  "proxy-authorization", "te",
-        "trailer",             "transfer-encoding",   "upgrade",
-        "host",                "content-length",
+        "connection",         "keep-alive",          "proxy-connection",
+        "proxy-authenticate", "proxy-authorization", "te",
+        "trailer",            "transfer-encoding",   "upgrade",
+        "host",               "content-length",
     };
     for (dropped) |d| {
         if (std.ascii.eqlIgnoreCase(name, d)) return true;

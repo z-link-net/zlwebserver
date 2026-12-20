@@ -25,6 +25,7 @@ const env = @import("main_env.zig");
 const config_mod = @import("core/config.zig");
 const boot = @import("main_boot.zig");
 const proxy_mod = @import("handler/proxy.zig");
+const proxy_retry = @import("handler/proxy_retry.zig");
 
 /// 毫秒 → timespec（0 按 1ms 处理，避免忙等）。
 fn msToTimespec(ms: u32) std.os.linux.timespec {
@@ -225,7 +226,7 @@ fn applyHotReload(server_ctx: *server_context.ServerContext) void {
                     .unhealthy_after = nc.proxy.unhealthy_after,
                     .health_check_timeout_ns = @as(i128, nc.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
                     .health_check_healthy_after = nc.proxy.health_check_healthy_after,
-                    .retry = proxy_mod.retry.parsePolicy(nc.proxy.next_upstream_status) orelse .{},
+                    .retry = proxy_retry.parsePolicy(nc.proxy.next_upstream_status) orelse .{},
                 });
                 proxy_mod.configureHealthPathFor(server_ctx, nc.proxy.health_check_path);
                 std.log.info("[CONFIG] 运行时表快照已换代 generation={d} groups={d} locations={d}", .{

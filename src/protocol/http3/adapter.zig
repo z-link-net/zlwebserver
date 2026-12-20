@@ -42,9 +42,11 @@ const range_response = @import("../../handler/range_response.zig");
 /// threadlocal 头缓冲容量（请求/响应）。
 const request_header_capacity = 64; // allow-hardcoded: threadlocal 头缓冲布局
 const response_header_capacity = 32;
-threadlocal var g_req_entries: [request_header_capacity]http_types.HeaderEntry = undefined;
-/// 本轮 dispatch 实际填充的条目数（测试/诊断可观测；防陈旧尾部条目误判）
-threadlocal var g_req_entry_count: usize = 0;
+threadlocal var g_req_headers: struct {
+    entries: [request_header_capacity]http_types.HeaderEntry = undefined,
+    /// 本轮 dispatch 实际填充的条目数（测试/诊断可观测；防陈旧尾部条目误判）
+    count: usize = 0,
+} = .{};
 
 /// 响应头缓冲：文件作用域，生命周期覆盖 engine 消费点（见头注释）。
 threadlocal var g_default_resp_headers: [2]http3_server.Header = undefined;
@@ -166,27 +168,27 @@ pub const Http3Adapter = struct {
 
         // P0-fix：请求头直通。伪头按视图约定重建，QPACK 解出的真实头部全量拷贝。
         var n: usize = 0;
-        g_req_entries[n] = .{ .name = ":method", .value = h3_req.method };
+        g_req_headers.entries[n] = .{ .name = ":method", .value = h3_req.method };
         n += 1;
-        g_req_entries[n] = .{ .name = ":path", .value = h3_req.path };
+        g_req_headers.entries[n] = .{ .name = ":path", .value = h3_req.path };
         n += 1;
         if (h3_req.scheme.len > 0) {
-            g_req_entries[n] = .{ .name = ":scheme", .value = h3_req.scheme };
+            g_req_headers.entries[n] = .{ .name = ":scheme", .value = h3_req.scheme };
             n += 1;
         }
         if (h3_req.authority.len > 0) {
-            g_req_entries[n] = .{ .name = ":authority", .value = h3_req.authority };
+            g_req_headers.entries[n] = .{ .name = ":authority", .value = h3_req.authority };
             n += 1;
         }
         if (h3_req.protocol.len > 0) {
-            g_req_entries[n] = .{ .name = ":protocol", .value = h3_req.protocol };
+            g_req_headers.entries[n] = .{ .name = ":protocol", .value = h3_req.protocol };
             n += 1;
         }
-        const req_limit = @min(g_req_entries.len, server_ctx.h3_request_header_limit);
+        const req_limit = @min(g_req_headers.entries.len, server_ctx.h3_request_header_limit);
         for (h3_req.headers.items) |hd| {
             if (n >= req_limit) break;
             if (hd.name.len > 0 and hd.name[0] == ':') continue; // 伪头已在上方重建
-            g_req_entries[n] = .{ .name = hd.name, .value = hd.value };
+            g_req_headers.entries[n] = .{ .name = hd.name, .value = hd.value };
             n += 1;
         }
 
@@ -195,7 +197,7 @@ pub const Http3Adapter = struct {
             .uri = h3_req.path,
             .version = .http3,
             .stream_id = 0,
-            .headers = .{ .entries = g_req_entries[0..n] },
+            .headers = .{ .entries = g_req_headers.entries[0..n] },
             .body = h3_req.body,
             .h3_conn_cid = h3_req.conn_cid,
             .h3_conn_cid_len = h3_req.conn_cid_len,
@@ -207,7 +209,7 @@ pub const Http3Adapter = struct {
             .peer_is_v6 = h3_req.peer_is_v6,
             .scheme = h3_req.scheme,
         };
-        g_req_entry_count = n;
+        g_req_headers.count = n;
 
         // WAF L3/L4 + location ACL + 令牌桶限流 + 鉴权：判定顺序收敛到 filter/preflight.zig。
         // 对端地址经 zlquic 引擎连接级透传（Request.peer_ip4/peer_known）。
@@ -396,7 +398,7 @@ test "adapter: Http3Adapter request headers passed through to unified view" {
     try std.testing.expectEqual(@as(u16, 200), h3_resp.status);
 
     // 直接核验适配层构建的统一请求视图（仅本轮实际填充区间）
-    const view = http_types.HeaderView{ .entries = g_req_entries[0..g_req_entry_count] };
+    const view = http_types.HeaderView{ .entries = g_req_headers.entries[0..g_req_headers.count] };
     try std.testing.expectEqualStrings("example.com", view.get(":authority").?);
     try std.testing.expectEqualStrings("abc123", view.get("x-trace-id").?);
     try std.testing.expectEqualStrings("application/json", view.get("content-type").?);

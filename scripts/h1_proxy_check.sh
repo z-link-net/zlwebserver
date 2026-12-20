@@ -8,7 +8,7 @@ ZWS_DIR="${ZWS_DIR:-${REPO_ROOT}}"
 BIN="${BIN:-${ZWS_DIR}/zig-out-posix/bin/zlwebserver}"
 UP_PORT="${UP_PORT:-18182}"
 PROXY_PORT="${PROXY_PORT:-18180}"
-WORK="$(mktemp -d /tmp/h1_h2_proxy.XXXXXX)"
+WORK="$(mktemp -d /tmp/h1_proxy.XXXXXX)"
 UP_PID=""; ZWS_PID=""; FAIL=0
 
 cleanup() {

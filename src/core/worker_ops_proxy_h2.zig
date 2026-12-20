@@ -2,7 +2,7 @@
 // ============================================================================
 // 自 worker_ops_proxy.zig 拆出：H2 下游流级回源、H2 上游会话池、
 // H3 复用 H2 会话池、H3 会话链路与 H2 下游帧冲刷。
-// 依赖方向：worker.zig / worker_ops_proxy.zig / worker_ops_h3_proxy.zig
+// 依赖方向：worker.zig / worker_ops_proxy.zig / worker_ops_proxy_h3.zig
 //             → 本模块单向依赖；本模块不反向 import 它们。
 // 函数保持 `comptime Net: type` + `self: anytype` 形态，调用图不变。
 // ============================================================================
@@ -13,12 +13,13 @@ const upstream_tls = @import("upstream_tls.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_sticky = @import("../handler/proxy_sticky.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
 const shared = @import("shared_state.zig");
 const time_util = @import("../utils/time.zig");
 const swallowed = @import("swallowed.zig");
 const h2_proxy = @import("h2_proxy.zig");
-const h1_h2_proxy = @import("h1_h2_proxy.zig");
+const h1_proxy = @import("h1_proxy.zig");
 const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 const h3_proxy = @import("h3_proxy.zig");
 const client_session = @import("../protocol/http2/client_session.zig");
@@ -120,11 +121,11 @@ pub fn startPendingH2Proxies(comptime Net: type, self: anytype, down_id: u64, dc
         s.proxy_req = &.{}; // 所有权已转移给 Link
         link.location_idx = s.proxy_location_idx;
         const lb_start = proxy_mod.selectStartForLocationReqGen(dctx.server_ctx, s.table_gen, s.proxy_location_idx, dctx.peer_ip4, dctx.peer_known, link.req);
-        const sticky_start = proxy_mod.sticky.startIndexForLocationGen(
+        const sticky_start = proxy_sticky.startIndexForLocationGen(
             dctx.server_ctx,
             s.table_gen,
             s.proxy_location_idx,
-            proxy_mod.sticky.cookieHeaderFromRawHead(link.req),
+            proxy_sticky.cookieHeaderFromRawHead(link.req),
         );
         link.start_idx = @intCast(sticky_start orelse lb_start);
         h2_proxy.enableRetry(link, proxy_mod.paramsForLocationGen(dctx.server_ctx, s.table_gen, s.proxy_location_idx).retry);
@@ -159,11 +160,11 @@ pub fn startH2ProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx
         h2ProxyFailLink(Net, self, dctx, link, h2_proxy.status_bad_gateway);
         return;
     };
-    var sticky_buf: [proxy_mod.sticky.set_cookie_max_len]u8 = undefined;
-    h2_proxy.setStickyHeader(link, proxy_mod.sticky.setCookieForLocationNodeGen(dctx.server_ctx, gen, link.location_idx, node, &sticky_buf));
+    var sticky_buf: [proxy_sticky.set_cookie_max_len]u8 = undefined;
+    h2_proxy.setStickyHeader(link, proxy_sticky.setCookieForLocationNodeGen(dctx.server_ctx, gen, link.location_idx, node, &sticky_buf));
     if (node.proto == .h3) {
         link.node = @ptrCast(node);
-        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h2_link, @ptrCast(link), 0, link.req, node, link.location_idx, gen)) {
+        if (@import("worker_ops_upstream_h3.zig").start(Net, self, .h2_link, @ptrCast(link), 0, link.req, node, link.location_idx, gen)) {
             link.h3_pending = true;
             return;
         }
@@ -415,7 +416,7 @@ fn rawEntryAt(comptime Net: type, self: anytype, slot: u8) ?*worker_proxy_types.
 }
 
 /// 按 Link 记录的槽位 + 世代反查池条目；槽位已回收/复用则返回 null。
-fn entryForOwner(comptime Net: type, self: anytype, link: anytype) ?*worker_proxy_types.H2SessionEntry {
+pub fn entryForOwner(comptime Net: type, self: anytype, link: anytype) ?*worker_proxy_types.H2SessionEntry {
     const entry = rawEntryAt(Net, self, link.sess_slot) orelse return null;
     if (entry.epoch != link.sess_epoch or entry.failing) return null;
     return entry;
@@ -429,7 +430,7 @@ pub fn entryForH3Link(comptime Net: type, self: anytype, link: *h3_proxy.Link) ?
     return entryForOwner(Net, self, link);
 }
 
-fn acquireH2SessionSlot(comptime Net: type, self: anytype) ?usize {
+pub fn acquireH2SessionSlot(comptime Net: type, self: anytype) ?usize {
     _ = Net;
     var i: usize = 0;
     while (i < self.h2_sessions.len) : (i += 1) {
@@ -458,14 +459,14 @@ const PendingWaiters = struct {
     len: usize = 0,
 };
 
-fn clearAnyPending(link: anytype) void {
+pub fn clearAnyPending(link: anytype) void {
     link.pending_slot = worker_proxy_types.h2_session_none;
     link.pending_epoch = 0;
     link.pending_leader = false;
 }
 
 /// 按池槽 + 世代取仍在建连中的待定条目（尚未绑定上游连接）。
-fn pendingEntryAt(comptime Net: type, self: anytype, slot: u8, epoch: u32) ?*worker_proxy_types.H2SessionEntry {
+pub fn pendingEntryAt(comptime Net: type, self: anytype, slot: u8, epoch: u32) ?*worker_proxy_types.H2SessionEntry {
     _ = Net;
     if (slot == worker_proxy_types.h2_session_none or slot >= self.h2_sessions.len) return null;
     const entry = &self.h2_sessions[slot];
@@ -621,7 +622,7 @@ fn clearLinkPending(link: *h2_proxy.Link) void {
 }
 
 /// 按池槽让待定条目的等待者以状态码收敛并回收条目。
-fn failPendingBySlot(comptime Net: type, self: anytype, slot: u8, epoch: u32, status: u16) void {
+pub fn failPendingBySlot(comptime Net: type, self: anytype, slot: u8, epoch: u32, status: u16) void {
     const waiters = takePendingWaiters(Net, self, slot, epoch);
     failPendingWaiters(Net, self, waiters, status);
 }
@@ -673,7 +674,7 @@ pub fn failPendingBySlotForH3(comptime Net: type, self: anytype, slot: u8, epoch
 }
 
 /// 复用连接建立后，把等待者绑定为同一会话上的新流。
-fn bindPendingWaiters(
+pub fn bindPendingWaiters(
     comptime Net: type,
     self: anytype,
     slot: usize,
@@ -773,7 +774,7 @@ fn bindPendingWaiters(
 
 /// 把 Link 绑定到既有会话的空闲流上：只发帧，不建连。
 /// 成功返回 true（link.req 所有权转移给会话）；失败则调用方保留 req 继续建连。
-fn bindLinkToSessionImpl(
+pub fn bindLinkToSessionImpl(
     comptime kind: worker_proxy_types.SessionKind,
     comptime Net: type,
     self: anytype,
@@ -943,7 +944,7 @@ pub fn drainH3SessionLink(
             const n = @min(chunk.len, worker_base.WORKER_IO_BUFFER_SIZE);
             h3_proxy.feed(link, chunk[0..n]);
             if (link.retry_requested) {
-                _ = @import("worker_ops_h3_proxy.zig").retryH3LinkOnStatus(Net, self, link);
+                _ = @import("worker_ops_proxy_h3.zig").retryH3LinkOnStatus(Net, self, link);
                 return;
             }
             sess.consumeResponse(sid, n);
@@ -964,56 +965,13 @@ pub fn drainH3SessionLink(
     }
 }
 
-/// H3 会话流推进：WS 上行泵送到会话流 + 会话响应按流搬运。
-pub fn serviceH3SessionLink(comptime Net: type, self: anytype, link: *h3_proxy.Link) void {
-    const slot = link.sess_slot;
-    if (slot == worker_proxy_types.h2_session_none) return;
-    if (link.closed or link.failed) {
-        releaseLinkSessionImpl(Net, self, link);
-        return;
-    }
-    const entry = entryForOwner(Net, self, link) orelse {
-        if (!link.failed and !link.ended) h3_proxy.fail(link, 502);
-        link.sess_slot = worker_proxy_types.h2_session_none;
-        link.sess_epoch = 0;
-        link.sess_sid = 0;
-        return;
-    };
-    if (entry.sess == null) return;
-    const sid = link.sess_sid;
-    const sess = sessionOf(entry);
-    if (link.ws and !link.ws_fallback) {
-        var flushed = false;
-        const pending = h3_proxy.wsUpstreamPending(link);
-        if (pending.len > 0) {
-            const sent = sess.sendWsData(sid, pending) catch 0;
-            if (sent > 0) {
-                h3_proxy.consumeWsUpstream(link, sent);
-                flushed = true;
-            }
-        }
-        if (link.ws_down_end and !link.sess_ws_end_sent and h3_proxy.wsUpstreamPending(link).len == 0) {
-            if (sess.endWsStream(sid)) |_| {
-                link.sess_ws_end_sent = true;
-                flushed = true;
-            } else |_| {}
-        }
-        if (flushed) {
-            if (self.conn_map.get(entry.up_id)) |uctx| flushH2SessionOutput(Net, self, slot, entry, uctx);
-        }
-    }
-    if (entry.sess != null and (sess.responseLen(sid) > 0 or sess.ended(sid) or sess.failed(sid))) {
-        drainH3SessionLink(Net, self, slot, entry, sid);
-    }
-}
-
 /// H2 下游流命中响应级重试：拆掉当前上游绑定并重放请求到下一节点。
 /// 响应头尚未下发下游（Sink.head 扣住），下游流状态保持不变。
 pub fn retryH2LinkOnStatus(comptime Net: type, self: anytype, link: *h2_proxy.Link, dctx: *ctx_mod.RequestContext) bool {
     if (!link.retry_requested) return false;
     const next_tries: u8 = link.tries +% 1;
     if (link.h3_pending) {
-        @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(link));
+        @import("worker_ops_upstream_h3.zig").cancelForOwner(self, @ptrCast(link));
         link.h3_pending = false;
     }
     if (link.sess_slot != worker_proxy_types.h2_session_none) {
@@ -1133,7 +1091,7 @@ pub fn releasePendingLink(comptime Net: type, self: anytype, link: *h2_proxy.Lin
 }
 
 /// 解绑单条 Link：未结束的上游流发 RST_STREAM(CANCEL)，并归还池计数。
-fn releaseLinkSessionImpl(comptime Net: type, self: anytype, link: anytype) void {
+pub fn releaseLinkSessionImpl(comptime Net: type, self: anytype, link: anytype) void {
     if (link.pending_slot != worker_proxy_types.h2_session_none) releasePendingLinkImpl(Net, self, link);
     const slot = link.sess_slot;
     const sid = link.sess_sid;
@@ -1177,7 +1135,7 @@ fn h2SessionFailLinks(
         while (i < client_session.max_streams) : (i += 1) {
             const sid = sess.streamAt(i) orelse continue;
             const raw = sess.userOf(sid) orelse continue;
-            const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+            const link: *h1_proxy.Link = @ptrCast(@alignCast(raw));
             if (link.sess_slot != @as(u8, @intCast(slot)) or link.sess_epoch != entry.epoch) continue;
             link.done = true;
             link.sess_slot = worker_proxy_types.h2_session_none;
@@ -1198,7 +1156,7 @@ fn h2SessionFailLinks(
                     continue;
                 }
             }
-            h1_h2_proxy.destroy(link);
+            h1_proxy.destroy(link);
         }
         entry.links = 0;
         return;
@@ -1232,7 +1190,7 @@ fn h2SessionFailLinks(
 }
 
 /// 回收池条目：释放会话、关闭上游连接、槽位交还（世代 +1 防旧 Link 误指）。
-fn h2SessionTeardown(comptime Net: type, self: anytype, entry: *worker_proxy_types.H2SessionEntry) void {
+pub fn h2SessionTeardown(comptime Net: type, self: anytype, entry: *worker_proxy_types.H2SessionEntry) void {
     const up_id = entry.up_id;
     if (entry.sess) |raw| {
         const sess: *client_session.Session = @ptrCast(@alignCast(raw));
@@ -1412,7 +1370,7 @@ pub fn serviceH2Sessions(comptime Net: type, self: anytype, now: i128) void {
 }
 
 /// 会话接管失败：等待者先按 502 收敛，再交由调用方回收池槽。
-fn failAdoptedPending(comptime Net: type, self: anytype, slot: usize, entry: *worker_proxy_types.H2SessionEntry) void {
+pub fn failAdoptedPending(comptime Net: type, self: anytype, slot: usize, entry: *worker_proxy_types.H2SessionEntry) void {
     const waiters = detachPendingWaiters(self, @intCast(slot), entry.epoch);
     failPendingWaiters(Net, self, waiters, h2_proxy.status_bad_gateway);
     entry.links = 0;
@@ -1519,103 +1477,6 @@ fn finishH2SessionBridge(
     }
 }
 
-/// H3 下游 → H2/H2C/TLS H2 上游的会话接管：建会话 + 传输层（可选 TLS）+ 首条流。
-pub fn finishH3SessionBridge(
-    comptime Net: type,
-    self: anytype,
-    up_id: u64,
-    uctx: *ctx_mod.RequestContext,
-    link: *h3_proxy.Link,
-    node: *proxy_types.UpstreamNode,
-) !void {
-    // 同节点建连合并的发起者：优先接管它事先占用的待定条目（保留等待者计数）。
-    var slot: usize = undefined;
-    var adopted = false;
-    if (link.pending_leader and link.pending_slot != worker_proxy_types.h2_session_none) {
-        if (pendingEntryAt(Net, self, link.pending_slot, link.pending_epoch)) |e| {
-            if (e.kind == .h3) {
-                slot = link.pending_slot;
-                adopted = true;
-            }
-        }
-    }
-    if (!adopted) {
-        slot = acquireH2SessionSlot(Net, self) orelse {
-            clearAnyPending(link);
-            if (uctx.close_reason == null) uctx.close_reason = .bridge_error;
-            self.closeConnection(up_id);
-            return error.H2SessionSlotsExhausted;
-        };
-    }
-    const entry = &self.h2_sessions[slot];
-    const sess = client_session.Session.init(self.allocator, if (node.tls) "https" else "http", node.host) catch |err| {
-        if (adopted) failPendingBySlot(Net, self, @intCast(slot), entry.epoch, h2_proxy.status_bad_gateway);
-        clearAnyPending(link);
-        if (uctx.close_reason == null) uctx.close_reason = .bridge_error;
-        self.closeConnection(up_id);
-        return err;
-    };
-    if (!adopted) {
-        entry.in_use = true;
-        entry.kind = .h3;
-        entry.failing = false;
-        entry.node = @ptrCast(node);
-        entry.up_id = 0;
-        entry.sess = null;
-        entry.links = 0;
-        entry.idle_since = 0;
-        self.h2_session_count += 1;
-    }
-    entry.in_use = true;
-    entry.kind = .h3;
-    entry.failing = false;
-    entry.node = @ptrCast(node);
-    entry.up_id = up_id;
-    entry.sess = sess;
-    entry.idle_since = 0;
-    entry.generation = self.server_ctx.tablesGeneration();
-    clearAnyPending(link);
-    uctx.h2_sess = sess;
-    uctx.h2_sess_slot = @intCast(slot);
-    if (node.tls) {
-        const cfg_proxy = uctx.server_ctx.proxy;
-        const initial = sess.pendingOutput();
-        upstream_tls.attachSession(
-            self.allocator,
-            uctx,
-            node.host,
-            initial,
-            cfg_proxy.upstream_verify_tls,
-            cfg_proxy.caFile(),
-            upstream_tls.trustFrom(cfg_proxy.upstream_trust),
-            upstream_tls.clientAuthFrom(cfg_proxy.upstream_client_creds),
-        ) catch |err| {
-            failAdoptedPending(Net, self, slot, entry);
-            h2SessionTeardown(Net, self, entry);
-            return err;
-        };
-        sess.consumeOutput(initial.len);
-        worker_bridge.flushTlsOutput(Net, uctx, up_id) catch {
-            failAdoptedPending(Net, self, slot, entry);
-            h2SessionTeardown(Net, self, entry);
-            return error.BridgeSendFailed;
-        };
-    }
-    if (!bindLinkToSessionImpl(.h3, Net, self, link, slot, entry, uctx)) {
-        failAdoptedPending(Net, self, slot, entry);
-        h2SessionTeardown(Net, self, entry);
-        return error.H2SessionOpenFailed;
-    }
-    // 同节点并发突发中合并进来的等待者：在同一会话上各自开流。
-    bindPendingWaiters(Net, self, slot, entry, uctx);
-    std.log.info("[PROXY_BRIDGE] H3 session established id={} up_id={} node={s}", .{
-        link.id, up_id, node.host,
-    });
-    if (comptime @hasDecl(Net, "rearm")) {
-        Net.rearm(up_id);
-    }
-}
-
 fn isTlsDownstream(dctx: *ctx_mod.RequestContext) bool {
     if (dctx.is_tls) return true;
     if (tls_engine_mod.engineFor(dctx.server_ctx)) |engine| return engine.isTls(dctx.id);
@@ -1673,7 +1534,7 @@ pub fn startH1H2(
         h1Fail502(Net, self, dctx);
         return true;
     }
-    const link = h1_h2_proxy.create(self.allocator, down_id, dctx.proxy_buf, dctx.proxy_tries, dctx.proxy_start_idx) catch {
+    const link = h1_proxy.create(self.allocator, down_id, dctx.proxy_buf, dctx.proxy_tries, dctx.proxy_start_idx) catch {
         h1Fail502(Net, self, dctx);
         return true;
     };
@@ -1688,7 +1549,7 @@ pub fn startH1H2(
         dctx.accept_encoding,
         dctx.range.len > 0,
         dctx.isHead(),
-        proxy_mod.sticky.allocSetCookieForLocationNodeGen(dctx.arena.allocator(), dctx.server_ctx, dctx.table_gen, dctx.location_idx, node),
+        proxy_sticky.allocSetCookieForLocationNodeGen(dctx.arena.allocator(), dctx.server_ctx, dctx.table_gen, dctx.location_idx, node),
         true,
     );
     if (tryReuseSession(.h1, Net, self, link, node)) {
@@ -1698,7 +1559,7 @@ pub fn startH1H2(
     }
     const slot_idx = self.acquireProxySlot() orelse {
         dctx.h1_link = null;
-        h1_h2_proxy.destroy(link);
+        h1_proxy.destroy(link);
         h1Fail502(Net, self, dctx);
         return true;
     };
@@ -1718,7 +1579,7 @@ pub fn startH1H2(
         slot.used = false;
         proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, node_idx);
         dctx.h1_link = null;
-        h1_h2_proxy.destroy(link);
+        h1_proxy.destroy(link);
         dctx.proxy_tries +%= 1;
         if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
             self.startProxyConnect(down_id, dctx);
@@ -1746,7 +1607,7 @@ pub fn finishH1SessionBridge(
     self: anytype,
     up_id: u64,
     _uctx: *ctx_mod.RequestContext,
-    link: *h1_h2_proxy.Link,
+    link: *h1_proxy.Link,
     node: *proxy_types.UpstreamNode,
 ) !void {
     _ = _uctx;
@@ -1823,7 +1684,7 @@ pub fn finishH1SessionBridge(
     }
 }
 
-fn h1FilterFeed(link: *h1_h2_proxy.Link, chunk: []const u8) ![]const u8 {
+fn h1FilterFeed(link: *h1_proxy.Link, chunk: []const u8) ![]const u8 {
     if (link.resp_filter) |st| return st.feed(chunk);
     return chunk;
 }
@@ -1844,7 +1705,7 @@ fn drainH1Link(
         if (entry.sess == null) return;
         break :blk sessionOf(entry).userOf(sid) orelse return;
     };
-    const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+    const link: *h1_proxy.Link = @ptrCast(@alignCast(raw));
     if (link.done) return;
     const dctx = self.conn_map.get(link.down_id) orelse {
         releaseLinkSessionImpl(Net, self, link);
@@ -1870,7 +1731,7 @@ fn drainH1Link(
                     link.done = true;
                     releaseLinkSessionImpl(Net, self, link);
                     dctx.h1_link = null;
-                    h1_h2_proxy.destroy(link);
+                    h1_proxy.destroy(link);
                     dctx.proxy_h1_filter = null;
                     dctx.proxy_tries = next_tries;
                     dctx.state = .ProxyConnecting;
@@ -1938,13 +1799,13 @@ fn drainH1Link(
     dctx.keep_alive = false;
     if (failed and !link.resp_started) {
         dctx.h1_link = null;
-        h1_h2_proxy.destroy(link);
+        h1_proxy.destroy(link);
         h1Fail502(Net, self, dctx);
         return;
     }
     if (dctx.tx_len == 0) {
         dctx.h1_link = null;
-        h1_h2_proxy.destroy(link);
+        h1_proxy.destroy(link);
         self.closeConnection(dctx.id);
     } else {
         link.close_after_flush = true;
@@ -1955,27 +1816,27 @@ fn drainH1Link(
 pub fn maybeCloseH1(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.RequestContext) void {
     _ = Net;
     const raw = ctx.h1_link orelse return;
-    const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+    const link: *h1_proxy.Link = @ptrCast(@alignCast(raw));
     if (!link.close_after_flush or ctx.tx_len != 0) return;
     ctx.h1_link = null;
-    h1_h2_proxy.destroy(link);
+    h1_proxy.destroy(link);
     self.closeConnection(id);
 }
 
 /// 下游先关：解绑会话流并释放 Link。
 pub fn releaseH1OnDownstreamClose(comptime Net: type, self: anytype, ctx: *ctx_mod.RequestContext) void {
     const raw = ctx.h1_link orelse return;
-    const link: *h1_h2_proxy.Link = @ptrCast(@alignCast(raw));
+    const link: *h1_proxy.Link = @ptrCast(@alignCast(raw));
     ctx.h1_link = null;
     if (link.sess_slot != worker_proxy_types.h2_session_none) releaseLinkSessionImpl(Net, self, link);
-    h1_h2_proxy.destroy(link);
+    h1_proxy.destroy(link);
 }
 
 /// 处理 H1→H2 外联完成；返回 true 表示 pending 已出队。
 pub fn serviceH1Connect(comptime Net: type, self: anytype, i: usize, e: worker_proxy_types.ProxyPendingEntry) bool {
     const slot = &self.proxy_slots[e.slot];
     const dctx_opt = self.conn_map.get(e.conn_id);
-    const link: ?*h1_h2_proxy.Link = if (e.h1_link) |raw| @ptrCast(@alignCast(raw)) else null;
+    const link: ?*h1_proxy.Link = if (e.h1_link) |raw| @ptrCast(@alignCast(raw)) else null;
     if (dctx_opt == null or link == null or dctx_opt.?.state != .ProxyConnecting or dctx_opt.?.h1_link != e.h1_link) {
         if (!slot.req.cancelled.load(.acquire)) slot.req.cancelled.store(true, .release);
         if (slot.req.done.load(.acquire)) {
@@ -2003,7 +1864,7 @@ pub fn serviceH1Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
     if (cancelled) {
         if (up_opt) |orphan| swallowed.closeQuiet(Net, orphan);
         dctx.h1_link = null;
-        h1_h2_proxy.destroy(l);
+        h1_proxy.destroy(l);
         return true;
     }
     if (err_opt == null and up_opt != null) {
@@ -2013,7 +1874,7 @@ pub fn serviceH1Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
             } else |err| {
                 std.log.warn("Proxy(H1→H2): 建会话失败 conn={}: {}", .{ e.conn_id, err });
                 dctx.h1_link = null;
-                h1_h2_proxy.destroy(l);
+                h1_proxy.destroy(l);
                 dctx.proxy_tries +%= 1;
                 if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
                     self.startProxyConnect(e.conn_id, dctx);
@@ -2026,7 +1887,7 @@ pub fn serviceH1Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
     }
     if (proxy_mod.upstreamAtGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyGenFor(dctx.server_ctx, dctx.table_gen, e.node_idx);
     dctx.h1_link = null;
-    h1_h2_proxy.destroy(l);
+    h1_proxy.destroy(l);
     dctx.proxy_tries +%= 1;
     if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
         self.startProxyConnect(e.conn_id, dctx);

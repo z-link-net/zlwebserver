@@ -9,6 +9,8 @@
 const std = @import("std");
 const proxy_mod = @import("../handler/proxy.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
+const header_ops_mod = @import("../handler/header_ops.zig");
+const ip_acl_mod = @import("ip_acl.zig");
 
 pub const UpstreamProtocol = proxy_mod.UpstreamProtocol;
 
@@ -49,7 +51,7 @@ pub const UpstreamGroupConfig = struct {
 };
 
 /// location 级头操作配置（[[locations]] 内重复键展开）。
-pub const HeaderOpConfig = @import("../handler/header_ops.zig").Op;
+pub const HeaderOpConfig = header_ops_mod.Op;
 
 /// 按路径的代理路由配置（[[locations]]）：段边界最长前缀 → 上游组 + 位置级参数。
 pub const LocationConfig = struct {
@@ -111,7 +113,7 @@ pub fn validAuthPolicyName(name: []const u8) bool {
 }
 
 /// 单个 location 允许/拒绝 CIDR 规则条数上限（与运行时共用同一常量）。
-pub const max_location_acl: usize = @import("ip_acl.zig").location_acl_capacity;
+pub const max_location_acl: usize = ip_acl_mod.location_acl_capacity;
 
 /// 鉴权 realm 合法：非空 ≤128，不含引号/反斜杠/控制字符（避免响应头注入）。
 pub fn validAuthRealm(realm: []const u8) bool {

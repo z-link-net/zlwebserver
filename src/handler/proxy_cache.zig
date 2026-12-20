@@ -472,16 +472,12 @@ pub fn cacheFromCtx(ctx: *const ctx_mod.RequestContext) ?*WorkerCache {
     return @ptrCast(@alignCast(raw));
 }
 
-threadlocal var thread_cache: ?*WorkerCache = null;
-
-/// 当前 Worker 线程的缓存指针（供无 RequestContext 的 H3 适配器使用）。
-pub fn setThreadCache(cache: ?*WorkerCache) void {
-    thread_cache = cache;
-}
-
-/// 取当前 Worker 线程缓存；非 worker 线程/缓存未启用返回 null。
+/// 取当前 Worker 线程缓存：由 core/h3_proxy_hook.zig 的线程本地 Host 携带
+/// （供无 RequestContext 的 H3 适配器使用）；未安装/未启用返回 null。
 pub fn threadCache() ?*WorkerCache {
-    return thread_cache;
+    const host = @import("../core/h3_proxy_hook.zig").active() orelse return null;
+    const raw = host.proxy_cache orelse return null;
+    return @ptrCast(@alignCast(raw));
 }
 
 /// 请求侧缓存旁路：Cache-Control 含 no-cache/no-store/max-age=0，或 Pragma: no-cache。

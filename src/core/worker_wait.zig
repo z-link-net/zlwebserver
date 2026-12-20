@@ -228,7 +228,7 @@ test "worker_wait: runtime idle thresholds can be retuned" {
     setIdleThresholds(50, 10, 5);
     idle = 49;
     try testing.expectEqual(@as(i32, 1), computeIdleTimeout(void, &self, &idle, null));
-} 
+}
 
 test "worker_wait: QUIC deadline and pending proxy override backoff" {
     var self = FakeSelf{};

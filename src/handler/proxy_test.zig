@@ -7,6 +7,8 @@
 // ============================================================================
 const std = @import("std");
 const proxy = @import("proxy.zig");
+const proxy_sticky = @import("proxy_sticky.zig");
+const proxy_retry = @import("proxy_retry.zig");
 const server_context = @import("../core/server_context.zig");
 const sites_mod = @import("sites.zig");
 const ctx_mod = @import("../pipeline/context.zig");
@@ -524,8 +526,8 @@ test "proxy: sticky cookie selects matched node and falls back on dead or invali
     const g = proxy.addGroupWithStickyFor(&a, "default", .round_robin, 3, "zl_sticky", 60).?;
     try std.testing.expect(proxy.addUpstreamInGroupFor(&a, g, .tcp, "127.0.0.1", 9000, false, false, 1));
     try std.testing.expect(proxy.addUpstreamInGroupFor(&a, g, .tcp, "127.0.0.2", 9000, false, false, 1));
-    var id_buf: [proxy.sticky.node_id_hex_len]u8 = undefined;
-    const node1_hex = proxy.sticky.formatNodeStickyId(proxy.upstreamAtFor(&a, 1).?, &id_buf);
+    var id_buf: [proxy_sticky.node_id_hex_len]u8 = undefined;
+    const node1_hex = proxy_sticky.formatNodeStickyId(proxy.upstreamAtFor(&a, 1).?, &id_buf);
 
     var rx: [8]u8 = undefined;
     var tx: [8]u8 = undefined;
@@ -607,7 +609,7 @@ test "proxy: H1 filter enables retry only for idempotent requests" {
     defer arena.deinit();
     var ctx = ctx_mod.RequestContext{ .id = 11, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..], .server_ctx = &sc };
     defer ctx.deinit();
-    proxy.setParamsFor(&sc, .{ .retry = proxy.retry.parsePolicy("503").? });
+    proxy.setParamsFor(&sc, .{ .retry = proxy_retry.parsePolicy("503").? });
     ctx.proxy_buf = "GET /api HTTP/1.1\r\nHost: x\r\n\r\n";
     const st = proxy.createH1ResponseFilterFor(&ctx, "", false, false, null, true) orelse return error.TestUnexpectedResult;
     const raw = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nno";

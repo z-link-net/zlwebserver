@@ -19,6 +19,7 @@ const upstream_tls = @import("upstream_tls.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
 const ctx_mod = @import("../pipeline/context.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_sticky = @import("../handler/proxy_sticky.zig");
 const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
 const shared = @import("shared_state.zig");
@@ -195,13 +196,13 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         self.proxyFail502(down_id, dctx);
         return;
     };
-    if (node.h2 and !@import("h1_h2_proxy.zig").isWebSocketRequest(dctx.proxy_buf)) {
+    if (node.h2 and !@import("h1_proxy.zig").isWebSocketRequest(dctx.proxy_buf)) {
         if (@import("worker_ops_proxy_h2.zig").startH1H2(Net, self, down_id, dctx, node, @intCast(idx))) return;
     }
     if (node.proto == .h3) {
         // H1 下游回源 H3/QUIC 上游：响应头操作/压缩过滤器与普通桥一致。
         if (dctx.proxy_h1_filter == null) {
-            const sticky_hdr = proxy_mod.sticky.allocSetCookieForLocationNodeGen(
+            const sticky_hdr = proxy_sticky.allocSetCookieForLocationNodeGen(
                 dctx.arena.allocator(),
                 dctx.server_ctx,
                 dctx.table_gen,
@@ -218,9 +219,9 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
             )) |f| @ptrCast(f) else null;
         }
         // 由非阻塞任务流式合成响应并经 bridgeForward 写出。
-        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h1_ctx, @ptrCast(dctx), dctx.id, dctx.proxy_buf, node, dctx.location_idx, dctx.table_gen)) {
+        if (@import("worker_ops_upstream_h3.zig").start(Net, self, .h1_ctx, @ptrCast(dctx), dctx.id, dctx.proxy_buf, node, dctx.location_idx, dctx.table_gen)) {
             dctx.synthetic_upstream = true;
-            dctx.synthetic_tunnel = @import("worker_ops_h3_upstream.zig").ownerIsTunnel(self, @ptrCast(dctx));
+            dctx.synthetic_tunnel = @import("worker_ops_upstream_h3.zig").ownerIsTunnel(self, @ptrCast(dctx));
             return;
         }
         dctx.proxy_tries +%= 1;
@@ -328,7 +329,7 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     // H1 透明桥响应过滤：响应头操作或压缩候选（非 H2 上游）。
     if (!h2_upstream) {
         const sticky_hdr = if (upstream_node) |n|
-            proxy_mod.sticky.allocSetCookieForLocationNodeGen(dctx.arena.allocator(), dctx.server_ctx, dctx.table_gen, dctx.location_idx, n)
+            proxy_sticky.allocSetCookieForLocationNodeGen(dctx.arena.allocator(), dctx.server_ctx, dctx.table_gen, dctx.location_idx, n)
         else
             null;
         dctx.proxy_h1_filter = if (proxy_mod.createH1ResponseFilterFor(
@@ -379,7 +380,7 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
             continue;
         }
         if (e.kind == .h3_stream) {
-            if (!@import("worker_ops_h3_proxy.zig").serviceH3Connect(Net, self, i, e)) i += 1;
+            if (!@import("worker_ops_proxy_h3.zig").serviceH3Connect(Net, self, i, e)) i += 1;
             continue;
         }
         if (e.kind == .h1_h2_stream) {
@@ -733,7 +734,7 @@ pub fn h2ProxyOnEvent(
 /// 从 worker 链表摘除并释放。
 fn recycleH2Link(comptime Net: type, self: anytype, i: usize, link: *h2_proxy.Link) void {
     if (link.h3_pending) {
-        @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(link));
+        @import("worker_ops_upstream_h3.zig").cancelForOwner(self, @ptrCast(link));
         link.h3_pending = false;
     }
     if (self.conn_map.get(link.down_id)) |dctx| {
@@ -838,11 +839,11 @@ pub fn serviceH2Proxy(comptime Net: type, self: anytype, now: i128) void {
         if (link.ws and link.h3_pending and !link.stream_closed and !link.down_gone) {
             const pending = h2_proxy.wsUpstreamPending(link);
             if (pending.len > 0) {
-                const sent = @import("worker_ops_h3_upstream.zig").queueTunnelDataForOwner(self, @ptrCast(link), pending);
+                const sent = @import("worker_ops_upstream_h3.zig").queueTunnelDataForOwner(self, @ptrCast(link), pending);
                 if (sent > 0) h2_proxy.consumeWsUpstream(link, sent);
             }
             if (link.ws_down_end and h2_proxy.wsUpstreamPending(link).len == 0) {
-                @import("worker_ops_h3_upstream.zig").queueTunnelEndForOwner(self, @ptrCast(link));
+                @import("worker_ops_upstream_h3.zig").queueTunnelEndForOwner(self, @ptrCast(link));
             }
         }
         // 上游待发（TLS 握手/帧 或 明文请求字节）+ 翻译层残留明文搬运。

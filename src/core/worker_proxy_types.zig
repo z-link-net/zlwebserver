@@ -76,6 +76,6 @@ pub const ProxyPendingEntry = struct {
     pending_epoch: u32 = 0,
     /// kind=h3_stream 对应的 H3 代理 Link（*h3_proxy.Link）。
     h3_link: ?*anyopaque = null,
-    /// kind=h1_h2_stream 对应的 H1→H2 Link（*h1_h2_proxy.Link）。
+    /// kind=h1_h2_stream 对应的 H1→H2 Link（*h1_proxy.Link）。
     h1_link: ?*anyopaque = null,
 };

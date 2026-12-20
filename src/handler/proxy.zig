@@ -93,9 +93,9 @@ pub const healthCheckPathForNodePtrFor = upstreams.healthCheckPathForNodePtrFor;
 pub const healthCheckTimeoutForNodePtrFor = upstreams.healthCheckTimeoutForNodePtrFor;
 pub const healthCheckHealthyAfterForNodePtrFor = upstreams.healthCheckHealthyAfterForNodePtrFor;
 pub const markUpstreamUnhealthyFor = upstreams.markUpstreamUnhealthyFor;
-pub const sticky = @import("proxy_sticky.zig");
-pub const hash = @import("proxy_hash.zig");
-pub const retry = @import("proxy_retry.zig");
+const sticky = @import("proxy_sticky.zig");
+const hash = @import("proxy_hash.zig");
+const retry = @import("proxy_retry.zig");
 
 fn state() *server_context.ProxyState {
     return &server_context.global.proxy;

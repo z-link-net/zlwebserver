@@ -763,7 +763,7 @@ fn abortPumpFailedTask(comptime Net: type, self: anytype, i: usize, task: *Task)
     }
     abortTask(self, i, task);
     if (retry_h3_link) |link| {
-        _ = @import("worker_ops_h3_proxy.zig").retryH3LinkOnStatus(Net, self, link);
+        _ = @import("worker_ops_proxy_h3.zig").retryH3LinkOnStatus(Net, self, link);
         return;
     }
     if (owner_kind == .h1_ctx) {
@@ -882,7 +882,7 @@ pub fn service(comptime Net: type, self: anytype, now_ns: u64) void {
 
 const testing = std.testing;
 
-test "worker_ops_h3_upstream: H1 upgrade request maps to extended CONNECT tunnel" {
+test "worker_ops_upstream_h3: H1 upgrade request maps to extended CONNECT tunnel" {
     const alloc = testing.allocator;
     const raw = "GET /ws/chat HTTP/1.1\r\nHost: echo.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat\r\n\r\n";
     var parsed = try parseRequest(alloc, raw);
@@ -901,7 +901,7 @@ test "worker_ops_h3_upstream: H1 upgrade request maps to extended CONNECT tunnel
     try testing.expect(!saw_upgrade);
 }
 
-test "worker_ops_h3_upstream: tunnel headers map 2xx to 101 and pass raw data through" {
+test "worker_ops_upstream_h3: tunnel headers map 2xx to 101 and pass raw data through" {
     const alloc = testing.allocator;
     const task = try alloc.create(Task);
     defer alloc.destroy(task);
@@ -937,7 +937,7 @@ test "worker_ops_h3_upstream: tunnel headers map 2xx to 101 and pass raw data th
     try testing.expectEqual(before_end, task.out.items.len);
 }
 
-test "worker_ops_h3_upstream: non-2xx tunnel response falls back to normal H1 response" {
+test "worker_ops_upstream_h3: non-2xx tunnel response falls back to normal H1 response" {
     const alloc = testing.allocator;
     const task = try alloc.create(Task);
     defer alloc.destroy(task);

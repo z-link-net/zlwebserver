@@ -14,6 +14,7 @@ const build_options = @import("build_options");
 const decouple_mod = @import("core/decouple.zig");
 const static_mod = @import("handler/static.zig");
 const proxy_mod = @import("handler/proxy.zig");
+const proxy_retry = @import("handler/proxy_retry.zig");
 const redirects_mod = @import("handler/redirects.zig");
 const response_headers_mod = @import("handler/response_headers.zig");
 const rewrites_mod = @import("handler/rewrites.zig");
@@ -230,7 +231,7 @@ pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const co
         .unhealthy_after = cfg.proxy.unhealthy_after,
         .health_check_timeout_ns = @as(i128, cfg.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
         .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
-        .retry = proxy_mod.retry.parsePolicy(cfg.proxy.next_upstream_status) orelse .{},
+        .retry = proxy_retry.parsePolicy(cfg.proxy.next_upstream_status) orelse .{},
     });
     proxy_mod.configureHealthPathFor(server_ctx, cfg.proxy.health_check_path);
     if (!cfg.proxy.enabled) return;

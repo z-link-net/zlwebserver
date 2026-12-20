@@ -83,9 +83,9 @@ pub fn isValidFieldValue(v: []const u8) bool {
 /// 请求侧禁止通过通用操作修改的定界/逐跳头。
 pub fn isForbiddenRequestHeader(name: []const u8) bool {
     const forbidden = [_][]const u8{
-        "content-length",      "transfer-encoding",    "connection",
-        "keep-alive",          "upgrade",              "te",
-        "trailer",             "proxy-connection",     "proxy-authenticate",
+        "content-length",      "transfer-encoding", "connection",
+        "keep-alive",          "upgrade",           "te",
+        "trailer",             "proxy-connection",  "proxy-authenticate",
         "proxy-authorization",
     };
     for (forbidden) |f| {
@@ -97,9 +97,9 @@ pub fn isForbiddenRequestHeader(name: []const u8) bool {
 /// 响应侧禁止通过通用操作修改的定界/逐跳头与表示编码头。
 pub fn isForbiddenResponseHeader(name: []const u8) bool {
     const forbidden = [_][]const u8{
-        "content-length",   "transfer-encoding", "content-encoding",
-        "connection",       "keep-alive",        "upgrade",
-        "trailer",          "proxy-connection",
+        "content-length", "transfer-encoding", "content-encoding",
+        "connection",     "keep-alive",        "upgrade",
+        "trailer",        "proxy-connection",
     };
     for (forbidden) |f| {
         if (std.ascii.eqlIgnoreCase(name, f)) return true;

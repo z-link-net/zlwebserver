@@ -18,7 +18,7 @@ const ip_acl = @import("../core/ip_acl.zig");
 const auth_store = @import("../core/auth_store.zig");
 
 /// 旧式代理前缀命中（非 location）哨兵。
-pub const none_location = @import("../pipeline/context.zig").no_location;
+const none_location = @import("../pipeline/context.zig").no_location;
 
 /// location 生效参数的缺省来源（[proxy] 段）。
 pub const LocationDefaults = struct {

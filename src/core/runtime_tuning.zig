@@ -14,6 +14,7 @@ const ctx_mod = @import("../pipeline/context.zig");
 const parser_gen = @import("../protocol/http1/parser_gen.zig");
 const router_gen = @import("../router/router_gen.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_retry = @import("../handler/proxy_retry.zig");
 const runtime_compress = @import("../handler/runtime_compress.zig");
 const worker_wait = @import("worker_wait.zig");
 const log_level = @import("log_level.zig");
@@ -73,7 +74,7 @@ pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Confi
         .unhealthy_after = cfg.proxy.unhealthy_after,
         .health_check_timeout_ns = @as(i128, @intCast(cfg.proxy.health_check_timeout_ms)) * std.time.ns_per_ms,
         .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
-        .retry = proxy_mod.retry.parsePolicy(cfg.proxy.next_upstream_status) orelse .{},
+        .retry = proxy_retry.parsePolicy(cfg.proxy.next_upstream_status) orelse .{},
     });
 }
 

@@ -354,7 +354,7 @@ pub const RequestContext = struct {
     proxy_node: ?*anyopaque = null,
     /// H1 透明桥响应压缩状态（*handler/proxy_h1_compress.State，arena 持有）。
     proxy_h1_filter: ?*anyopaque = null,
-    /// H1 下游 → H2 上游会话流（*core/h1_h2_proxy.Link）。
+    /// H1 下游 → H2 上游会话流（*core/h1_proxy.Link）。
     h1_link: ?*anyopaque = null,
     /// 响应级重试挂起：H3 上游任务回收后由 worker 重新发起连接（避免任务内自回收冲突）。
     proxy_retry_pending: bool = false,

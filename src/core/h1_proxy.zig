@@ -81,7 +81,7 @@ pub fn destroy(link: *Link) void {
     allocator.destroy(link);
 }
 
-test "h1_h2_proxy: detects websocket upgrade requests" {
+test "h1_proxy: detects websocket upgrade requests" {
     try std.testing.expect(isWebSocketRequest("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"));
     try std.testing.expect(!isWebSocketRequest("GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
 }
