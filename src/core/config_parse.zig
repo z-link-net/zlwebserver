@@ -324,6 +324,8 @@ fn parseProxySection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"dns_retry_interval_us"}, .field = "dns_retry_interval_us", .kind = .u32 },
         .{ .names = &.{"lb"}, .custom = setProxyLb },
         .{ .names = &.{"hash_key"}, .field = "hash_key", .kind = .string },
+        .{ .names = &.{"next_upstream_status"}, .field = "next_upstream_status", .kind = .string },
+        .{ .names = &.{"slow_start_secs"}, .field = "slow_start_secs", .kind = .u32 },
         .{ .names = &.{"upstream_verify_tls"}, .field = "upstream_verify_tls", .kind = .boolean },
         .{ .names = &.{"upstream_ca_file"}, .field = "upstream_ca_file", .kind = .string },
         .{ .names = &.{"upstream_client_cert_file"}, .field = "upstream_client_cert_file", .kind = .string },
@@ -505,6 +507,14 @@ fn parseUpstreamGroupKey(self: *Config, key: []const u8, val: []const u8) !void 
             return;
         };
         last.health_check_healthy_after = healthy;
+        return;
+    }
+    if (std.mem.eql(u8, key, "slow_start_secs")) {
+        const slow = std.fmt.parseUnsigned(u32, val, 10) catch {
+            std.log.warn("config: upstream_groups.slow_start_secs={s} invalid, keep default", .{val});
+            return;
+        };
+        last.slow_start_secs = slow;
         return;
     }
     warnUnknownKey("upstream_groups", key);

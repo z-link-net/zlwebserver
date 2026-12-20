@@ -7,6 +7,7 @@
 // 避免为类型引入反向依赖。
 // ============================================================================
 const std = @import("std");
+const proxy_retry = @import("proxy_retry.zig");
 
 /// 上游节点表容量
 pub const max_upstreams: usize = 64;
@@ -77,6 +78,8 @@ pub const UpstreamNode = struct {
     fail_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// 主动探活连续成功次数（恢复阈值判定用，失败时清零）
     ok_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// 最近一次从下线恢复的时间戳（纳秒，单调时钟；0 = 未经历恢复，不触发慢启动）
+    recovered_at_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 所属上游组索引（装配期写入；用于组级 unhealthy_after 判定）。
     group_idx: u8 = 0,
     /// 是否属于 IPv6 上游节点
@@ -113,6 +116,19 @@ pub const UpstreamNode = struct {
     pub fn notePassiveSuccess(self: *UpstreamNode) void {
         self.fail_count.store(0, .monotonic);
     }
+    /// 慢启动生效权重：恢复后 `slow_start_secs` 内从 1 线性爬升到配置权重（0 = 关闭）。
+    /// 未经历恢复（recovered_at_ns=0）或已过窗口时直接返回配置权重。
+    pub fn effectiveWeight(self: *const UpstreamNode, slow_start_secs: u32, now_ns: u64) usize {
+        const base: usize = @max(self.weight, 1);
+        if (slow_start_secs == 0) return base;
+        const rec = self.recovered_at_ns.load(.monotonic);
+        if (rec == 0 or now_ns <= rec) return base;
+        const dur: u64 = @as(u64, slow_start_secs) * std.time.ns_per_s;
+        const elapsed: u64 = now_ns - rec;
+        if (elapsed >= dur) return base;
+        const scaled: u128 = (@as(u128, base) * @as(u128, elapsed)) / @as(u128, dur);
+        return @max(@as(usize, @intCast(scaled)), 1);
+    }
 };
 
 pub const IpFamily = enum(u8) {
@@ -139,4 +155,6 @@ pub const ProxyParams = struct {
     health_check_timeout_ns: i128 = default_health_check_timeout_ns,
     /// 主动探活连续成功达到该次数后恢复节点（[proxy].health_check_healthy_after）
     health_check_healthy_after: u32 = default_health_check_healthy_after,
+    /// 响应级重试策略（[proxy].next_upstream_status）；空策略 = 关闭
+    retry: proxy_retry.RetryPolicy = .{},
 };

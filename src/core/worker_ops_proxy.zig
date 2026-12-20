@@ -117,6 +117,7 @@ pub fn bridgeData(comptime Net: type, self: anytype, from_id: u64, to_id: u64) !
             if (pt.len > 0) {
                 try forwardProxyPayload(Net, to_ctx, to_id, pt);
                 upstream_tls.consumePlaintext(from_ctx.?, pt.len);
+                if (tryRetryBridgeH1(Net, self, from_id, to_id, to_ctx)) return;
             }
             continue;
         }
@@ -126,9 +127,45 @@ pub fn bridgeData(comptime Net: type, self: anytype, from_id: u64, to_id: u64) !
             continue;
         }
         try forwardProxyPayload(Net, to_ctx, to_id, buf[0..n]);
+        if (tryRetryBridgeH1(Net, self, from_id, to_id, to_ctx)) return;
     }
     // 轮次预算耗尽：socket 可能仍可读，而 ET 不会二次上报 → 主动重新武装。
     if (comptime @hasDecl(Net, "rearm")) Net.rearm(from_id);
+}
+
+/// 检查上游响应是否命中响应级重试（next_upstream_status）：
+/// - 命中且组内仍有下一节点：解绑上下游、关闭当前上游并重新发起连接；
+/// - 无下一节点：放行被过滤器扣住的原始响应（按正常路径转发给下游）。
+/// 返回 true 表示已接管当前响应流，调用方应结束本轮桥接。
+fn tryRetryBridgeH1(comptime Net: type, self: anytype, up_id: u64, down_id: u64, dctx: *ctx_mod.RequestContext) bool {
+    const filter_ptr = dctx.proxy_h1_filter orelse return false;
+    const st: *proxy_h1_compress.State = @ptrCast(@alignCast(filter_ptr));
+    if (!st.retryRequested()) return false;
+    const next_tries: u8 = dctx.proxy_tries +% 1;
+    const can_retry = proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, next_tries, dctx.proxy_start_idx) != null;
+    if (!can_retry) {
+        const out = st.declineRetry();
+        if (out.len > 0) {
+            proxy_cache_mod.feedCtx(dctx, out);
+            worker_bridge.bridgeForward(Net, dctx, down_id, out) catch {
+                dctx.close_reason = .bridge_error;
+                self.closeConnection(down_id);
+            };
+        }
+        return true;
+    }
+    // 先解除对端关系，避免关闭上游时级联关闭下游。
+    if (self.conn_map.get(up_id)) |uctx| uctx.peer_id = null;
+    if (dctx.peer_id) |p| {
+        if (p == up_id) dctx.peer_id = null;
+    }
+    dctx.proxy_h1_filter = null;
+    dctx.proxy_tries = next_tries;
+    dctx.state = .ProxyConnecting;
+    dctx.close_reason = null;
+    self.closeConnection(up_id);
+    if (self.conn_map.get(down_id) != null) self.startProxyConnect(down_id, dctx);
+    return true;
 }
 
 /// 终局路径：所有节点失败 / 槽池满 / 后端不支持 → 502（缓冲极小则直接 Close）。
@@ -177,6 +214,7 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
                 dctx.range.len > 0,
                 dctx.isHead(),
                 sticky_hdr,
+                true,
             )) |f| @ptrCast(f) else null;
         }
         // 由非阻塞任务流式合成响应并经 bridgeForward 写出。
@@ -282,8 +320,8 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     uctx.state = .Bridged;
     dctx.peer_id = up_id;
     dctx.state = .Bridged;
+    // 保留 dctx.proxy_buf：响应级重试需要重放同一请求字节（arena 随连接释放）。
     const buf = dctx.proxy_buf;
-    dctx.proxy_buf = "";
     const upstream_node: ?*proxy_types.UpstreamNode = if (uctx.proxy_node) |np| @ptrCast(@alignCast(np)) else null;
     const tls_upstream = if (upstream_node) |node| node.tls else false;
     const h2_upstream = if (upstream_node) |node| node.h2 else false;
@@ -299,6 +337,7 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
             dctx.range.len > 0,
             dctx.isHead(),
             sticky_hdr,
+            true,
         )) |f| @ptrCast(f) else null;
     }
     if (tls_upstream or h2_upstream) {
@@ -418,6 +457,9 @@ fn pumpH2Stage(comptime Net: type, self: anytype, link: *h2_proxy.Link, dctx: *c
             h2_proxy.failStream(link, dctx, s, h2_proxy.status_bad_gateway);
             break;
         };
+        if (link.retry_requested) {
+            if (proxy_h2.retryH2LinkOnStatus(Net, self, link, dctx)) return false;
+        }
         h2_proxy.consumeStage(link, step.consumed);
         if (step.consumed > 0) progressed = true;
         if (step.blocked or step.consumed == 0) break;

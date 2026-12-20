@@ -665,6 +665,7 @@ fn pumpTaskOut(comptime Net: type, self: anytype, task: *Task) bool {
             while (taskPending(task).len > 0 and h3_proxy.acceptingInput(link)) {
                 const n = @min(taskPending(task).len, 1 << 13);
                 h3_proxy.feed(link, taskPending(task)[0..n]);
+                if (link.retry_requested) return false;
                 taskConsume(task, n);
             }
             if (link.closed) return false;
@@ -698,6 +699,32 @@ fn pumpTaskOut(comptime Net: type, self: anytype, task: *Task) bool {
                         if (self.conn_map.get(dctx.id) != null) self.closeConnection(dctx.id);
                         return false;
                     };
+                    if (st.retryRequested()) {
+                        const next_tries: u8 = dctx.proxy_tries +% 1;
+                        if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, next_tries, dctx.proxy_start_idx) != null) {
+                            // 拆掉当前 H3 任务并在回收后重连下一节点（避免任务内自回收冲突）。
+                            dctx.proxy_h1_filter = null;
+                            dctx.proxy_tries = next_tries;
+                            dctx.state = .ProxyConnecting;
+                            dctx.close_reason = null;
+                            dctx.synthetic_upstream = false;
+                            dctx.synthetic_tunnel = false;
+                            dctx.proxy_node = null;
+                            dctx.proxy_retry_pending = true;
+                            return false;
+                        }
+                        const tail = st.declineRetry();
+                        if (tail.len > 0) {
+                            @import("../handler/proxy_cache.zig").feedCtx(dctx, tail);
+                            worker_bridge.bridgeForward(Net, dctx, dctx.id, tail) catch |err| {
+                                std.log.warn("Proxy(H3-up/H1): 写下游响应失败 conn={}: {s}", .{ dctx.id, @errorName(err) });
+                                if (self.conn_map.get(dctx.id) != null) self.closeConnection(dctx.id);
+                                return false;
+                            };
+                        }
+                        taskConsume(task, n);
+                        continue;
+                    }
                     if (out.len > 0) {
                         @import("../handler/proxy_cache.zig").feedCtx(dctx, out);
                         worker_bridge.bridgeForward(Net, dctx, dctx.id, out) catch |err| {
@@ -721,6 +748,34 @@ fn pumpTaskOut(comptime Net: type, self: anytype, task: *Task) bool {
     return true;
 }
 
+/// pumpTaskOut 失败后的任务回收：清理 owner 挂起标记，并在 H1 下游重试挂起时重新发起连接。
+fn abortPumpFailedTask(comptime Net: type, self: anytype, i: usize, task: *Task) void {
+    const owner_kind = task.owner_kind;
+    const owner_id = task.owner_id;
+    var retry_h3_link: ?*h3_proxy.Link = null;
+    if (owner_kind == .h3_link) {
+        const link: *h3_proxy.Link = @ptrCast(@alignCast(task.owner));
+        link.h3_up_pending = false;
+        if (link.retry_requested) retry_h3_link = link;
+    } else if (owner_kind == .h2_link) {
+        const link: *h2_proxy.Link = @ptrCast(@alignCast(task.owner));
+        link.h3_pending = false;
+    }
+    abortTask(self, i, task);
+    if (retry_h3_link) |link| {
+        _ = @import("worker_ops_h3_proxy.zig").retryH3LinkOnStatus(Net, self, link);
+        return;
+    }
+    if (owner_kind == .h1_ctx) {
+        if (self.conn_map.get(owner_id)) |dctx| {
+            if (dctx.proxy_retry_pending) {
+                dctx.proxy_retry_pending = false;
+                self.startProxyConnect(owner_id, dctx);
+            }
+        }
+    }
+}
+
 /// 每轮驱动 H3 上游会话池与任务；返回 true 表示任务已移除。
 fn serviceTask(comptime Net: type, self: anytype, i: usize, task: *Task) bool {
     if (task.owner_kind == .h1_ctx) {
@@ -732,14 +787,7 @@ fn serviceTask(comptime Net: type, self: anytype, i: usize, task: *Task) bool {
         }
     }
     if (!pumpTaskOut(Net, self, task)) {
-        if (task.owner_kind == .h3_link) {
-            const link: *h3_proxy.Link = @ptrCast(@alignCast(task.owner));
-            link.h3_up_pending = false;
-        } else if (task.owner_kind == .h2_link) {
-            const link: *h2_proxy.Link = @ptrCast(@alignCast(task.owner));
-            link.h3_pending = false;
-        }
-        abortTask(self, i, task);
+        abortPumpFailedTask(Net, self, i, task);
         return true;
     }
     if (!task.stream_finished and task.exchange != null and taskPending(task).len < task_out_cap and ownerAccepts(self, task)) {
@@ -767,14 +815,7 @@ fn serviceTask(comptime Net: type, self: anytype, i: usize, task: *Task) bool {
         }
     }
     if (!pumpTaskOut(Net, self, task)) {
-        if (task.owner_kind == .h3_link) {
-            const link: *h3_proxy.Link = @ptrCast(@alignCast(task.owner));
-            link.h3_up_pending = false;
-        } else if (task.owner_kind == .h2_link) {
-            const link: *h2_proxy.Link = @ptrCast(@alignCast(task.owner));
-            link.h3_pending = false;
-        }
-        abortTask(self, i, task);
+        abortPumpFailedTask(Net, self, i, task);
         return true;
     }
     if (task.stream_finished and taskPending(task).len == 0) {

@@ -579,6 +579,13 @@ pub const Config = struct {
             std.log.warn("config: proxy.hash_key='{s}' invalid (uri|ip|header:<name>|cookie:<name>)", .{self.proxy.hash_key});
             return error.InvalidHashKey;
         }
+        if (@import("../handler/proxy_retry.zig").parsePolicy(self.proxy.next_upstream_status) == null) {
+            std.log.warn("config: proxy.next_upstream_status='{s}' invalid (comma separated 100..599, max 8)", .{self.proxy.next_upstream_status});
+            return error.InvalidNextUpstreamStatus;
+        }
+        if (self.proxy.slow_start_secs > 3600) { // allow-hardcoded: 校验边界（最长一小时）
+            return error.InvalidSlowStart;
+        }
         if (self.proxy.dns_poll_interval_us < 50 or self.proxy.dns_poll_interval_us > 1_000_000) { // allow-hardcoded: 校验边界
             return error.InvalidDnsPollInterval;
         }
@@ -780,6 +787,9 @@ pub const Config = struct {
             }
             if (g.health_check_healthy_after) |h| {
                 if (h == 0 or h > 100) return error.InvalidHealthCheckHealthyAfter;
+            }
+            if (g.slow_start_secs) |s| {
+                if (s > 3600) return error.InvalidSlowStart; // allow-hardcoded: 校验边界（最长一小时）
             }
         }
         const group_total = self.upstream_groups.items.len + @as(usize, if (has_default) 1 else 0);

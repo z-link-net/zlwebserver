@@ -57,7 +57,12 @@ pub fn HealthChecker(comptime Net: type) type {
                 const node = proxy.upstreamAtFor(self.server_ctx, i) orelse break;
                 if (self.check(node)) {
                     // 探测恢复：连续成功达到节点所属组的 healthy_after 才复活（默认 1 次即恢复）。
+                    const was_alive = node.is_alive.load(.monotonic);
                     node.markProbeSuccess(proxy.healthCheckHealthyAfterForNodePtrFor(self.server_ctx, node));
+                    if (!was_alive and node.is_alive.load(.monotonic)) {
+                        // 记录恢复时刻，供慢启动窗口内权重线性爬升。
+                        node.recovered_at_ns.store(time_util.monotonicNowNs(), .monotonic);
+                    }
                 } else {
                     // 与数据面同口径：连续 [proxy].unhealthy_after 次失败才置死
                     node.markProbeFailure(proxy.unhealthyAfterForNodePtrFor(self.server_ctx, node));
@@ -629,4 +634,5 @@ test "health_check: per-group health override applies path, timeout and healthy_
     MockHttpNet.recv_done = false;
     checker.runOnce();
     try std.testing.expect(node.is_alive.load(.monotonic));
+    try std.testing.expect(node.recovered_at_ns.load(.monotonic) > 0);
 }

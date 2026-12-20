@@ -44,6 +44,8 @@ pub const UpstreamGroupConfig = struct {
     health_check_timeout_ms: ?u32 = null,
     /// 组级主动探活恢复阈值（null = 继承 [proxy].health_check_healthy_after）。
     health_check_healthy_after: ?u32 = null,
+    /// 组级慢启动窗口秒数（null = 继承 [proxy].slow_start_secs）。
+    slow_start_secs: ?u32 = null,
 };
 
 /// location 级头操作配置（[[locations]] 内重复键展开）。
@@ -478,6 +480,10 @@ pub const ProxyConfig = struct {
     sticky_cookie: []const u8 = "",
     /// 粘性 cookie Max-Age（秒，0 = 会话级 cookie）
     sticky_ttl_secs: u32 = 0,
+    /// 响应级重试状态码列表（逗号分隔，如 "502,503,504"；空串 = 关闭）
+    next_upstream_status: []const u8 = "",
+    /// 慢启动窗口秒数（0 = 关闭）：节点恢复后在窗口内权重从 1 线性爬升到配置权重
+    slow_start_secs: u32 = 0,
     /// 上游域名 DNS 解析超时（毫秒）
     dns_timeout_ms: u32 = proxy_types.default_dns_timeout_ms,
     /// 上游节点表运行时上限（不得超过编译期容量 64）

@@ -160,6 +160,7 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
     const lb_start = proxy_mod.selectStartForLocationReqGen(self.server_ctx, intent.table_gen, intent.location_idx, intent.peer_ip4, intent.peer_known, link.req);
     const sticky_start = proxy_mod.sticky.startIndexForLocationGen(self.server_ctx, intent.table_gen, intent.location_idx, cookie_hdr);
     link.start_idx = @intCast(sticky_start orelse lb_start);
+    h3_proxy.enableRetry(link, proxy_mod.paramsForLocationGen(self.server_ctx, intent.table_gen, intent.location_idx).retry);
     self.next_h3_link_id +%= 1;
     self.h3_links[self.h3_link_count] = link;
     self.h3_link_count += 1;
@@ -487,13 +488,47 @@ pub fn onTunnelReset(comptime Net: type, self: anytype, conn_cid: []const u8, st
     if (link.ws) link.closed = true;
 }
 
-fn feedTranslated(link: *h3_proxy.Link, uctx: *ctx_mod.RequestContext) bool {
+/// H3 下游流命中响应级重试：拆掉当前上游绑定并重放请求到下一节点。
+pub fn retryH3LinkOnStatus(comptime Net: type, self: anytype, link: *h3_proxy.Link) bool {
+    if (comptime @hasDecl(Net, "connectAsync")) {
+        return retryH3LinkOnStatusImpl(Net, self, link);
+    } else {
+        return false;
+    }
+}
+
+fn retryH3LinkOnStatusImpl(comptime Net: type, self: anytype, link: *h3_proxy.Link) bool {
+    if (!link.retry_requested) return false;
+    const next_tries: u8 = link.tries +% 1;
+    if (link.h3_up_pending) {
+        @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(link));
+        link.h3_up_pending = false;
+    }
+    if (link.sess_slot != worker_proxy_types.h2_session_none or link.pending_slot != worker_proxy_types.h2_session_none) {
+        ops_proxy_h2.releaseH3LinkSession(Net, self, link);
+    }
+    if (link.up_id != 0) detachH3Upstream(Net, self, link, link.up_id);
+    link.tries = next_tries;
+    if (!h3_proxy.resetForRetry(link)) {
+        failH3Link(link, 502);
+        return true;
+    }
+    link.connect_started = true;
+    startH3ProxyConnect(Net, self, link);
+    return true;
+}
+
+fn feedTranslated(comptime Net: type, self: anytype, link: *h3_proxy.Link, uctx: *ctx_mod.RequestContext) bool {
     while (true) {
         const pt = upstream_tls.plaintext(uctx);
         if (pt.len == 0) return true;
         if (!h3_proxy.acceptingInput(link)) return true;
         h3_proxy.feed(link, pt);
         upstream_tls.consumePlaintext(uctx, pt.len);
+        if (link.retry_requested) {
+            _ = retryH3LinkOnStatus(Net, self, link);
+            return false;
+        }
         if (link.failed) return false;
     }
 }
@@ -508,7 +543,7 @@ fn h3ProxyOnRecv(comptime Net: type, self: anytype, up_id: u64, uctx: *ctx_mod.R
             break;
         }
         if (uctx.upstream_tls != null) {
-            if (!feedTranslated(link, uctx)) break;
+            if (!feedTranslated(Net, self, link, uctx)) break;
             if (link.failed or link.ended) break;
             if (!h3_proxy.acceptingInput(link)) {
                 link.upstream_paused = true;
@@ -547,6 +582,10 @@ fn h3ProxyOnRecv(comptime Net: type, self: anytype, up_id: u64, uctx: *ctx_mod.R
             return;
         }
         h3_proxy.feed(link, buf[0..n]);
+        if (link.retry_requested) {
+            _ = retryH3LinkOnStatus(Net, self, link);
+            return;
+        }
     }
     if (!link.upstream_paused and comptime @hasDecl(Net, "rearm")) Net.rearm(up_id);
 }
@@ -556,7 +595,7 @@ const worker_bridge_buffer_size: usize = 8192; // allow-hardcoded: 上游读缓�
 fn h3ProxyOnEof(comptime Net: type, self: anytype, up_id: u64, link: *h3_proxy.Link) void {
     if (self.conn_map.get(up_id)) |uctx| {
         if (uctx.upstream_tls != null) {
-            _ = feedTranslated(link, uctx);
+            _ = feedTranslated(Net, self, link, uctx);
         }
     }
     detachH3Upstream(Net, self, link, up_id);
@@ -765,6 +804,12 @@ pub fn serviceH3Proxy(comptime Net: type, self: anytype, now: i128) void {
         // 排空背压 stage 后继续推进解析器；EOF 挂起在 stage 排空后收尾。
         if (!link.failed and !link.ended) {
             h3_proxy.feed(link, &.{});
+            if (link.retry_requested) {
+                if (retryH3LinkOnStatus(Net, self, link)) {
+                    i += 1;
+                    continue;
+                }
+            }
             if (link.eof_pending and !link.ended and !link.failed and h3_proxy.stageEmpty(link)) {
                 h3_proxy.finishEof(link);
                 link.eof_pending = false;

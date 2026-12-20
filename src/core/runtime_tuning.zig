@@ -73,6 +73,7 @@ pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Confi
         .unhealthy_after = cfg.proxy.unhealthy_after,
         .health_check_timeout_ns = @as(i128, @intCast(cfg.proxy.health_check_timeout_ms)) * std.time.ns_per_ms,
         .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
+        .retry = proxy_mod.retry.parsePolicy(cfg.proxy.next_upstream_status) orelse .{},
     });
 }
 

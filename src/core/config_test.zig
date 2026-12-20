@@ -893,6 +893,8 @@ test "config: proxy HA keys (health probe + sticky) parse and validate" {
         \\health_check_healthy_after = 2
         \\sticky_cookie = "zl_sticky"
         \\sticky_ttl_secs = 3600
+        \\next_upstream_status = "502,503,504"
+        \\slow_start_secs = 30
         \\[[upstream_groups]]
         \\name = "api"
         \\sticky_cookie = "api_sticky"
@@ -901,6 +903,7 @@ test "config: proxy HA keys (health probe + sticky) parse and validate" {
         \\health_check_path = "/group-healthz"
         \\health_check_timeout_ms = 800
         \\health_check_healthy_after = 3
+        \\slow_start_secs = 10
         \\[[upstreams]]
         \\node = "127.0.0.1:9000"
         \\group = "api"
@@ -919,12 +922,15 @@ test "config: proxy HA keys (health probe + sticky) parse and validate" {
     try std.testing.expectEqual(@as(u32, 3600), cfg.proxy.sticky_ttl_secs);
     try std.testing.expectEqual(LbStrategy.hash, cfg.proxy.lb);
     try std.testing.expectEqualStrings("header:X-Tenant", cfg.proxy.hash_key);
+    try std.testing.expectEqualStrings("502,503,504", cfg.proxy.next_upstream_status);
+    try std.testing.expectEqual(@as(u32, 30), cfg.proxy.slow_start_secs);
     try std.testing.expectEqualStrings("api_sticky", cfg.upstream_groups.items[0].sticky_cookie.?);
     try std.testing.expectEqual(@as(u32, 60), cfg.upstream_groups.items[0].sticky_ttl_secs.?);
     try std.testing.expectEqualStrings("uri", cfg.upstream_groups.items[0].hash_key.?);
     try std.testing.expectEqualStrings("/group-healthz", cfg.upstream_groups.items[0].health_check_path.?);
     try std.testing.expectEqual(@as(u32, 800), cfg.upstream_groups.items[0].health_check_timeout_ms.?);
     try std.testing.expectEqual(@as(u32, 3), cfg.upstream_groups.items[0].health_check_healthy_after.?);
+    try std.testing.expectEqual(@as(u32, 10), cfg.upstream_groups.items[0].slow_start_secs.?);
 }
 
 test "config: proxy HA invalid values fail closed" {
@@ -941,6 +947,10 @@ test "config: proxy HA invalid values fail closed" {
         .{ .body = "[[upstream_groups]]\nname = \"api\"\nhealth_check_path = \"relative\"\n", .expected = error.InvalidHealthCheckPath },
         .{ .body = "[[upstream_groups]]\nname = \"api\"\nhealth_check_timeout_ms = 50\n", .expected = error.InvalidHealthCheckTimeout },
         .{ .body = "[[upstream_groups]]\nname = \"api\"\nhealth_check_healthy_after = 101\n", .expected = error.InvalidHealthCheckHealthyAfter },
+        .{ .body = "[proxy]\nnext_upstream_status = \"abc\"\n", .expected = error.InvalidNextUpstreamStatus },
+        .{ .body = "[proxy]\nnext_upstream_status = \"600\"\n", .expected = error.InvalidNextUpstreamStatus },
+        .{ .body = "[proxy]\nslow_start_secs = 3601\n", .expected = error.InvalidSlowStart },
+        .{ .body = "[[upstream_groups]]\nname = \"api\"\nslow_start_secs = 3601\n", .expected = error.InvalidSlowStart },
     };
     for (cases) |case| {
         const fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);

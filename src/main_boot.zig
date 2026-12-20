@@ -230,6 +230,7 @@ pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const co
         .unhealthy_after = cfg.proxy.unhealthy_after,
         .health_check_timeout_ns = @as(i128, cfg.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
         .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
+        .retry = proxy_mod.retry.parsePolicy(cfg.proxy.next_upstream_status) orelse .{},
     });
     proxy_mod.configureHealthPathFor(server_ctx, cfg.proxy.health_check_path);
     if (!cfg.proxy.enabled) return;
@@ -243,6 +244,7 @@ pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const co
         const hc_path = g.health_check_path orelse cfg.proxy.health_check_path;
         const hc_timeout_ms = g.health_check_timeout_ms orelse cfg.proxy.health_check_timeout_ms;
         const hc_healthy = g.health_check_healthy_after orelse cfg.proxy.health_check_healthy_after;
+        const slow_start = g.slow_start_secs orelse cfg.proxy.slow_start_secs;
         const gidx = proxy_mod.addGroupWithOptionsFor(server_ctx, g.name, .{
             .strategy = strategy,
             .unhealthy_after = unhealthy,
@@ -252,6 +254,7 @@ pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const co
             .health_check_path = hc_path,
             .health_check_timeout_ns = @as(i128, hc_timeout_ms) * std.time.ns_per_ms,
             .health_check_healthy_after = hc_healthy,
+            .slow_start_secs = slow_start,
         }) orelse {
             std.log.warn("proxy: 上游组快照失败(表满/重名/池满): {s}", .{g.name});
             continue;
@@ -277,6 +280,7 @@ pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const co
             .health_check_path = cfg.proxy.health_check_path,
             .health_check_timeout_ns = @as(i128, cfg.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
             .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
+            .slow_start_secs = cfg.proxy.slow_start_secs,
         })) |dg| {
             for (cfg.upstreams.items) |u| {
                 if (u.group.len != 0 and !std.mem.eql(u8, u.group, "default")) continue;

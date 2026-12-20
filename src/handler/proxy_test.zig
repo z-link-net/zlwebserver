@@ -576,12 +576,48 @@ test "proxy: H1 response filter injects sticky set-cookie header" {
     defer arena.deinit();
     var ctx = ctx_mod.RequestContext{ .id = 9, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..], .server_ctx = &sc };
     defer ctx.deinit();
-    const st = proxy.createH1ResponseFilterFor(&ctx, "", false, false, "zl_sticky=0123456789abcdef; Path=/; HttpOnly") orelse return error.TestUnexpectedResult;
+    const st = proxy.createH1ResponseFilterFor(&ctx, "", false, false, "zl_sticky=0123456789abcdef; Path=/; HttpOnly", false) orelse return error.TestUnexpectedResult;
     const raw = "HTTP/1.1 200 OK\r\nServer: up\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n";
     const out = try st.feed(raw);
     try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, out, "Set-Cookie: zl_sticky=0123456789abcdef; Path=/; HttpOnly\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, out, "\r\n\r\n4\r\ntest\r\n0\r\n\r\n"));
+}
+
+test "proxy: slow start ramps effective weight after recovery" {
+    var node = proxy.UpstreamNode{ .host = "a", .port = 1, .weight = 10 };
+    // 未经历恢复：直接满权重。
+    try std.testing.expectEqual(@as(usize, 10), node.effectiveWeight(10, 12345));
+    const rec: u64 = 1_000_000_000;
+    node.recovered_at_ns.store(rec, .monotonic);
+    // 关闭慢启动（0）或已过窗口：满权重。
+    try std.testing.expectEqual(@as(usize, 10), node.effectiveWeight(0, rec + 1));
+    try std.testing.expectEqual(@as(usize, 10), node.effectiveWeight(10, rec + 10 * std.time.ns_per_s));
+    try std.testing.expectEqual(@as(usize, 10), node.effectiveWeight(10, rec + 30 * std.time.ns_per_s));
+    // 窗口 10s 内：从 1 线性爬升到 10。
+    try std.testing.expectEqual(@as(usize, 1), node.effectiveWeight(10, rec + 1));
+    try std.testing.expectEqual(@as(usize, 5), node.effectiveWeight(10, rec + 5 * std.time.ns_per_s));
+}
+
+test "proxy: H1 filter enables retry only for idempotent requests" {
+    var sc = server_context.ServerContext{};
+    var rx: [8]u8 = undefined;
+    var tx: [8]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = ctx_mod.RequestContext{ .id = 11, .arena = arena, .rx_buffer = rx[0..], .tx_buffer = tx[0..], .server_ctx = &sc };
+    defer ctx.deinit();
+    proxy.setParamsFor(&sc, .{ .retry = proxy.retry.parsePolicy("503").? });
+    ctx.proxy_buf = "GET /api HTTP/1.1\r\nHost: x\r\n\r\n";
+    const st = proxy.createH1ResponseFilterFor(&ctx, "", false, false, null, true) orelse return error.TestUnexpectedResult;
+    const raw = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nno";
+    try std.testing.expectEqual(@as(usize, 0), (try st.feed(raw)).len);
+    try std.testing.expect(st.retryRequested());
+    const out = st.declineRetry();
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 503"));
+    // POST 非幂等：不创建带重试的过滤器（无其他过滤需求时返回 null）。
+    ctx.proxy_buf = "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    try std.testing.expect(proxy.createH1ResponseFilterFor(&ctx, "", false, false, null, true) == null);
 }
 
 test "proxy: hash strategy maps by uri, header and cookie with round-robin fallback" {

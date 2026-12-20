@@ -123,6 +123,8 @@ mTLS 同时覆盖 TCP/TLS 与 HTTP/3/QUIC（`client_auth=require` 可与 `enable
 | `dns_retry_interval_us` | 500 | 用户态 DNS 无结果重试间隔（微秒），取值 `[50, 1000000]` |
 | `lb` | `round_robin` | 负载均衡策略：`round_robin`（按节点 `weight` 加权轮询）/ `least_conn`（按 `active_conns / weight` 取最小，计数建桥 +1、关闭 -1）/ `ip_hash`（同客户端 IP 固定落点，未知对端退回轮询）/ `hash`（按 `hash_key` 取键，加权 Rendezvous（HRW）哈希选点，取不到键回落轮询） |
 | `hash_key` | `"uri"` | `lb = "hash"` 时的哈希键：`uri`（请求目标 path+query）/ `ip`（客户端 IP）/ `header:<name>`（请求头值）/ `cookie:<name>`（Cookie 值）；头名/Cookie 名须为 token 且 ≤64；各上游组可覆盖 |
+| `next_upstream_status` | `""` | 响应级故障转移状态码列表（逗号分隔，如 `"502,503,504"`，每项 100..599，最多 8 个）；空串关闭。仅幂等请求（GET/HEAD/OPTIONS/PUT/DELETE/TRACE）在响应头尚未转发下游时命中即切换组内下一节点（H1/H2/H3 下游与 H1→H2/H3 上游均支持），全部节点尝试完后放行最后一个响应 |
+| `slow_start_secs` | 0 | 慢启动窗口（秒，0 = 关闭，≤3600）：节点从下线恢复后，权重在窗口内从 1 线性爬升到配置 `weight`，避免恢复瞬间流量突增；各上游组可覆盖 |
 | `upstream_verify_tls` | true | TLS 回源是否校验证书链/主机名；关闭仅用于受控内网调试 |
 | `upstream_ca_file` | `""` | TLS 回源 CA 文件（PEM，可含多张）；启动期预加载，空串使用系统信任库 |
 | `upstream_client_cert_file` | `""` | 回源 mTLS 客户端证书（PEM）；与 `upstream_client_key_file` 需同时配置，对 TLS/H2 与 `h3://` QUIC 上游均生效 |
@@ -215,6 +217,7 @@ hash_key = "uri"        # 可选：组级 hash 键（uri/ip/header:<name>/cookie
 health_check_path = "/healthz"  # 可选：组级 HTTP 探活路径；缺省继承 [proxy].health_check_path（空串显式关闭该组 HTTP 探活）
 health_check_timeout_ms = 1500  # 可选：[100, 60000]；缺省继承 [proxy].health_check_timeout_ms
 health_check_healthy_after = 2  # 可选：[1, 100]；缺省继承 [proxy].health_check_healthy_after
+slow_start_secs = 10    # 可选：组级慢启动窗口秒数（0 关闭，≤3600）；缺省继承 [proxy].slow_start_secs
 ```
 
 - 组内节点按配置顺序连续存放，拥有独立 LB 游标、健康阈值、粘性会话、hash 键与探活配置；健康检查/建连失败按节点所属组阈值标记；
@@ -303,7 +306,7 @@ unknown_peer = "reject"
 - `[access_log] enabled`（默认 `false`）：启动时注入运行时开关；`[access_log].path` 指定日志绝对路径（默认 `/tmp/zlwebserver_access.log`，0644、`O_NOFOLLOW`）。SIGHUP 会关闭并重开文件，可用于日志轮转（rename 后 reload）。等价环境变量 `ZLWEBSERVER_ACCESS_LOG=true` 与 `ZLWEBSERVER_ACCESS_LOG_PATH`。
 - `[access_log]` 内置轮转：`max_size_bytes`（0=不按大小轮转，默认 0）、`keep_files`（保留 `path.1..path.N`，默认 5）、`max_age_secs`（轮转文件按 mtime 清理，0=不清理）。写入时超过 `max_size_bytes` 触发滚动，均在写锁内完成，支持 SIGHUP 热加载。
 - `[metrics].proc_dir`（默认 `""`）：proc 快照目录（`metrics`、`timeout`、`app_stage`）。优先级为 **TOML `[metrics].proc_dir` > `ZLWEBSERVER_RUN_DIR` > 按后端默认目录**（zlstack 构建 `/var/run/zlstack`，否则 `/var/run/zlwebserver`）；空值即走后续回退。
-- `[metrics]` Prometheus 端点（默认关闭）：`http_enabled`(false) 在主 H1 监听上以 `http_path`（默认 `/metrics`）返回 Prometheus 文本（`zlwebserver_*`）。`allowlist` 为逗号分隔 IPv4：**空 = 允许任意已知对端**，未知对端一律 403；非空仅允许所列 IP（其余 403）。`allow_unknown_peer`(false) 决定无 IPv4 身份（`peer_known=false`，如部分 posix/zlstack 后端）的对端是否放行；默认拒绝，需本地/无身份后端访问时显式置 true。仅 H1；独立监听为后续项。启动与 SIGHUP 热加载均生效。
+- `[metrics]` Prometheus 端点（默认关闭）：`http_enabled`(false) 在主 H1 监听上以 `http_path`（默认 `/metrics`）返回 Prometheus 文本（`zlwebserver_*`，含代理上游组健康水位 `zlwebserver_upstreams_total{group="..."}` 与 `zlwebserver_upstreams_healthy{group="..."}`）。`allowlist` 为逗号分隔 IPv4：**空 = 允许任意已知对端**，未知对端一律 403；非空仅允许所列 IP（其余 403）。`allow_unknown_peer`(false) 决定无 IPv4 身份（`peer_known=false`，如部分 posix/zlstack 后端）的对端是否放行；默认拒绝，需本地/无身份后端访问时显式置 true。仅 H1；独立监听为后续项。启动与 SIGHUP 热加载均生效。
 
 ```toml
 [metrics]
@@ -370,7 +373,7 @@ allow_unknown_peer = false
 | `static_max_age_secs` / `alt_svc_*` | ✅ | `runtime_tuning.apply` 重写 `ServerContext` 与 Alt-Svc 模板，后续响应生效 |
 | `static_runtime_compress` / `static_runtime_compress_{min,max}_bytes` | ✅ | `runtime_tuning.apply` 写入 `ServerContext`（上限钳制到每线程 256 KiB 输出缓冲），后续静态响应立即生效 |
 | `[tuning]` 的 `h2_max_headers` / `h2_max_header_block_bytes` / `h3_max_*` / `h2_max_streams` | ✅ | 同上；`h2_max_streams` 只影响新连接 SETTINGS |
-| `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、`health_check_timeout_ms`/`health_check_healthy_after`/`health_check_path`、DNS 超时与轮询间隔、`enabled`/`path_prefix`/`lb`/`hash_key`/`sticky_cookie`/`sticky_ttl_secs` | ✅ | `runtime_tuning.apply` 更新 `ProxyParams`/探活路径/DNS；`applyHotReload` 更新开关与前缀并重建默认组/上游组快照（`lb`/hash/粘性配置对新建快照生效，健康检查每轮读取最新参数） |
+| `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、`health_check_timeout_ms`/`health_check_healthy_after`/`health_check_path`、`next_upstream_status`、DNS 超时与轮询间隔、`enabled`/`path_prefix`/`lb`/`hash_key`/`sticky_cookie`/`sticky_ttl_secs` | ✅ | `runtime_tuning.apply` 更新 `ProxyParams`/探活路径/DNS；`applyHotReload` 更新开关与前缀并重建默认组/上游组快照（`lb`/hash/粘性配置对新建快照生效，健康检查每轮读取最新参数） |
 | `[proxy].upstream_verify_tls` / `upstream_ca_file` / mTLS 客户端凭据 | ❌ | 启动期快照进 `ProxyState`（信任库/凭据预加载），变更需重启 |
 | `[[upstream_groups]]` / `[[upstreams]]`（节点、组、权重、组级 lb/threshold） | ✅ | `buildRuntimeTables` 重建运行时表快照并原子换代；旧快照保留供在途请求读取；H2/H3 回源会话池按代际过滤并回收旧空闲会话；健康检查读取当前快照 |
 | `[[locations]]`（含 `auth`/`allow`/`deny`/`cache_ttl_secs`/头操作/参数覆盖） | ✅ | 同上（运行时表快照换代；缓存键含代际，新请求不命中旧代际条目） |

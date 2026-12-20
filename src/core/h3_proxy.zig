@@ -15,6 +15,8 @@ const h3_server = @import("zlcore").quic.http3.server;
 const h3_client = @import("zlcore").quic.zlquic.http3.client;
 const worker_proxy_types_mod = @import("worker_proxy_types.zig");
 const header_ops = @import("../handler/header_ops.zig");
+const proxy_mod = @import("../handler/proxy.zig");
+const proxy_retry = @import("../handler/proxy_retry.zig");
 
 /// 待发 H3 线上字节上限：上游读取按此背压，避免大响应整段驻留内存。
 pub const max_pending_out_bytes: usize = 1 << 16;
@@ -124,6 +126,14 @@ pub const Link = struct {
     compress_pending_off: usize = 0,
     compress_finish: bool = false,
     end_handled: bool = false,
+    /// 响应级重试策略（空 = 关闭；仅非 WS 幂等请求启用）。
+    retry_policy: proxy_retry.RetryPolicy = .{},
+    /// 重试用请求字节备份（enableRetry 时复制，destroy 释放）。
+    retry_req: []u8 = &.{},
+    /// 解析器头块上限（重试时重建解析器）。
+    max_head_bytes: usize = 0,
+    /// 已扣住命中重试状态码的响应（等待 worker 拆链重连）。
+    retry_requested: bool = false,
 };
 
 /// 配置代理响应压缩上下文（accept-encoding 由下游请求头拷贝）。
@@ -193,6 +203,7 @@ pub fn create(
         .stream_id = stream_id,
         .req = req,
         .parser = resp_parse.Parser.init(max_head_bytes),
+        .max_head_bytes = max_head_bytes,
         .created_ns = time_util.nanoTimestamp(),
         .ws = ws,
     };
@@ -203,9 +214,91 @@ pub fn create(
     return link;
 }
 
+/// 启用响应级重试：保存请求字节备份并记录策略（仅非 WS 幂等请求生效）。
+pub fn enableRetry(link: *Link, policy: proxy_retry.RetryPolicy) void {
+    if (policy.isEmpty() or link.ws or link.req.len == 0) return;
+    if (!proxy_retry.isIdempotentMethod(link.req)) return;
+    const dup = link.allocator.dupe(u8, link.req) catch return;
+    link.retry_req = dup;
+    link.retry_policy = policy;
+}
+
+/// 重置 Link 以重放请求到下一节点：恢复请求字节并清理上一轮响应解析状态。
+pub fn resetForRetry(link: *Link) bool {
+    if (link.retry_req.len == 0) return false;
+    if (link.req.len > 0) link.allocator.free(link.req);
+    link.req = link.allocator.dupe(u8, link.retry_req) catch {
+        link.req = &.{};
+        return false;
+    };
+    link.req_off = 0;
+    link.parser = resp_parse.Parser.init(link.max_head_bytes);
+    link.stage.clearRetainingCapacity();
+    link.status = 0;
+    for (link.owned_strings.items) |s| link.allocator.free(s);
+    link.owned_strings.clearRetainingCapacity();
+    link.headers.clearRetainingCapacity();
+    link.out.clearRetainingCapacity();
+    link.out_off = 0;
+    link.head_encoded = false;
+    link.ended = false;
+    link.failed = false;
+    link.err_status = 0;
+    link.response_started = false;
+    link.fin_sent = false;
+    link.error_queued = false;
+    link.upstream_paused = false;
+    link.eof_pending = false;
+    link.closed = false;
+    link.connect_started = false;
+    link.h3_up_pending = false;
+    link.up_id = 0;
+    link.node = null;
+    link.ws_open = false;
+    link.ws_fallback = false;
+    link.ws_down_end = false;
+    link.up_eof = false;
+    link.ws_up.clearRetainingCapacity();
+    link.ws_up_off = 0;
+    link.sess_slot = worker_proxy_types_mod.h2_session_none;
+    link.sess_epoch = 0;
+    link.sess_sid = 0;
+    link.pending_slot = worker_proxy_types_mod.h2_session_none;
+    link.pending_epoch = 0;
+    link.pending_leader = false;
+    link.retry_connect = false;
+    link.sticky_cookie_len = 0;
+    link.compress_active = false;
+    link.compress_buf.clearRetainingCapacity();
+    if (link.compress_pending.len > 0) {
+        link.allocator.free(link.compress_pending);
+        link.compress_pending = &.{};
+    }
+    link.compress_pending_off = 0;
+    link.compress_finish = false;
+    link.end_handled = false;
+    link.sess_ws_end_sent = false;
+    if (link.cache_fill) |cap| {
+        cap.destroy();
+        link.cache_fill = null;
+    }
+    link.retry_requested = false;
+    return true;
+}
+
+/// 是否还有下一节点可重试（组内按 tries+1 选点）。
+fn canRetryH3(link: *const Link) bool {
+    if (link.retry_req.len == 0) return false;
+    const raw = link.server_ctx orelse return false;
+    const sc: *server_context.ServerContext = @ptrCast(@alignCast(raw));
+    const next_tries: u8 = link.tries +% 1;
+    return proxy_mod.selectNodeForLocationGen(sc, link.table_gen, link.location_idx, next_tries, link.start_idx) != null;
+}
+
 pub fn destroy(link: *Link) void {
     const allocator = link.allocator;
     if (link.req.len > 0) allocator.free(link.req);
+    if (link.retry_req.len > 0) allocator.free(link.retry_req);
     link.stage.deinit(allocator);
     link.headers.deinit(allocator);
     for (link.owned_strings.items) |s| allocator.free(s);
@@ -525,6 +618,11 @@ const CollectSink = struct {
     pub fn head(self: *CollectSink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
         const link = self.link;
         if (link.head_encoded) return true;
+        if (!link.ws and !link.retry_policy.isEmpty() and link.retry_policy.matches(status) and canRetryH3(link)) {
+            // 响应头尚未下发：扣住响应，交由 worker 拆链并切换下一节点。
+            link.retry_requested = true;
+            return false;
+        }
         if (link.resp_ops.len > 0 or link.sticky_cookie_len > 0) return self.headTransformed(status, lines, has_body);
         link.status = status;
         for (lines) |line| {
@@ -922,6 +1020,24 @@ pub fn encodeError(allocator: std.mem.Allocator, status: u16) ![]u8 {
 // ============================================================================
 
 const testing = std.testing;
+
+test "h3_proxy: enableRetry backs up request and resetForRetry restores it" {
+    const req = try testing.allocator.dupe(u8, "GET /api HTTP/1.1\r\nHost: up\r\n\r\n");
+    const link = try create(testing.allocator, 1, "", 1, req, false, false, 4096);
+    defer destroy(link);
+    enableRetry(link, @import("../handler/proxy_retry.zig").parsePolicy("503").?);
+    try testing.expect(link.retry_req.len > 0);
+    try testing.expect(link.retry_policy.matches(503));
+    try testing.expect(resetForRetry(link));
+    try testing.expectEqualStrings("GET /api HTTP/1.1\r\nHost: up\r\n\r\n", link.req);
+    // POST 非幂等：不启用重试。
+    const req2 = try testing.allocator.dupe(u8, "POST /api HTTP/1.1\r\nHost: up\r\nContent-Length: 0\r\n\r\n");
+    const link2 = try create(testing.allocator, 2, "", 3, req2, false, false, 4096);
+    defer destroy(link2);
+    enableRetry(link2, @import("../handler/proxy_retry.zig").parsePolicy("503").?);
+    try testing.expect(link2.retry_req.len == 0);
+    try testing.expect(!resetForRetry(link2));
+}
 
 fn decodeWire(allocator: std.mem.Allocator, wire: []const u8) !h3_client.ClientResponse {
     var hc = h3_client.HttpClient3.init(allocator);

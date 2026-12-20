@@ -26,6 +26,7 @@ const worker_base = @import("worker_base.zig");
 const worker_proxy_types_mod = @import("worker_proxy_types.zig");
 const route_table = @import("../router/route_table.zig");
 const header_ops = @import("../handler/header_ops.zig");
+const proxy_retry = @import("../handler/proxy_retry.zig");
 
 pub const status_bad_gateway: u16 = 502;
 /// WS 握手响应头上限（上游 101/错误页头）。
@@ -128,6 +129,14 @@ pub const Link = struct {
     compress_buf: std.ArrayListUnmanaged(u8) = .empty,
     compress_lines: std.ArrayListUnmanaged(OwnedLine) = .empty,
     end_handled: bool = false,
+    /// 响应级重试策略（空 = 关闭；仅非 WS 幂等请求启用）。
+    retry_policy: proxy_retry.RetryPolicy = .{},
+    /// 重试用请求字节备份（enableRetry 时复制，destroy 释放）。
+    retry_req: []u8 = &.{},
+    /// 解析器头块上限（重试时重建解析器）。
+    max_head_bytes: usize = 0,
+    /// 已扣住命中重试状态码的响应（等待 worker 拆链重连）。
+    retry_requested: bool = false,
 };
 
 const OwnedLine = struct {
@@ -172,6 +181,7 @@ pub fn create(
         .stream_idx = stream_idx,
         .req = req,
         .parser = resp_parse.Parser.init(max_head_bytes),
+        .max_head_bytes = max_head_bytes,
         .created_ns = time_util.nanoTimestamp(),
         .ws = ws,
     };
@@ -179,9 +189,77 @@ pub fn create(
     return link;
 }
 
+/// 启用响应级重试：保存请求字节备份并记录策略（仅非 WS 幂等请求生效）。
+pub fn enableRetry(link: *Link, policy: proxy_retry.RetryPolicy) void {
+    if (policy.isEmpty() or link.ws or link.req.len == 0) return;
+    if (!proxy_retry.isIdempotentMethod(link.req)) return;
+    const dup = link.allocator.dupe(u8, link.req) catch return;
+    link.retry_req = dup;
+    link.retry_policy = policy;
+}
+
+/// 重置 Link 以重放请求到下一节点：恢复请求字节并清理上一轮响应解析状态。
+/// 返回 false 表示无请求备份/内存不足（调用方按失败收敛）。
+pub fn resetForRetry(link: *Link) bool {
+    if (link.retry_req.len == 0) return false;
+    if (link.req.len > 0) link.allocator.free(link.req);
+    link.req = link.allocator.dupe(u8, link.retry_req) catch {
+        link.req = &.{};
+        return false;
+    };
+    link.req_off = 0;
+    link.parser = resp_parse.Parser.init(link.max_head_bytes);
+    link.stage_len = 0;
+    link.hdr_block.clearRetainingCapacity();
+    link.trailer_block.clearRetainingCapacity();
+    link.hdr_encoded = false;
+    link.hdr_sent = false;
+    link.end_stream_sent = false;
+    link.ended = false;
+    link.end_handled = false;
+    link.err_status = null;
+    link.err_off = 0;
+    link.compress_active = false;
+    link.compress_status = 0;
+    link.compress_buf.clearRetainingCapacity();
+    for (link.compress_lines.items) |ln| {
+        link.allocator.free(ln.name);
+        link.allocator.free(ln.value);
+    }
+    link.compress_lines.clearRetainingCapacity();
+    link.up_id = 0;
+    link.node = null;
+    link.h3_pending = false;
+    link.h3_resp.clearRetainingCapacity();
+    link.h3_resp_off = 0;
+    link.sess_slot = worker_proxy_types_mod.h2_session_none;
+    link.sess_epoch = 0;
+    link.sess_sid = 0;
+    link.pending_slot = worker_proxy_types_mod.h2_session_none;
+    link.pending_epoch = 0;
+    link.pending_leader = false;
+    link.ws_open = false;
+    link.ws_fallback = false;
+    link.ws_down_end = false;
+    link.up_eof = false;
+    link.sticky_cookie_len = 0;
+    link.retry_requested = false;
+    return true;
+}
+
+/// 是否还有下一节点可重试（组内按 tries+1 选点）。
+fn canRetryH2(link: *const Link) bool {
+    if (link.retry_req.len == 0) return false;
+    const raw = link.server_ctx orelse return false;
+    const sc: *server_context.ServerContext = @ptrCast(@alignCast(raw));
+    const next_tries: u8 = link.tries +% 1;
+    return proxy_mod.selectNodeForLocationGen(sc, link.table_gen, link.location_idx, next_tries, link.start_idx) != null;
+}
+
 pub fn destroy(link: *Link) void {
     const allocator = link.allocator;
     allocator.free(link.req);
+    if (link.retry_req.len > 0) allocator.free(link.retry_req);
     link.hdr_block.deinit(allocator);
     link.trailer_block.deinit(allocator);
     link.ws_up.deinit(allocator);
@@ -221,6 +299,11 @@ const Sink = struct {
     pub fn head(self: *Sink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
         const link = self.link;
         if (link.err_status != null) return false; // 已转入错误收尾
+        if (!link.ws and !link.retry_policy.isEmpty() and link.retry_policy.matches(status) and canRetryH2(link)) {
+            // 响应头尚未下发：扣住响应，交由 worker 拆链并切换下一节点。
+            link.retry_requested = true;
+            return false;
+        }
         if (link.resp_ops.len > 0 or link.sticky_cookie_len > 0) return self.headTransformed(status, lines, has_body);
         if (!link.hdr_encoded and has_body and status == 200 and !link.ws and
             link.server_ctx != null and link.accept_encoding_len > 0)
@@ -970,6 +1053,44 @@ test "h2_proxy: head + body translate into HEADERS/DATA/END_STREAM frames" {
     try testing.expectEqual(@as(u8, 0x01), dctx.tx_buffer[3]);
     try testing.expect(std.mem.indexOf(u8, dctx.tx_buffer[0..dctx.tx_len], ":status") != null);
     try testing.expect(std.mem.indexOf(u8, dctx.tx_buffer[0..dctx.tx_len], "200") != null);
+}
+
+test "h2_proxy: retry policy holds matching status and reset restores request" {
+    var sc = server_context.ServerContext{};
+    proxy_mod.resetUpstreamsForTestFor(&sc);
+    defer proxy_mod.resetUpstreamsForTestFor(&sc);
+    try testing.expect(proxy_mod.addUpstreamWithProtoFor(&sc, .tcp, "127.0.0.1", 9000));
+    try testing.expect(proxy_mod.addUpstreamWithProtoFor(&sc, .tcp, "127.0.0.1", 9001));
+    var rx: [16]u8 = undefined;
+    var tx: [128]u8 = undefined;
+    var dctx = testCtx(rx[0..], tx[0..]);
+    defer dctx.deinit();
+    dctx.h2_streams[0] = .{ .active = true, .stream_id = 1, .tx_window = 65535 };
+    defer dctx.h2_streams[0].reset(testing.allocator);
+    const slot = &dctx.h2_streams[0];
+
+    const req = try testing.allocator.dupe(u8, "GET /api HTTP/1.1\r\nHost: up\r\n\r\n");
+    const link = try create(testing.allocator, 1, 0, 1, req, false, false, 4096);
+    defer destroy(link);
+    link.server_ctx = @ptrCast(&sc);
+    link.table_gen = 0;
+    link.location_idx = ctx_mod.no_location;
+    link.start_idx = 0;
+    enableRetry(link, @import("../handler/proxy_retry.zig").parsePolicy("503").?);
+    try testing.expect(link.retry_req.len > 0);
+
+    const head = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+    @memcpy(link.stage[0..head.len], head);
+    link.stage_len = head.len;
+    const r = try driveResponse(link, &dctx, slot);
+    try testing.expect(r.blocked);
+    try testing.expectEqual(@as(usize, 0), r.consumed);
+    try testing.expect(link.retry_requested);
+    try testing.expect(!link.hdr_sent);
+
+    try testing.expect(resetForRetry(link));
+    try testing.expect(!link.retry_requested);
+    try testing.expectEqualStrings("GET /api HTTP/1.1\r\nHost: up\r\n\r\n", link.req);
 }
 
 test "h2_proxy: sticky set-cookie header is injected into translated response" {

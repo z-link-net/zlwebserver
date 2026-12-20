@@ -72,16 +72,17 @@ pub fn hashRequest(spec: []const u8, raw_head: []const u8, client_ip: u32, peer_
 
 /// 加权 Rendezvous 排序值：`-ln(u) / weight`，值越小优先级越高。
 /// u 由节点稳定标识与请求键哈希得到（∈ (0, 1)），同键同节点结果稳定。
-fn rendezvousRank(node: *const types.UpstreamNode, key_hash: u64) f64 {
+fn rendezvousRank(node: *const types.UpstreamNode, key_hash: u64, slow_start_secs: u32, now_ns: u64) f64 {
     const score = std.hash.Wyhash.hash(sticky.nodeStickyId(node), std.mem.asBytes(&key_hash));
     const u = (@as(f64, @floatFromInt(score)) + 0.5) / 18446744073709551616.0;
-    const weight: f64 = @floatFromInt(@max(node.weight, 1));
+    const weight: f64 = @floatFromInt(node.effectiveWeight(slow_start_secs, now_ns));
     return -@log(u) / weight;
 }
 
 /// 按加权 Rendezvous 哈希把键值映射到存活节点组内偏移；无存活节点返回 0。
-/// 节点上下线只影响原本落在该节点的键，其余键落点保持不变（最小迁移）。
-pub fn hashBaseGroup(s: *const server_context.UpstreamState, g: *const server_context.UpstreamGroup, h: u64) usize {
+/// 节点上下线只影响原本落在该节点的键，其余键落点保持不变（最小迁移）；
+/// 权重受慢启动窗口影响（`now_ns` 为当前单调时钟）。
+pub fn hashBaseGroup(s: *const server_context.UpstreamState, g: *const server_context.UpstreamGroup, h: u64, now_ns: u64) usize {
     const start: usize = g.node_start;
     const count: usize = g.node_count;
     if (count == 0 or start + count > s.count) return 0;
@@ -91,7 +92,7 @@ pub fn hashBaseGroup(s: *const server_context.UpstreamState, g: *const server_co
     var found = false;
     for (nodes, 0..) |*n, i| {
         if (!n.is_alive.load(.monotonic)) continue;
-        const rank = rendezvousRank(n, h);
+        const rank = rendezvousRank(n, h, g.slow_start_secs, now_ns);
         if (!found or rank < best_rank) {
             best_i = i;
             best_rank = rank;
@@ -146,8 +147,8 @@ test "proxy_hash: weighted rendezvous mapping is stable, minimal-disruption and 
     var counts = [_]usize{ 0, 0, 0 };
     var before: [400]usize = undefined;
     for (0..400) |t| {
-        const p1 = hashBaseGroup(&s, g, t);
-        const p2 = hashBaseGroup(&s, g, t);
+        const p1 = hashBaseGroup(&s, g, t, 0);
+        const p2 = hashBaseGroup(&s, g, t, 0);
         try testing.expectEqual(p1, p2);
         before[t] = p1;
         counts[p1] += 1;
@@ -158,7 +159,7 @@ test "proxy_hash: weighted rendezvous mapping is stable, minimal-disruption and 
     // 节点死亡：原本落在其他节点的键保持不变，仅原属该节点的键被迁移。
     s.nodes[0].is_alive.store(false, .monotonic);
     for (0..400) |t| {
-        const p = hashBaseGroup(&s, g, t);
+        const p = hashBaseGroup(&s, g, t, 0);
         try testing.expect(p == 1 or p == 2);
         if (before[t] != 0) try testing.expectEqual(before[t], p);
     }

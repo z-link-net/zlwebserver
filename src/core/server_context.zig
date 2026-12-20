@@ -171,6 +171,8 @@ pub const UpstreamGroup = struct {
     health_check_timeout_ns: i128 = 0,
     /// 组级主动探活恢复阈值（连续成功次数，0 = 继承 [proxy] 值）。
     health_check_healthy_after: u32 = 0,
+    /// 组级慢启动窗口（秒，0 = 关闭）：节点恢复后权重在窗口内线性爬升。
+    slow_start_secs: u32 = 0,
     rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 

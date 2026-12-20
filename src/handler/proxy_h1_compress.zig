@@ -10,6 +10,7 @@ const std = @import("std");
 const server_context = @import("../core/server_context.zig");
 const runtime_compress = @import("runtime_compress.zig");
 const header_ops = @import("header_ops.zig");
+const proxy_retry = @import("proxy_retry.zig");
 
 /// 头部 + 正文的总缓冲上限；超出立即回落透传。
 pub const max_buffered: usize = runtime_compress.scratch_capacity + (1 << 16);
@@ -62,6 +63,29 @@ pub const State = struct {
     resp_ops: []const header_ops.Op = &.{},
     ph: header_ops.PlaceholderCtx = .{},
     rewritten_head: ?[]u8 = null,
+    /// 响应级重试策略（空策略 = 关闭）；命中状态码时扣住响应并请求 worker 重试。
+    retry_policy: proxy_retry.RetryPolicy = .{},
+    /// 已判定命中重试状态且尚未被 worker 消费/拒绝。
+    retry_requested: bool = false,
+    /// worker 已拒绝重试（无下一节点）：后续按正常响应处理。
+    retry_declined: bool = false,
+
+    /// 配置响应级重试策略（空策略表示关闭）。
+    pub fn setRetryPolicy(self: *State, policy: proxy_retry.RetryPolicy) void {
+        self.retry_policy = policy;
+    }
+
+    /// 是否已扣住一个应重试的上游响应。
+    pub fn retryRequested(self: *const State) bool {
+        return self.retry_requested;
+    }
+
+    /// 拒绝重试（无下一节点可试）：释放被扣住的响应字节，按正常响应继续处理。
+    pub fn declineRetry(self: *State) []const u8 {
+        self.retry_requested = false;
+        self.retry_declined = true;
+        return self.feed(&.{}) catch self.fallback();
+    }
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -108,6 +132,7 @@ pub const State = struct {
 
     /// 消费上游字节；返回需要立即转发给下游的切片（空表示仍在缓冲）。
     pub fn feed(self: *State, data: []const u8) ![]const u8 {
+        if (self.retry_requested) return &.{};
         if (self.done) {
             self.out.clearRetainingCapacity();
             return data;
@@ -129,6 +154,11 @@ pub const State = struct {
                 // 跳过 1xx 临时响应（101 非临时头，按普通头处理）。
                 self.head_off = head_end + 4;
                 continue;
+            }
+            if (!self.retry_declined and !self.retry_policy.isEmpty() and self.retry_policy.matches(info.status)) {
+                // 响应头尚未转发下游：扣住响应并交由 worker 决定是否切换下一节点。
+                self.retry_requested = true;
+                return &.{};
             }
             const body_off = head_end + 4;
             var head_text: []const u8 = self.raw.items[self.head_off..head_end];
@@ -237,6 +267,7 @@ pub const State = struct {
 
     /// 上游关闭：未完成压缩候选的字节原样（或改写头后）交出，避免静默吞掉响应。
     pub fn finish(self: *State) []const u8 {
+        if (self.retry_requested) return &.{};
         if (self.passthrough or self.done or self.raw.items.len == 0) return &.{};
         if (self.resp_ops.len > 0) {
             if (std.mem.indexOf(u8, self.raw.items[self.head_off..], "\r\n\r\n")) |rel| {
@@ -359,6 +390,25 @@ test "proxy_h1_compress: finish flushes incomplete response unchanged" {
     const partial = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\nhalf";
     try std.testing.expectEqual(@as(usize, 0), (try st.feed(partial)).len);
     try std.testing.expectEqualStrings(partial, st.finish());
+}
+
+test "proxy_h1_compress: retry policy holds matching status and decline forwards original" {
+    const sc = server_context.ServerContext{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const st = State.createInternal(arena.allocator(), &sc, "", false, false, &.{}, null) orelse return error.TestUnexpectedResult;
+    st.setRetryPolicy(@import("proxy_retry.zig").parsePolicy("503").?);
+    const raw = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nno";
+    try std.testing.expectEqual(@as(usize, 0), (try st.feed(raw)).len);
+    try std.testing.expect(st.retryRequested());
+    const out = st.declineRetry();
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 503 Service Unavailable\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out, "\r\n\r\nno"));
+    // 未命中状态码直接正常透传。
+    const st2 = State.createInternal(arena.allocator(), &sc, "", false, false, &.{}, null) orelse return error.TestUnexpectedResult;
+    st2.setRetryPolicy(@import("proxy_retry.zig").parsePolicy("502").?);
+    const raw200 = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    try std.testing.expectEqualStrings(raw200, try st2.feed(raw200));
 }
 
 test "proxy_h1_compress: response header ops rewrite streaming response head" {

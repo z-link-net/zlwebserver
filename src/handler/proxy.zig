@@ -23,6 +23,7 @@ const upstreams = @import("proxy_upstreams.zig");
 const header_ops = @import("header_ops.zig");
 const route_table = @import("../router/route_table.zig");
 const proxy_h1_compress = @import("proxy_h1_compress.zig");
+const proxy_retry = @import("proxy_retry.zig");
 const server_context = @import("../core/server_context.zig");
 
 // ============================================================================
@@ -94,6 +95,7 @@ pub const healthCheckHealthyAfterForNodePtrFor = upstreams.healthCheckHealthyAft
 pub const markUpstreamUnhealthyFor = upstreams.markUpstreamUnhealthyFor;
 pub const sticky = @import("proxy_sticky.zig");
 pub const hash = @import("proxy_hash.zig");
+pub const retry = @import("proxy_retry.zig");
 
 fn state() *server_context.ProxyState {
     return &server_context.global.proxy;
@@ -405,21 +407,25 @@ fn sanitizeProxyRequest(ctx: *ctx_mod.RequestContext) ![]const u8 {
     return out[0..w];
 }
 
-/// 构造 H1 下游响应过滤器（响应头操作 + 可选粘性 Set-Cookie + 可选压缩）；无需处理时返回 null。
-/// `sticky_header` 非空时追加一条 `add Set-Cookie` 操作，由过滤器与响应头操作合并执行。
+/// 构造 H1 下游响应过滤器（响应头操作 + 可选粘性 Set-Cookie + 可选压缩 + 可选响应级重试）；
+/// 无需处理时返回 null。`sticky_header` 非空时追加一条 `add Set-Cookie` 操作；
+/// `allow_retry` 为 true 且配置了 next_upstream_status 且请求方法幂等时启用响应级重试。
 pub fn createH1ResponseFilterFor(
     ctx: *ctx_mod.RequestContext,
     accept_encoding: []const u8,
     has_range: bool,
     is_head: bool,
     sticky_header: ?[]const u8,
+    allow_retry: bool,
 ) ?*proxy_h1_compress.State {
     const sc = ctx.server_ctx;
     const loc = route_table.locationAtGenFor(sc, ctx.table_gen, ctx.location_idx);
     const loc_ops = if (loc) |l| l.respOps() else &[_]header_ops.Op{};
     const has_sticky = if (sticky_header) |s| s.len > 0 else false;
     const need_ops = loc_ops.len > 0 or has_sticky;
-    if (!need_ops and accept_encoding.len == 0) return null;
+    const retry_policy = if (allow_retry) retryPolicyForCtx(ctx) else proxy_retry.RetryPolicy{};
+    const retry_active = !retry_policy.isEmpty();
+    if (!need_ops and accept_encoding.len == 0 and !retry_active) return null;
     const allocator = ctx.arena.allocator();
     if (need_ops) {
         var peer_buf: [64]u8 = undefined;
@@ -435,7 +441,7 @@ pub fn createH1ResponseFilterFor(
             ops[op_count] = .{ .kind = .add, .name = "Set-Cookie", .value = sticky_header.? };
             op_count += 1;
         }
-        return proxy_h1_compress.createWithTransform(
+        const st = proxy_h1_compress.createWithTransform(
             allocator,
             sc,
             accept_encoding,
@@ -443,9 +449,22 @@ pub fn createH1ResponseFilterFor(
             is_head,
             ops[0..op_count],
             ph,
-        );
+        ) orelse return null;
+        st.setRetryPolicy(retry_policy);
+        return st;
     }
-    return proxy_h1_compress.create(allocator, sc, accept_encoding, has_range, is_head);
+    const st = proxy_h1_compress.create(allocator, sc, accept_encoding, has_range, is_head) orelse return null;
+    st.setRetryPolicy(retry_policy);
+    return st;
+}
+
+/// 当前请求的响应级重试策略：仅幂等方法生效；策略为空/请求字节缺失时关闭。
+fn retryPolicyForCtx(ctx: *ctx_mod.RequestContext) proxy_retry.RetryPolicy {
+    const policy = paramsForCtx(ctx).retry;
+    if (policy.isEmpty()) return .{};
+    if (ctx.proxy_buf.len == 0) return .{};
+    if (!proxy_retry.isIdempotentMethod(ctx.proxy_buf)) return .{};
+    return policy;
 }
 
 /// 构建 502 Bad Gateway 响应并写入 ctx.tx_buffer。

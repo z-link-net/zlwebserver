@@ -12,6 +12,7 @@ const dns = @import("proxy_dns.zig");
 const sticky = @import("proxy_sticky.zig");
 const hash_lb = @import("proxy_hash.zig");
 const server_context = @import("../core/server_context.zig");
+const time_util = @import("../utils/time.zig");
 
 const max_upstreams = types.max_upstreams;
 const UpstreamProtocol = types.UpstreamProtocol;
@@ -58,6 +59,7 @@ pub const GroupOptions = struct {
     health_check_path: ?[]const u8 = null,
     health_check_timeout_ns: i128 = 0,
     health_check_healthy_after: u32 = 0,
+    slow_start_secs: u32 = 0,
 };
 
 /// 创建上游组并写入组级粘性会话配置（sticky_cookie 为空 = 关闭）。
@@ -127,6 +129,7 @@ pub fn addGroupWithOptionsFor(server_ctx: *server_context.ServerContext, name: [
         .health_check_path_set = opts.health_check_path != null,
         .health_check_timeout_ns = opts.health_check_timeout_ns,
         .health_check_healthy_after = opts.health_check_healthy_after,
+        .slow_start_secs = opts.slow_start_secs,
     };
     s.group_count += 1;
     if (std.mem.eql(u8, name, "default")) s.default_group_idx = idx;
@@ -386,14 +389,14 @@ fn groupNodes(s: *server_context.UpstreamState, g: *const server_context.Upstrea
     return s.nodes[start..][0..count];
 }
 
-/// 组内加权轮询基准（返回组内偏移）。
-fn rrBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup) usize {
+/// 组内加权轮询基准（返回组内偏移）；权重受慢启动窗口影响。
+fn rrBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup, now_ns: u64) usize {
     const nodes = groupNodes(s, g);
     const count = nodes.len;
     if (count == 0) return 0;
     var total: usize = 0;
     for (nodes) |*n| {
-        if (n.is_alive.load(.monotonic)) total += @max(@as(usize, n.weight), 1);
+        if (n.is_alive.load(.monotonic)) total += n.effectiveWeight(g.slow_start_secs, now_ns);
     }
     const cursor = g.rr_cursor.fetchAdd(1, .monotonic);
     if (total == 0) return cursor % count;
@@ -401,15 +404,15 @@ fn rrBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGrou
     var acc: usize = 0;
     for (nodes, 0..) |*n, i| {
         if (!n.is_alive.load(.monotonic)) continue;
-        acc += @max(@as(usize, n.weight), 1);
+        acc += n.effectiveWeight(g.slow_start_secs, now_ns);
         if (ticket < acc) return i;
     }
     return 0;
 }
 
-/// 组内 least_conn 基准（返回组内偏移）；按 active_conns / weight 取最小，
+/// 组内 least_conn 基准（返回组内偏移）；按 active_conns / 生效权重取最小，
 /// 权重越大可承载的并发越多；并列按组游标轮转。
-fn leastConnBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup) usize {
+fn leastConnBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup, now_ns: u64) usize {
     const nodes = groupNodes(s, g);
     const count = nodes.len;
     if (count == 0) return 0;
@@ -420,7 +423,7 @@ fn leastConnBaseGroup(s: *server_context.UpstreamState, g: *server_context.Upstr
     for (nodes, 0..) |*n, i| {
         if (!n.is_alive.load(.monotonic)) continue;
         const conns: u64 = n.active_conns.load(.monotonic);
-        const weight: u64 = @max(@as(u64, n.weight), 1);
+        const weight: u64 = @intCast(n.effectiveWeight(g.slow_start_secs, now_ns));
         if (alive == 0 or conns * best_weight < best_conns * weight) {
             best_i = i;
             best_conns = conns;
@@ -428,13 +431,13 @@ fn leastConnBaseGroup(s: *server_context.UpstreamState, g: *server_context.Upstr
         }
         alive += 1;
     }
-    if (alive == 0) return rrBaseGroup(s, g);
+    if (alive == 0) return rrBaseGroup(s, g, now_ns);
     // 统计与最优分数并列的节点，按组游标轮转选点，避免恒选首节点。
     var ties: usize = 0;
     for (nodes) |*n| {
         if (!n.is_alive.load(.monotonic)) continue;
         const conns: u64 = n.active_conns.load(.monotonic);
-        const weight: u64 = @max(@as(u64, n.weight), 1);
+        const weight: u64 = @intCast(n.effectiveWeight(g.slow_start_secs, now_ns));
         if (conns * best_weight == best_conns * weight) ties += 1;
     }
     const pick = g.rr_cursor.fetchAdd(1, .monotonic) % ties;
@@ -442,7 +445,7 @@ fn leastConnBaseGroup(s: *server_context.UpstreamState, g: *server_context.Upstr
     for (nodes, 0..) |*n, i| {
         if (!n.is_alive.load(.monotonic)) continue;
         const conns: u64 = n.active_conns.load(.monotonic);
-        const weight: u64 = @max(@as(u64, n.weight), 1);
+        const weight: u64 = @intCast(n.effectiveWeight(g.slow_start_secs, now_ns));
         if (conns * best_weight != best_conns * weight) continue;
         if (seen == pick) return i;
         seen += 1;
@@ -475,14 +478,15 @@ pub fn selectStartForGroupReqGen(server_ctx: *server_context.ServerContext, tabl
     const s = stateForGen(server_ctx, table_gen);
     if (group_idx >= s.group_count) return 0;
     const g = &s.groups[group_idx];
+    const now_ns = time_util.monotonicNowNs();
     return switch (g.strategy) {
-        .round_robin => rrBaseGroup(s, g),
-        .least_conn => leastConnBaseGroup(s, g),
-        .ip_hash => if (peer_known) ipHashBaseGroup(s, g, client_ip) else rrBaseGroup(s, g),
+        .round_robin => rrBaseGroup(s, g, now_ns),
+        .least_conn => leastConnBaseGroup(s, g, now_ns),
+        .ip_hash => if (peer_known) ipHashBaseGroup(s, g, client_ip) else rrBaseGroup(s, g, now_ns),
         .hash => if (hash_lb.hashRequest(g.hash_key, raw_head, client_ip, peer_known)) |h|
-            hash_lb.hashBaseGroup(s, g, h)
+            hash_lb.hashBaseGroup(s, g, h, now_ns)
         else
-            rrBaseGroup(s, g),
+            rrBaseGroup(s, g, now_ns),
     };
 }
 

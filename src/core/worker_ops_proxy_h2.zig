@@ -127,6 +127,7 @@ pub fn startPendingH2Proxies(comptime Net: type, self: anytype, down_id: u64, dc
             proxy_mod.sticky.cookieHeaderFromRawHead(link.req),
         );
         link.start_idx = @intCast(sticky_start orelse lb_start);
+        h2_proxy.enableRetry(link, proxy_mod.paramsForLocationGen(dctx.server_ctx, s.table_gen, s.proxy_location_idx).retry);
         // 客户端在 HEADERS 上已半关闭：握手完成后关闭上游。
         link.ws_down_end = s.proxy_ws_down_end;
         s.proxy_ws_down_end = false;
@@ -941,6 +942,10 @@ pub fn drainH3SessionLink(
             const chunk = sess.response(sid);
             const n = @min(chunk.len, worker_base.WORKER_IO_BUFFER_SIZE);
             h3_proxy.feed(link, chunk[0..n]);
+            if (link.retry_requested) {
+                _ = @import("worker_ops_h3_proxy.zig").retryH3LinkOnStatus(Net, self, link);
+                return;
+            }
             sess.consumeResponse(sid, n);
             if (link.failed or link.ended) break;
             continue;
@@ -1002,6 +1007,36 @@ pub fn serviceH3SessionLink(comptime Net: type, self: anytype, link: *h3_proxy.L
     }
 }
 
+/// H2 下游流命中响应级重试：拆掉当前上游绑定并重放请求到下一节点。
+/// 响应头尚未下发下游（Sink.head 扣住），下游流状态保持不变。
+pub fn retryH2LinkOnStatus(comptime Net: type, self: anytype, link: *h2_proxy.Link, dctx: *ctx_mod.RequestContext) bool {
+    if (!link.retry_requested) return false;
+    const next_tries: u8 = link.tries +% 1;
+    if (link.h3_pending) {
+        @import("worker_ops_h3_upstream.zig").cancelForOwner(self, @ptrCast(link));
+        link.h3_pending = false;
+    }
+    if (link.sess_slot != worker_proxy_types.h2_session_none) {
+        releaseLinkSessionImpl(Net, self, link);
+    }
+    if (link.up_id != 0) {
+        const up_id = link.up_id;
+        if (self.conn_map.get(up_id)) |uctx| {
+            uctx.peer_id = null;
+            uctx.h2_link = null;
+        }
+        link.up_id = 0;
+        self.closeConnection(up_id);
+    }
+    link.tries = next_tries;
+    if (!h2_proxy.resetForRetry(link)) {
+        h2ProxyFailLink(Net, self, dctx, link, h2_proxy.status_bad_gateway);
+        return true;
+    }
+    startH2ProxyConnect(Net, self, link.down_id, dctx, link);
+    return true;
+}
+
 /// 单流搬运：会话缓冲 → H1 解析 → 下游 H2 帧；消费即归还上游流窗口。
 pub fn drainSessionLink(
     comptime Net: type,
@@ -1040,6 +1075,11 @@ pub fn drainSessionLink(
                 progressed = true;
                 break;
             };
+            if (link.retry_requested) {
+                _ = retryH2LinkOnStatus(Net, self, link, dctx);
+                progressed = true;
+                break;
+            }
             sess.consumeResponse(sid, step.consumed);
             if (step.consumed > 0) progressed = true;
             if (step.blocked or step.consumed == 0) break;
@@ -1649,6 +1689,7 @@ pub fn startH1H2(
         dctx.range.len > 0,
         dctx.isHead(),
         proxy_mod.sticky.allocSetCookieForLocationNodeGen(dctx.arena.allocator(), dctx.server_ctx, dctx.table_gen, dctx.location_idx, node),
+        true,
     );
     if (tryReuseSession(.h1, Net, self, link, node)) {
         dctx.state = .Bridged;
@@ -1821,6 +1862,41 @@ fn drainH1Link(
             self.closeConnection(dctx.id);
             return;
         };
+        if (link.resp_filter) |st| {
+            if (st.retryRequested()) {
+                const next_tries: u8 = dctx.proxy_tries +% 1;
+                if (proxy_mod.selectNodeForLocationGen(dctx.server_ctx, dctx.table_gen, dctx.location_idx, next_tries, dctx.proxy_start_idx) != null) {
+                    // 响应头尚未转发下游：解绑当前上游流并切换下一节点重放请求。
+                    link.done = true;
+                    releaseLinkSessionImpl(Net, self, link);
+                    dctx.h1_link = null;
+                    h1_h2_proxy.destroy(link);
+                    dctx.proxy_h1_filter = null;
+                    dctx.proxy_tries = next_tries;
+                    dctx.state = .ProxyConnecting;
+                    dctx.close_reason = null;
+                    self.startProxyConnect(dctx.id, dctx);
+                    return;
+                }
+                // 无下一节点：放行原始响应并按正常路径转发。
+                const tail = st.declineRetry();
+                if (tail.len > 0) {
+                    @import("../handler/proxy_cache.zig").feedCtx(dctx, tail);
+                    worker_bridge.bridgeForward(Net, dctx, dctx.id, tail) catch {
+                        link.done = true;
+                        releaseLinkSessionImpl(Net, self, link);
+                        dctx.keep_alive = false;
+                        dctx.close_reason = .bridge_error;
+                        self.closeConnection(dctx.id);
+                        return;
+                    };
+                    link.resp_started = true;
+                }
+                sess.consumeResponse(sid, chunk.len);
+                if (dctx.tx_len > 0) return;
+                continue;
+            }
+        }
         if (out.len > 0) {
             @import("../handler/proxy_cache.zig").feedCtx(dctx, out);
             worker_bridge.bridgeForward(Net, dctx, dctx.id, out) catch {

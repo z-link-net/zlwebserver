@@ -356,6 +356,8 @@ pub const RequestContext = struct {
     proxy_h1_filter: ?*anyopaque = null,
     /// H1 下游 → H2 上游会话流（*core/h1_h2_proxy.Link）。
     h1_link: ?*anyopaque = null,
+    /// 响应级重试挂起：H3 上游任务回收后由 worker 重新发起连接（避免任务内自回收冲突）。
+    proxy_retry_pending: bool = false,
 
     // ============================================================================
     // 路由参数
@@ -703,6 +705,7 @@ pub const RequestContext = struct {
         self.cache_fill = null;
         self.cache_hit = false;
         self.h1_link = null;
+        self.proxy_retry_pending = false;
         self.proxy_tries = 0;
         self.proxy_started = false;
         self.synthetic_upstream = false;
