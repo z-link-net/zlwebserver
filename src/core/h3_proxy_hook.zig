@@ -7,6 +7,7 @@
 const std = @import("std");
 const http_types = @import("http_types.zig");
 const server_context = @import("server_context.zig");
+const ctx_mod = @import("../pipeline/context.zig");
 
 /// 交给 Worker 的 H3 代理意图（切片在同步回调期间有效，Worker 立即拷贝）。
 pub const ProxyIntent = struct {
@@ -21,6 +22,12 @@ pub const ProxyIntent = struct {
     trailers: []const http_types.HeaderEntry,
     /// RFC 9220 扩展 CONNECT(:protocol=websocket) 双向隧道意图。
     ws: bool = false,
+    /// 命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
+    location_idx: u16 = ctx_mod.no_location,
+    /// 对端 IPv4 身份与请求 scheme（转发头占位符用）。
+    peer_ip4: u32 = 0,
+    peer_known: bool = false,
+    scheme: []const u8 = "https",
 };
 
 /// 当前 worker 线程的宿主描述；enqueue 返回 false 表示拒绝（同步回 502）。

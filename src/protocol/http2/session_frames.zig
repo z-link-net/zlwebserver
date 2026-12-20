@@ -17,10 +17,14 @@ const enc = @import("hpack_encode.zig");
 const range_response = @import("../../handler/range_response.zig");
 const parser_gen = @import("../http1/parser_gen.zig");
 const preflight = @import("../../filter/preflight.zig");
+const auth_mod = @import("../../filter/auth.zig");
+const time_util = @import("../../utils/time.zig");
+const proxy_cache_mod = @import("../../handler/proxy_cache.zig");
 const proxy_request = @import("../../handler/proxy_request.zig");
 const proxy_mod = @import("../../handler/proxy.zig");
 const h2_proxy = @import("../../core/h2_proxy.zig");
-const sites_mod = @import("../../handler/sites.zig");
+const header_ops = @import("../../handler/header_ops.zig");
+const route_table = @import("../../router/route_table.zig");
 
 const c = @import("session_constants.zig");
 const resp = @import("session_response.zig");
@@ -370,14 +374,12 @@ fn dispatchHeaderBlock(
             }
         }
         const match_path = if (std.mem.indexOfScalar(u8, req_path, '?')) |q| req_path[0..q] else req_path;
-        const proxy_ok = proxy_mod.isEnabledFor(ctx.server_ctx) and
-            (sites_mod.proxyMatchFor(ctx.server_ctx, ws_host, match_path) or proxy_mod.routeMatchFor(ctx.server_ctx, match_path));
-        if (!proxy_ok) {
+        const location_idx = route_table.resolveProxyFor(ctx.server_ctx, ws_host, match_path) orelse {
             emitSimpleResponse(ctx, slot, stream_id, 403, "websocket proxy not allowed");
             return;
-        }
-        if (!handlePreflightH2(ctx, slot, stream_id)) return;
-        startWsProxyStream(ctx, slot, stream_id, req_path, req_authority, hp_headers[0..n], end_stream);
+        };
+        if (!handlePreflightH2(ctx, slot, stream_id, hp_headers[0..n], location_idx)) return;
+        startWsProxyStream(ctx, slot, stream_id, req_path, req_authority, ws_host, hp_headers[0..n], end_stream, location_idx);
         return;
     }
     for (hp_headers[0..n]) |h| {
@@ -534,10 +536,29 @@ fn sendPushedResponses(ctx: *ctx_mod.RequestContext, ids: []const u32) void {
     }
 }
 
-fn handlePreflightH2(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, stream_id: u32) bool {
-    switch (preflight.decideCtx(ctx)) {
+/// H2 前置门禁：防火墙 → location ACL → 限流 → 鉴权；拒绝以帧内状态码收敛。
+fn handlePreflightH2(
+    ctx: *ctx_mod.RequestContext,
+    s: *ctx_mod.H2StreamState,
+    stream_id: u32,
+    headers: anytype,
+    location_idx: ?u16,
+) bool {
+    const loc = location_idx orelse ctx_mod.no_location;
+    const need_auth = preflight.authPolicyFor(ctx.server_ctx, ctx.table_gen, loc) != null;
+    const authz: ?[]const u8 = if (need_auth) auth_mod.authorizationFromPairs(headers) else null;
+    switch (preflight.decidePeerForLocation(
+        ctx.server_ctx,
+        ctx.table_gen,
+        loc,
+        ctx.peerAddr(),
+        ctx.peer_ip4,
+        ctx.peer_known,
+        authz,
+        time_util.epochSecs(),
+    )) {
         .allow => return true,
-        .firewall_reject => {
+        .firewall_reject, .acl_reject => {
             const msg = "forbidden";
             if (resp.emitResponseHeaders(ctx, stream_id, 403, msg.len > 0)) {
                 resp.sendResponseBody(ctx, s, stream_id, msg, false);
@@ -549,6 +570,19 @@ fn handlePreflightH2(ctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState, st
         .guard_reject => {
             const msg = "rate limited";
             if (resp.emitResponseHeaders(ctx, stream_id, 429, msg.len > 0)) {
+                resp.sendResponseBody(ctx, s, stream_id, msg, false);
+            } else {
+                stream.releaseStream(ctx, s);
+            }
+            return false;
+        },
+        .auth_reject => {
+            const msg = "unauthorized";
+            const policy = preflight.authPolicyFor(ctx.server_ctx, ctx.table_gen, loc);
+            var ch_buf: [192]u8 = undefined;
+            const ch = if (policy) |p| auth_mod.challenge(p, &ch_buf) else "Bearer realm=\"restricted\"";
+            const hdrs = [_]http_types.HeaderEntry{.{ .name = "www-authenticate", .value = ch }};
+            if (resp.emitResponseHeadersEx(ctx, stream_id, 401, &hdrs, msg.len > 0)) {
                 resp.sendResponseBody(ctx, s, stream_id, msg, false);
             } else {
                 stream.releaseStream(ctx, s);
@@ -569,11 +603,6 @@ fn respondStream(
     hdr_entries: []const http_types.HeaderEntry,
     trailers: []const http_types.HeaderEntry,
 ) void {
-    // WAF L3/L4 + 令牌桶限流：判定顺序收敛到 filter/preflight.zig（H2 是 TCP 连接，
-    // ctx.peer_ip4/peer_known 在 accept 已填）。命中回**帧内** 403/429：
-    // 二进制帧不能塞 H1 明文文本，用 emitResponseHeaders 保持分帧正确。
-    if (!handlePreflightH2(ctx, s, stream_id)) return;
-
     const req = http_types.HttpRequest{
         .method = method,
         .uri = path,
@@ -583,9 +612,14 @@ fn respondStream(
         .body = body,
         .trailers = trailers,
     };
-    // 下游 H2 命中 [proxy] 前缀：转为流级异步回源，不再同步回 502。
-    if (h2_proxy.isProxyHit(ctx, &req)) {
-        startProxyStream(ctx, s, stream_id, &req);
+    const resolved_location = h2_proxy.resolveProxyLocation(ctx, &req);
+    // WAF L3/L4 + location ACL + 令牌桶限流 + 鉴权：判定顺序收敛到 filter/preflight.zig。
+    // 命中回**帧内** 401/403/429：二进制帧不能塞 H1 明文文本。
+    if (!handlePreflightH2(ctx, s, stream_id, hdr_entries, resolved_location)) return;
+    // 下游 H2 命中代理路由：先查 per-worker 缓存，未命中再流级异步回源。
+    if (resolved_location) |location_idx| {
+        if (tryServeHitH2(ctx, s, stream_id, &req, location_idx)) return;
+        startProxyStream(ctx, s, stream_id, &req, location_idx);
         return;
     }
     var res = http_types.HttpResponse{};
@@ -649,8 +683,10 @@ fn startWsProxyStream(
     stream_id: u32,
     path: []const u8,
     authority: []const u8,
+    ws_host: []const u8,
     hp_headers: []const hpack.HeaderField,
     end_stream: bool,
+    location_idx: u16,
 ) void {
     var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
     var cnt: usize = 0;
@@ -660,16 +696,94 @@ fn startWsProxyStream(
         entries[cnt] = .{ .name = h.name, .value = h.value };
         cnt += 1;
     }
-    const out = proxy_request.buildWsUpgradeRequest(ctx.conn_gpa, path, authority, entries[0..cnt]) catch {
-        emitSimpleResponse(ctx, s, stream_id, h2_proxy.status_bad_gateway, "websocket upgrade build failed");
-        return;
-    };
+    var peer_buf: [64]u8 = undefined;
+    const tf_opt = proxy_request.transformFor(
+        ctx.server_ctx,
+        location_idx,
+        ws_host,
+        if (ctx.h2_scheme_https) "https" else "http",
+        ctx.formatPeer(&peer_buf),
+        ctx.peer_known,
+    );
+    const out = if (tf_opt) |tf|
+        proxy_request.buildWsUpgradeRequestWithTransform(ctx.conn_gpa, path, authority, entries[0..cnt], tf) catch {
+            emitSimpleResponse(ctx, s, stream_id, h2_proxy.status_bad_gateway, "websocket upgrade build failed");
+            return;
+        }
+    else
+        proxy_request.buildWsUpgradeRequest(ctx.conn_gpa, path, authority, entries[0..cnt]) catch {
+            emitSimpleResponse(ctx, s, stream_id, h2_proxy.status_bad_gateway, "websocket upgrade build failed");
+            return;
+        };
     s.body.clearAndFree(ctx.conn_gpa);
     s.proxy_req = out;
     s.proxy_ws = true;
     // 客户端已在 HEADERS 上半关闭：握手后即关闭上游（由 worker 读该标记）。
     s.proxy_ws_down_end = end_stream;
+    s.proxy_location_idx = location_idx;
     s.proxy_intent = true;
+}
+
+/// H2 缓存命中：直接以帧写回缓存响应，失败回退上游。
+fn tryServeHitH2(
+    ctx: *ctx_mod.RequestContext,
+    s: *ctx_mod.H2StreamState,
+    stream_id: u32,
+    req: *const http_types.HttpRequest,
+    location_idx: u16,
+) bool {
+    if (req.method != .GET) return false;
+    if (req.headers.get("range") != null) return false;
+    if (req.headers.get("authorization") != null) return false;
+    const cache = proxy_cache_mod.cacheFromCtx(ctx) orelse return false;
+    const gen = ctx.server_ctx.tablesGeneration();
+    const ttl = proxy_cache_mod.locationTtl(ctx.server_ctx, gen, location_idx);
+    if (ttl == 0) return false;
+    const host = req.host() orelse "";
+    const ae = req.headers.get("accept-encoding") orelse "";
+    var key_buf: [proxy_cache_mod.max_key_len]u8 = undefined;
+    const key = proxy_cache_mod.buildKey(&key_buf, gen, location_idx, "GET", host, req.uri, ae) orelse return false;
+    const now_ms: i64 = @intCast(@divFloor(time_util.nanoTimestamp(), std.time.ns_per_ms));
+    const view = proxy_cache_mod.lookupView(cache, key, now_ms) orelse return false;
+    const body_copy = ctx.arena.allocator().dupe(u8, view.body) catch return false;
+
+    var entries: [ctx_mod.h2_max_headers]http_types.HeaderEntry = undefined;
+    var cnt: usize = 0;
+    var lines = std.mem.splitSequence(u8, view.head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (name.len == 0 or cnt >= entries.len - 1) continue;
+        // 逐跳头与旧 Age 不进入 H2 响应头；Age 按缓存时间重算。
+        if (std.ascii.eqlIgnoreCase(name, "connection") or
+            std.ascii.eqlIgnoreCase(name, "keep-alive") or
+            std.ascii.eqlIgnoreCase(name, "age") or
+            std.ascii.eqlIgnoreCase(name, "transfer-encoding"))
+        {
+            continue;
+        }
+        entries[cnt] = .{ .name = name, .value = value };
+        cnt += 1;
+    }
+    var age_buf: [32]u8 = undefined;
+    const age_text = std.fmt.bufPrint(&age_buf, "{d}", .{view.age_secs}) catch "0";
+    entries[cnt] = .{ .name = "age", .value = age_text };
+    cnt += 1;
+
+    if (!resp.emitResponseHeadersEx(ctx, stream_id, view.status, entries[0..cnt], body_copy.len > 0)) {
+        stream.releaseStream(ctx, s);
+        return true;
+    }
+    if (body_copy.len == 0) {
+        stream.releaseStream(ctx, s);
+    } else {
+        resp.sendResponseBodyTrailers(ctx, s, stream_id, body_copy, true, &.{});
+    }
+    ctx.request_count += 1;
+    hot.responseComplete();
+    return true;
 }
 
 /// H2 流级代理：构造 H1 请求字节并标记 intent，建连由 worker 在下一轮完成。
@@ -680,27 +794,80 @@ fn startProxyStream(
     s: *ctx_mod.H2StreamState,
     stream_id: u32,
     req: *const http_types.HttpRequest,
+    location_idx: u16,
 ) void {
-    const out = proxy_request.buildH1Request(
-        ctx.conn_gpa,
-        req.method.asString(),
-        req.uri,
-        req.host() orelse "",
-        req.headers.entries,
-        req.body,
-        req.trailers,
-    ) catch {
-        h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_bad_gateway);
-        return;
-    };
-    if (out.len > proxy_mod.paramsFor(ctx.server_ctx).max_buffered_request) {
+    var peer_buf: [64]u8 = undefined;
+    const host = req.host() orelse "";
+    const tf_opt = proxy_request.transformFor(
+        ctx.server_ctx,
+        location_idx,
+        host,
+        if (ctx.h2_scheme_https) "https" else "http",
+        ctx.formatPeer(&peer_buf),
+        ctx.peer_known,
+    );
+    const out = if (tf_opt) |tf|
+        proxy_request.buildH1RequestWithTransform(
+            ctx.conn_gpa,
+            req.method.asString(),
+            req.uri,
+            host,
+            req.headers.entries,
+            req.body,
+            req.trailers,
+            tf,
+        ) catch {
+            h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_bad_gateway);
+            return;
+        }
+    else
+        proxy_request.buildH1Request(
+            ctx.conn_gpa,
+            req.method.asString(),
+            req.uri,
+            host,
+            req.headers.entries,
+            req.body,
+            req.trailers,
+        ) catch {
+            h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_bad_gateway);
+            return;
+        };
+    if (out.len > proxy_mod.paramsForLocation(ctx.server_ctx, location_idx).max_buffered_request) {
         ctx.conn_gpa.free(out);
         h2_proxy.failStreamDirect(ctx, s, stream_id, h2_proxy.status_payload_too_large);
         return;
     }
+    // 缓存 location（无响应头改写）的 GET 流：创建捕获器，随 Link 捕获原始响应字节。
+    if (ctx.proxy_cache != null and req.method == .GET and req.headers.get("range") == null and req.headers.get("authorization") == null) {
+        const gen = ctx.server_ctx.tablesGeneration();
+        const ttl = proxy_cache_mod.locationTtl(ctx.server_ctx, gen, location_idx);
+        if (ttl > 0) {
+            const loc = &ctx.server_ctx.tablesForGen(gen).locations.entries[location_idx];
+            if (loc.resp_op_count == 0) {
+                if (proxy_cache_mod.cacheFromCtx(ctx)) |cache| {
+                    const ae = req.headers.get("accept-encoding") orelse "";
+                    if (proxy_cache_mod.Capture.createForRequest(
+                        ctx.arena.allocator(),
+                        cache,
+                        gen,
+                        location_idx,
+                        "GET",
+                        host,
+                        req.uri,
+                        ae,
+                        ttl,
+                    )) |cap| {
+                        s.cache_fill = @ptrCast(cap);
+                    }
+                }
+            }
+        }
+    }
     // 请求体已并入 H1 请求字节，释放流槽里的副本，避免峰值 2×body。
     s.body.clearAndFree(ctx.conn_gpa);
     s.proxy_req = out;
+    s.proxy_location_idx = location_idx;
     s.proxy_intent = true;
 }
 

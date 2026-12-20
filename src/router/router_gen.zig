@@ -18,6 +18,7 @@ const proxy_mod = @import("../handler/proxy.zig");
 const http_error = @import("../core/http_error.zig");
 const server_context = @import("../core/server_context.zig");
 const h3_proxy_hook = @import("../core/h3_proxy_hook.zig");
+const route_table_mod = @import("route_table.zig");
 
 /// C 层 Comptime 特化：Wyhash 编译期静态路由匹配
 /// 所有路由 hash 在编译期计算，运行时仅一次 switch 跳转
@@ -202,9 +203,9 @@ fn notFoundHandler(ctx: *ctx_mod.RequestContext) void {
         writeRedirectH1(ctx, m, ctx.path);
         return;
     }
-    if (proxy_mod.isEnabledFor(ctx.server_ctx) and
-        (sites_mod.proxyMatchFor(ctx.server_ctx, ctx.host, ctx.path) or proxy_mod.routeMatchFor(ctx.server_ctx, ctx.path)))
-    {
+    if (route_table_mod.resolveProxyFor(ctx.server_ctx, ctx.host, ctx.path)) |location_idx| {
+        ctx.location_idx = location_idx;
+        if (@import("../handler/proxy_cache.zig").tryServeHit(ctx)) return;
         proxy_mod.beginProxy(ctx);
         return;
     }
@@ -477,13 +478,11 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
     // RFC 9220 扩展 CONNECT(websocket)：隧道请求不按内置路由/静态回退处理，
     // 必须与普通代理使用同一启用/前缀/站点授权谓词。
     if (req.version == .http3 and req.ws) {
-        const proxy_ok = proxy_mod.isEnabledFor(server_ctx) and
-            (sites_mod.proxyMatchFor(server_ctx, req.host() orelse "", p) or proxy_mod.routeMatchFor(server_ctx, p));
-        if (!proxy_ok) {
+        const resolved = route_table_mod.resolveProxyFor(server_ctx, req.host() orelse "", p) orelse {
             resp.status = 403;
             resp.body = "websocket proxy not allowed";
             return;
-        }
+        };
         if (h3_proxy_hook.active()) |host| {
             if (host.enqueue(host.worker, .{
                 .conn_cid = req.h3_conn_cid,
@@ -496,6 +495,10 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
                 .body = req.body,
                 .trailers = req.trailers,
                 .ws = true,
+                .location_idx = resolved,
+                .peer_ip4 = req.peer_ip4,
+                .peer_known = req.peer_known,
+                .scheme = if (req.scheme.len > 0) req.scheme else "https",
             })) {
                 resp.defer_response = true;
                 resp.tunnel = true;
@@ -545,9 +548,7 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
                 resp.headers = g_redirect_hdr[0..1];
                 return;
             }
-            if (proxy_mod.isEnabledFor(server_ctx) and
-                (sites_mod.proxyMatchFor(server_ctx, req.host() orelse "", p) or proxy_mod.routeMatchFor(server_ctx, p)))
-            {
+            if (route_table_mod.resolveProxyFor(server_ctx, req.host() orelse "", p)) |location_idx| {
                 if (req.version == .http3) {
                     if (h3_proxy_hook.active()) |host| {
                         if (host.enqueue(host.worker, .{
@@ -561,6 +562,10 @@ pub fn dispatchUnifiedFor(server_ctx: *server_context.ServerContext, req: *const
                             .body = req.body,
                             .trailers = req.trailers,
                             .ws = req.ws,
+                            .location_idx = location_idx,
+                            .peer_ip4 = req.peer_ip4,
+                            .peer_known = req.peer_known,
+                            .scheme = if (req.scheme.len > 0) req.scheme else "https",
                         })) {
                             resp.defer_response = true;
                             resp.tunnel = req.ws;

@@ -111,6 +111,11 @@ pub const HttpRequest = struct {
     h3_stream_id: i64 = 0,
     /// RFC 9220 扩展 CONNECT(:protocol=websocket)：本请求需走 WebSocket 隧道代理。
     ws: bool = false,
+    /// 对端 IPv4 身份（H3 由引擎透传；H2/H1 走各自上下文），供转发头占位符使用。
+    peer_ip4: u32 = 0,
+    peer_known: bool = false,
+    /// 下游请求 scheme（H3 取 :scheme；空串表示未知）。
+    scheme: []const u8 = "",
     /// 是否保活
     keep_alive: bool = true,
 

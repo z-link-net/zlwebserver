@@ -800,3 +800,256 @@ test "config: [[sites]] parses host/root per table" {
     try std.testing.expectEqualStrings("certs/ocsp.der", cfg.sites.items[2].ocsp_file);
 }
 
+test "config: upstream_groups and locations parse with defaults and header ops" {
+    const tmp: [*:0]const u8 = "zig-test-locations.toml";
+    const fd = std.os.linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(tmp);
+    const body =
+        \\[proxy]
+        \\enabled = true
+        \\lb = "round_robin"
+        \\connect_timeout_ms = 3000
+        \\bridge_idle_timeout_ms = 300000
+        \\max_buffered_request = 131072
+        \\[[upstream_groups]]
+        \\name = "api"
+        \\lb = "least_conn"
+        \\unhealthy_after = 2
+        \\[[upstreams]]
+        \\node = "10.0.0.1:9000"
+        \\group = "api"
+        \\weight = 3
+        \\[[upstreams]]
+        \\node = "h2c://10.0.0.2:9000"
+        \\group = "api"
+        \\[[upstreams]]
+        \\node = "127.0.0.1:9100"
+        \\[[locations]]
+        \\match = "/api/v1"
+        \\host = "api.test"
+        \\upstream_group = "api"
+        \\strip_prefix = "/v2"
+        \\connect_timeout_ms = 1500
+        \\bridge_idle_timeout_ms = 60000
+        \\max_buffered_request = 2048
+        \\forwarded_headers = true
+        \\set_request_header = "Host: up.internal"
+        \\remove_request_header = "X-Internal"
+        \\add_response_header = "X-Gateway: zl"
+        \\remove_response_header = "Server"
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-locations.toml");
+    try cfg.validate();
+    try std.testing.expectEqual(@as(usize, 3), cfg.upstreams.items.len);
+    try std.testing.expectEqualStrings("api", cfg.upstreams.items[0].group);
+    try std.testing.expectEqualStrings("api", cfg.upstreams.items[1].group);
+    try std.testing.expectEqualStrings("", cfg.upstreams.items[2].group);
+    try std.testing.expectEqual(@as(u16, 3), cfg.upstreams.items[0].weight);
+    try std.testing.expectEqual(@as(usize, 1), cfg.upstream_groups.items.len);
+    try std.testing.expectEqualStrings("api", cfg.upstream_groups.items[0].name);
+    try std.testing.expectEqual(LbStrategy.least_conn, cfg.upstream_groups.items[0].lb.?);
+    try std.testing.expectEqual(@as(u32, 2), cfg.upstream_groups.items[0].unhealthy_after.?);
+    try std.testing.expectEqual(@as(usize, 1), cfg.locations.items.len);
+    const loc = cfg.locations.items[0];
+    try std.testing.expectEqualStrings("/api/v1", loc.match);
+    try std.testing.expectEqualStrings("api.test", loc.host);
+    try std.testing.expectEqualStrings("api", loc.upstream_group);
+    try std.testing.expectEqualStrings("/v2", loc.strip_prefix.?);
+    try std.testing.expectEqual(@as(u32, 1500), loc.connect_timeout_ms.?);
+    try std.testing.expectEqual(@as(u32, 60000), loc.bridge_idle_timeout_ms.?);
+    try std.testing.expectEqual(@as(usize, 2048), loc.max_buffered_request.?);
+    try std.testing.expect(loc.forwarded_headers);
+    try std.testing.expectEqual(@as(usize, 2), loc.req_ops.items.len);
+    try std.testing.expectEqual(@as(usize, 2), loc.resp_ops.items.len);
+    try std.testing.expectEqualStrings("Host", loc.req_ops.items[0].name);
+    try std.testing.expectEqualStrings("up.internal", loc.req_ops.items[0].value);
+    try std.testing.expectEqual(@as(@TypeOf(loc.req_ops.items[1].kind), .remove), loc.req_ops.items[1].kind);
+    try std.testing.expectEqualStrings("X-Internal", loc.req_ops.items[1].name);
+    try std.testing.expectEqual(@as(@TypeOf(loc.resp_ops.items[1].kind), .remove), loc.resp_ops.items[1].kind);
+}
+
+test "config: invalid location references and header ops fail closed" {
+    const path: [*:0]const u8 = "zig-test-locations-bad.toml";
+    const cases = [_]struct { body: []const u8, expected: anyerror }{
+        .{
+            .body =
+            \\[[upstream_groups]]
+            \\name = "api"
+            \\[[upstreams]]
+            \\node = "127.0.0.1:9000"
+            \\group = "api"
+            \\[[locations]]
+            \\match = "/api"
+            \\upstream_group = "missing"
+            ,
+            .expected = error.UnknownUpstreamGroup,
+        },
+        .{
+            .body =
+            \\[[upstreams]]
+            \\node = "127.0.0.1:9000"
+            \\[[locations]]
+            \\match = "/api"
+            \\upstream_group = "default"
+            \\set_request_header = "Content-Length: 1"
+            ,
+            .expected = error.InvalidLocationHeaderOp,
+        },
+        .{
+            .body =
+            \\[[upstreams]]
+            \\node = "127.0.0.1:9000"
+            \\[[locations]]
+            \\match = "/api"
+            \\upstream_group = "default"
+            \\[[locations]]
+            \\match = "/api"
+            \\upstream_group = "default"
+            ,
+            .expected = error.DuplicateLocation,
+        },
+    };
+    for (cases) |case| {
+        const fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+        const sfd: i32 = @intCast(fd);
+        defer _ = std.os.linux.close(sfd);
+        defer _ = std.os.linux.unlink(path);
+        const w = std.os.linux.write(sfd, case.body.ptr, case.body.len);
+        if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+        var cfg = Config.init(std.testing.allocator);
+        defer cfg.deinit();
+        try cfg.load("zig-test-locations-bad.toml");
+        try std.testing.expectError(case.expected, cfg.validate());
+    }
+}
+
+test "config: auth policies, location ACL/cache and firewall allowlist parse and validate" {
+    const path: [*:0]const u8 = "zig-test-auth-acl.toml";
+    const fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+    const sfd: i32 = @intCast(fd);
+    defer _ = std.os.linux.close(sfd);
+    defer _ = std.os.linux.unlink(path);
+    const body =
+        \\[proxy]
+        \\enabled = true
+        \\[firewall]
+        \\enabled = true
+        \\blacklist = "10.0.0.0/8, 2001:db8::/32"
+        \\allowlist = "192.168.0.0/16"
+        \\[[upstreams]]
+        \\node = "127.0.0.1:9000"
+        \\[[auth_policies]]
+        \\name = "ops"
+        \\type = "bearer"
+        \\realm = "ops"
+        \\tokens = "a, b"
+        \\[[auth_policies]]
+        \\name = "jwt"
+        \\type = "jwt"
+        \\secret = "s3cr3t"
+        \\issuer = "zl"
+        \\audience = "api"
+        \\leeway_secs = 5
+        \\[[locations]]
+        \\match = "/api"
+        \\upstream_group = "default"
+        \\auth = "ops"
+        \\allow = "10.0.0.0/8, 2001:db8::/32"
+        \\deny = "10.1.0.0/16"
+        \\cache_ttl_secs = 30
+    ;
+    const w = std.os.linux.write(sfd, body.ptr, body.len);
+    if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.load("zig-test-auth-acl.toml");
+    try cfg.validate();
+    try std.testing.expectEqualStrings("192.168.0.0/16", cfg.firewall.allowlist);
+    try std.testing.expectEqual(@as(usize, 2), cfg.auth_policies.items.len);
+    try std.testing.expectEqual(@as(@TypeOf(cfg.auth_policies.items[0].kind), .bearer), cfg.auth_policies.items[0].kind);
+    try std.testing.expectEqualStrings("s3cr3t", cfg.auth_policies.items[1].secret);
+    try std.testing.expectEqual(@as(u32, 5), cfg.auth_policies.items[1].leeway_secs);
+    const loc = cfg.locations.items[0];
+    try std.testing.expectEqualStrings("ops", loc.auth);
+    try std.testing.expectEqual(@as(usize, 2), loc.allow.items.len);
+    try std.testing.expectEqual(@as(usize, 1), loc.deny.items.len);
+    try std.testing.expectEqual(@as(?u32, 30), loc.cache_ttl_secs);
+}
+
+test "config: invalid auth, ACL and cache settings fail closed" {
+    const path: [*:0]const u8 = "zig-test-auth-acl-bad.toml";
+    const cases = [_]struct { body: []const u8, expected: anyerror }{
+        .{
+            .body =
+            \\[proxy]
+            \\enabled = true
+            \\[[upstreams]]
+            \\node = "127.0.0.1:9000"
+            \\[[locations]]
+            \\match = "/api"
+            \\upstream_group = "default"
+            \\auth = "missing"
+            ,
+            .expected = error.UnknownAuthPolicy,
+        },
+        .{
+            .body =
+            \\[proxy]
+            \\enabled = true
+            \\[[upstreams]]
+            \\node = "127.0.0.1:9000"
+            \\[[locations]]
+            \\match = "/api"
+            \\upstream_group = "default"
+            \\allow = "not-a-cidr"
+            ,
+            .expected = error.InvalidLocationAcl,
+        },
+        .{
+            .body =
+            \\[proxy]
+            \\enabled = true
+            \\[[upstreams]]
+            \\node = "127.0.0.1:9000"
+            \\[[locations]]
+            \\match = "/api"
+            \\upstream_group = "default"
+            \\cache_ttl_secs = 86401
+            ,
+            .expected = error.InvalidLocationCacheTtl,
+        },
+        .{
+            .body =
+            \\[[auth_policies]]
+            \\name = "basic-bad"
+            \\type = "basic"
+            \\credentials = "nocolon"
+            ,
+            .expected = error.InvalidAuthCredential,
+        },
+    };
+    for (cases) |case| {
+        const fd = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        if (std.os.linux.errno(fd) != .SUCCESS) return error.SkipZigTest;
+        const sfd: i32 = @intCast(fd);
+        defer _ = std.os.linux.close(sfd);
+        defer _ = std.os.linux.unlink(path);
+        const w = std.os.linux.write(sfd, case.body.ptr, case.body.len);
+        if (std.os.linux.errno(w) != .SUCCESS) return error.SkipZigTest;
+        var cfg = Config.init(std.testing.allocator);
+        defer cfg.deinit();
+        try cfg.load("zig-test-auth-acl-bad.toml");
+        try std.testing.expectError(case.expected, cfg.validate());
+    }
+}
+

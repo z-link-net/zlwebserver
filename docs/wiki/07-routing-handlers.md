@@ -23,15 +23,19 @@
     0. dynamic_routes.match(path) —— [[routes]] radix 命中（精确优先、:name 参数兜底）
     1. redirects.match(path)  —— [[redirects]] 最长前缀命中（段边界）
        → 3xx + Location（H1 与 H2/H3 一致；优先于代理/静态）
-    2. 代理前缀命中 —— [proxy] 启用，且站点级 [[sites]].proxy_prefix
-       或全局 [proxy].path_prefix 命中（均含段边界检查）
+    2. [[locations]] 命中 —— Host + 路径段边界最长前缀（route_table.resolveProxyFor）
+       → 记录 RequestContext.location_idx → beginProxy(ctx)
+    3. 旧式代理前缀命中 —— [proxy] 启用，且站点级 [[sites]].proxy_prefix
+       或全局 [proxy].path_prefix 命中（均含段边界检查；仅在未命中 locations 时回退）
        → beginProxy(ctx)：置 ConnectionState.ProxyConnecting，Worker 异步建桥
-    3. staticRoot() 非空且 path 以 '/' 开头
+    4. staticRoot() 非空且 path 以 '/' 开头
        → 以 [[sites]] 按 Host 选择根目录（未命中或站点仅配 proxy_prefix
          回退 static_root），再应用 [[rewrites]]（前缀替换）后 StaticHandler.handle
-       （文件命中 200 / 未命中 404）
-    4. 旧式 404（含 Alt-Svc 头）
+         （文件命中 200 / 未命中 404）
+    5. 旧式 404（含 Alt-Svc 头）
 ```
+
+代理判定唯一入口为 `router/route_table.zig` 的 `resolveProxyFor`：H1 管线捕获、`notFoundHandler`、H2 会话（`h2_proxy.resolveProxyLocation`）、H3 adapter 与 WebSocket 扩展 CONNECT 均复用它；查询串不参与段边界判定。
 
 三条红线（均由测试断言）：
 
@@ -39,7 +43,7 @@
 2. `/api/users` 命中前缀 → `ProxyConnecting`；
 3. 段边界防劫持：`/apifile` 不命中 `/api` 前缀 → 回落静态/404。
 
-站点级代理前缀在同一代理步骤内判定：Host 命中 `[[sites]]` 且 path 落在该站点 `proxy_prefix` 的段边界上即视为代理命中；未配置站点前缀时只按全局 `[proxy].path_prefix` 判定。H1 走字节级异步桥；H2 下游在 `respondStream` 命中代理前缀时改为流级异步回源（`h2_proxy.isProxyHit` → 构造 H1 请求 → H2 上游优先复用 worker 内的回源会话（一条上游连接承载多流），无可用会话才建连 → H1 响应增量解析回 H2 帧）；H3 下游经 `h3_proxy_hook` 交给当前 Worker 异步建连（`worker_ops_h3_proxy`），上游响应由 `response_parse` 增量编码进有界待发缓冲（64 KiB），经引擎 `http3Respond(cid, sid, data, fin)` 分片写回（`Response.deferred`；引擎背压时下轮重试，上游读取随缓冲满/恢复暂停并重新 arm）；支持 >1 MiB 流式响应与 trailing HEADERS 响应 trailers，**H2/H2C/TLS H2 上游已接入回源会话池与同节点建连合并**（H1/TLS H1 仍每流一条连接），支持小定长可压缩响应压缩；未写出响应前失败回 502/504/413、写出后失败以 FIN 截断；构造失败/拒绝时同步 502。静态回退使用文件缓存 mmap `FileMeta` + `body_stable` 借用切片，H2/H3 按流控分片流式写回。
+站点级代理前缀在同一代理步骤内判定：Host 命中 `[[sites]]` 且 path 落在该站点 `proxy_prefix` 的段边界上即视为代理命中；未配置站点前缀时只按全局 `[proxy].path_prefix` 判定（两者均在未命中 `[[locations]]` 时生效）。H1 走字节级异步桥；H2 下游在 `respondStream` 命中代理前缀时改为流级异步回源（`h2_proxy.isProxyHit` → 构造 H1 请求 → H2 上游优先复用 worker 内的回源会话（一条上游连接承载多流），无可用会话才建连 → H1 响应增量解析回 H2 帧）；H3 下游经 `h3_proxy_hook` 交给当前 Worker 异步建连（`worker_ops_h3_proxy`），上游响应由 `response_parse` 增量编码进有界待发缓冲（64 KiB），经引擎 `http3Respond(cid, sid, data, fin)` 分片写回（`Response.deferred`；引擎背压时下轮重试，上游读取随缓冲满/恢复暂停并重新 arm）；支持 >1 MiB 流式响应与 trailing HEADERS 响应 trailers，**H2/H2C/TLS H2 上游已接入回源会话池与同节点建连合并**（H1/TLS H1 仍每流一条连接），支持小定长可压缩响应压缩；未写出响应前失败回 502/504/413、写出后失败以 FIN 截断；构造失败/拒绝时同步 502。静态回退使用文件缓存 mmap `FileMeta` + `body_stable` 借用切片，H2/H3 按流控分片流式写回。
 
 ## 3. 静态文件服务（StaticHandler）
 
@@ -85,6 +89,20 @@
 - **WebSocket**：设计性零特判 —— 101 切换后同一桥透传裸帧；HTTP 回源本地已验证，WS 端到端 wscat 归双机联调。
 - **WebSocket over H3（RFC 9220）**：H3 下游 `CONNECT` + `:protocol: websocket` 命中 `[proxy]` 时走 `h3_proxy` 隧道（native QUIC 引擎原生支持，hybrid/ngtcp2 不支持）：上游 101 转成下游 H3 `:status 200`（可回带 `sec-websocket-protocol`），后续 DATA 帧与上游字节流双向透传（上行待发上限 256 KiB，超限按失败收敛）；下游 FIN → 冲完待发后关闭上游并补 FIN，上游 EOF → 下游补 FIN，下游 RESET_STREAM → 回收 Link；未知 `:protocol` 与传统 CONNECT 回 501；回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` 上游（`worker_ops_h3_upstream` 解析 H1 升级请求后经 zlquic `upstream_client.Session` 发扩展 CONNECT，2xx 合成 H1 101 并按下游 key 重算 `Sec-WebSocket-Accept`；H1/H2/H3 下游通用，隧道复用 worker 级 QUIC 会话池）。
 - **默认关闭**：`proxy.enabled=false` 时路由不挂载、健康检查不启动，零配置零影响。
+- **按路径路由与多上游组（Phase 1）**：`[[upstream_groups]]` 定义互不串组的节点池（组内独立 `lb` 策略/游标/`unhealthy_after`；旧 `[[upstreams]]` 不写 `group` 归入隐式 `"default"` 组）；`[[locations]]` 按 Host + 路径段边界最长前缀（同长度带 `host` 优先）把请求路由到指定组，并支持位置级覆盖：
+  - `strip_prefix`：把匹配前缀替换为目标前缀（`""` 剥离），H1/H2/H3 与 WS/gRPC 一致；
+  - `forwarded_headers = true`：自动注入/追加 `X-Forwarded-For`、`X-Real-IP`、`X-Forwarded-Proto`、`X-Forwarded-Host`；
+  - `set/add/remove_request_header`、`set/add/remove_response_header`（按配置顺序执行，支持 `{peer_ip}`/`{host}`/`{scheme}` 占位符；禁止改定界/逐跳头，Host 仅允许 `set`）；
+  - `connect_timeout_ms` / `bridge_idle_timeout_ms` / `max_buffered_request` 按 location 覆盖（贯通 H1 桥、H1→H2 会话流、H2/H3 流级代理与 `h3://` 回源任务）。
+  - 响应头操作在 H1 响应过滤器（`handler/proxy_h1_compress.zig`，流式响应只缓冲头块）、H2 `core/h2_proxy.zig` 与 H3 `core/h3_proxy.zig` 统一应用；H1 带请求侧改写的 location 截断为单请求并注入 `Connection: close`（WS Upgrade 保留握手语义）；H2/H3 WS 扩展 CONNECT 的握手响应头暂不应用响应头操作。
+  - 设计细节与决策见 [docs/09_location_routing_design.md](../09_location_routing_design.md)。
+
+- **鉴权 / location ACL / 代理缓存 / 热加载（Phase 2）**：
+  - 访问控制：`[[locations]]` 的 `allow`/`deny` 支持 IPv4/IPv6 CIDR（`core/ip_acl.zig` 统一解析与匹配），`[firewall]` 支持 IPv4/IPv6 CIDR `blacklist` + `allowlist`；posix 后端对端身份扩展为 IPv4 + 原生 IPv6（H1/H2；`peer_known=false` 仍按未知策略处理），H3 对端当前由 QUIC 引擎提供 IPv4；
+  - 鉴权：`[[auth_policies]]` 支持 `basic`（静态 `user:pass`）、`bearer`（静态令牌）与 `jwt`（HS256，校验 exp/nbf/iss/aud，拒绝 none/其他 alg），location 以 `auth = "策略名"` 绑定；统一分发顺序为 防火墙 → location ACL → 令牌桶限流 → 鉴权，H1/H2/H3 一致；失败返回 401 + `WWW-Authenticate`（不记录/不回显凭据）；
+  - 代理缓存：location `cache_ttl_secs > 0` 启用每 Worker 有界内存 LRU（256 条 / 8 MiB），键含表代际 + location + 方法 + Host + 路径/查询 + `Accept-Encoding`，仅缓存 GET 200 定长响应（跳过 `Set-Cookie`、`Cache-Control: no-store/private/no-cache`、chunked 与不可控 `Vary`），命中回写 `Age`；带 `Authorization` 请求与绑定鉴权的 location 不缓存；H1/H2/H3 下游均支持命中与捕获（H2/H3 对带响应头操作的 location 不捕获原始响应）；
+  - 热加载：`[[auth_policies]]`/`[[upstream_groups]]`/`[[upstreams]]`/`[[locations]]`/`[[redirects]]`/`[[headers]]`/`[[rewrites]]`/`[[sites]]` 以不可变运行时表快照原子换代（`ServerContext.publishTables`），在途请求按捕获代际读旧快照；H2/H3 回源会话池按代际隔离并回收旧空闲会话；监听端口/套件/`[[routes]]`/TLS 启停仍需重启；
+  - 端到端回归：`scripts/phase2_features_check.sh`（JWT/Bearer/Basic、CIDR/IPv4/IPv6 ACL、H1+H2C 缓存命中与 Set-Cookie 不缓存、SIGHUP 热加载响应头/鉴权策略/location ACL/路由与上游节点）与 `scripts/phase2_h3_check.sh`（aioquic HTTP/3 下游鉴权/ACL/缓存）；zlquic native 引擎补齐 H3 请求对端 IPv4 回填。
 
 ## 5. Radix 动态路由
 

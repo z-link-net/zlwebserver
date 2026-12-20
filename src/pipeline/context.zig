@@ -34,6 +34,7 @@ pub const CloseReason = enum {
 
 const http_types = @import("../core/http_types.zig");
 const server_context = @import("../core/server_context.zig");
+const ip_acl = @import("../core/ip_acl.zig");
 const hpack = @import("../protocol/http2/hpack.zig");
 
 /// HTTP/2 每连接并发流槽位数。必须与 session 前导 SETTINGS 通告的
@@ -59,6 +60,11 @@ pub const H2PriorityEntry = struct {
 
 /// HTTP/2 聚合头部块（HEADERS + CONTINUATION）总字节上限，防无界 CONTINUATION 灌注。
 pub const h2_max_header_block_bytes: usize = 64 * 1024;
+
+/// 未命中 [[locations]] 的哨兵索引。
+pub const no_location: u16 = 0xffff;
+/// 未解析上游组的哨兵索引。
+pub const no_group: u8 = 0xff;
 
 /// HTTP/2 汇聚流状态
 /// 含每流流控状态（RFC 7540 §5.1/§6.9）：纯 i64/u32 计数，无锁无原子——
@@ -100,6 +106,10 @@ pub const H2StreamState = struct {
     proxy_ws: bool = false,
     /// 客户端在 HEADERS 上已 END_STREAM：握手完成后关闭上游（半关闭）。
     proxy_ws_down_end: bool = false,
+    /// 代理命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
+    proxy_location_idx: u16 = no_location,
+    /// H2 流级代理的响应缓存捕获器（*handler/proxy_cache.Capture；流结束/复用时清理）。
+    cache_fill: ?*anyopaque = null,
 
     pub fn getPath(self: *const H2StreamState) []const u8 {
         return self.path_buf[0..self.path_len];
@@ -130,6 +140,8 @@ pub const H2StreamState = struct {
         self.proxy_intent = false;
         self.proxy_ws = false;
         self.proxy_ws_down_end = false;
+        self.proxy_location_idx = no_location;
+        self.cache_fill = null;
         self.pend_borrowed = null;
         self.pend_off = 0;
         self.pend_fin = false;
@@ -184,6 +196,10 @@ pub const RequestContext = struct {
     // ============================================================================
     /// 对端 IPv4（网络序，与 sockaddr_in.addr 同字节序）。peer_known=false 时无意义。
     peer_ip4: u32 = 0,
+    /// 对端 IPv6（16 字节网络序）；仅 peer_is_v6=true 时有效。
+    peer_ip6: [16]u8 = [_]u8{0} ** 16,
+    /// 对端是否为原生 IPv6（IPv4-mapped 已在 accept 阶段归一为 IPv4）。
+    peer_is_v6: bool = false,
     /// 对端端口（网络序）。
     peer_port: u16 = 0,
     /// 是否已获取对端地址：posix 后端 true；zlstack（AF_XDP）一期 peerAddr 返回
@@ -306,6 +322,26 @@ pub const RequestContext = struct {
     /// 是否已发起建桥（与 proxy_buf 负载解耦）。旧代码以 proxy_buf.len==0（P4）
     /// 兼作二者，零拷贝 detach 后 rx_buffer 变空导致误判/悬挂。
     proxy_started: bool = false,
+    /// 命中的 [[locations]] 索引；0xffff 表示未命中（走旧式默认前缀/默认组）。
+    location_idx: u16 = no_location,
+    /// 请求开始时捕获的路由快照代际（0 = 当前快照）；热加载后在途请求继续用旧表。
+    table_gen: u64 = 0,
+    /// 本次代理命中的上游组索引；0xff 表示未解析/不可用。
+    proxy_group_idx: u8 = no_group,
+    /// 入站 Authorization 头值（零拷贝分离前提取，存活到请求结束；空表示未携带）。
+    auth_header: []const u8 = "",
+    /// 是否携带 Authorization（区分“无头”与“空值头”）。
+    auth_present: bool = false,
+    /// 入站请求是否携带 Upgrade 头（WebSocket 升级不参与缓存）。
+    upgrade_present: bool = false,
+    /// 所属 Worker 的代理缓存（*handler/proxy_cache.WorkerCache）；未启用/非代理为空。
+    proxy_cache: ?*anyopaque = null,
+    /// 本请求命中 location 的缓存 TTL（秒，0 = 不缓存）。
+    cache_ttl_secs: u32 = 0,
+    /// 本请求响应捕获/缓存状态（*handler/proxy_cache.Capture）。
+    cache_fill: ?*anyopaque = null,
+    /// 本请求是否已由缓存命中响应（供日志/测试观测）。
+    cache_hit: bool = false,
     /// 本次桥接命中的上游节点（*UpstreamNode 弱引用；least_conn 计数用）。
     /// 建桥成功时移动到上游 ctx，关闭时据此 active_conns -1。
     proxy_node: ?*anyopaque = null,
@@ -417,6 +453,23 @@ pub const RequestContext = struct {
         if (self.rx_owned_buf.len != 0) return self.rx_owned_buf[0..self.rx_owned_len];
         if (self.rx_zc_handle != null) return self.rx_zc_data;
         return self.rx_buffer[0..self.rx_len];
+    }
+
+    /// 对端身份地址；未知返回 null。IPv4-mapped 已归一为 IPv4。
+    pub fn peerAddr(self: *const RequestContext) ?ip_acl.IpAddr {
+        if (!self.peer_known) return null;
+        if (self.peer_is_v6) return .{ .v6 = self.peer_ip6 };
+        return .{ .v4 = self.peer_ip4 };
+    }
+
+    /// 格式化对端地址为文本（未知返回空串），用于转发头/日志占位符。
+    pub fn formatPeer(self: *const RequestContext, buf: *[64]u8) []const u8 {
+        if (!self.peer_known) return "";
+        if (self.peer_is_v6) return ip_acl.formatIpv6(buf, self.peer_ip6);
+        var small: [16]u8 = undefined;
+        const text = ip_acl.formatIpv4(&small, self.peer_ip4);
+        @memcpy(buf[0..text.len], text);
+        return buf[0..text.len];
     }
 
     /// 当前是否使用跨 recv 累积缓冲（请求超过 rx_buffer 容量）。
@@ -631,6 +684,15 @@ pub const RequestContext = struct {
         // P4: 代理字段随 arena.reset 释放，必须置空防悬垂引用。
         self.proxy_buf = "";
         self.proxy_h1_filter = null;
+        self.location_idx = no_location;
+        self.table_gen = 0;
+        self.proxy_group_idx = no_group;
+        self.auth_header = "";
+        self.auth_present = false;
+        self.upgrade_present = false;
+        self.cache_ttl_secs = 0;
+        self.cache_fill = null;
+        self.cache_hit = false;
         self.h1_link = null;
         self.proxy_tries = 0;
         self.proxy_started = false;

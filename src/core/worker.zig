@@ -86,6 +86,7 @@ const worker_base = @import("worker_base.zig");
 const worker_bridge_mod = @import("worker_bridge.zig");
 const worker_proxy_types_mod = @import("worker_proxy_types.zig");
 const h2_proxy_mod = @import("h2_proxy.zig");
+const proxy_cache_mod = @import("../handler/proxy_cache.zig");
 const h3_proxy_mod = @import("h3_proxy.zig");
 const ops_h3_proxy = @import("worker_ops_h3_proxy.zig");
 const ops_h3_upstream = @import("worker_ops_h3_upstream.zig");
@@ -268,6 +269,8 @@ pub fn Worker(comptime Net: type) type {
         proxy_slots: [proxy_slot_capacity]ProxySlot = undefined,
         proxy_pending: [proxy_slot_capacity]ProxyPendingEntry = undefined,
         proxy_pending_count: usize = 0,
+        /// 每 Worker 独立的有界内存代理缓存（无跨核锁；初始化失败为 null 表示禁用）。
+        proxy_cache: ?*proxy_cache_mod.WorkerCache = null,
         /// H2 下游流级代理 link（每轮 serviceH2Proxy 遍历；swap-remove 维护）
         h2_links: [proxy_slot_capacity]?*h2_proxy_mod.Link = [_]?*h2_proxy_mod.Link{null} ** proxy_slot_capacity,
         h2_link_count: usize = 0,
@@ -280,6 +283,7 @@ pub fn Worker(comptime Net: type) type {
         h3_up_count: usize = 0,
         /// H3/QUIC 上游回源会话池（多流共享一条 QUIC 连接；仅 worker 线程访问）
         h3_sessions: [ops_h3_upstream.session_capacity]?*ops_h3_upstream.Session = [_]?*ops_h3_upstream.Session{null} ** ops_h3_upstream.session_capacity,
+        h3_session_gens: [ops_h3_upstream.session_capacity]u64 = [_]u64{0} ** ops_h3_upstream.session_capacity,
         h3_session_count: usize = 0,
         h3_tickets: [ops_h3_upstream.ticket_capacity]ops_h3_upstream.TicketEntry = [_]ops_h3_upstream.TicketEntry{.{}} ** ops_h3_upstream.ticket_capacity,
         h3_ticket_next: usize = 0,
@@ -337,6 +341,8 @@ pub fn Worker(comptime Net: type) type {
         /// 同文件方法（数据面热路径不跨文件约定）；每轮节拍（while self.hot.running /
         /// loop_iter / now 刷新 / has_event 判定）逐句未动，事件分发 for 循环整体搬入。
         pub fn run(self: *Self) !void {
+            // 绑定线程本地缓存句柄（H3 适配器无 RequestContext 时按线程取缓存）。
+            @import("../handler/proxy_cache.zig").setThreadCache(self.proxy_cache);
             try self.startup();
 
             var idle_count: usize = 0;

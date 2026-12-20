@@ -2,8 +2,11 @@
 // 热路径只读；配置变更仍要求重启。测试可通过 reset() 或字段覆盖隔离。
 const std = @import("std");
 const proxy_types = @import("../handler/proxy_types.zig");
+const header_ops = @import("../handler/header_ops.zig");
 const port_defaults = @import("port_defaults.zig");
 const file_cache = @import("file_cache.zig");
+const ip_acl = @import("ip_acl.zig");
+const auth_store = @import("auth_store.zig");
 const zlcore = @import("zlcore");
 
 pub const ProxyState = struct {
@@ -132,6 +135,16 @@ pub const StaticCacheState = struct {
     owned: bool = false,
 };
 
+/// 上游组：组内连续节点区间 + 独立 LB 游标与健康阈值。
+pub const UpstreamGroup = struct {
+    name: []const u8 = "",
+    node_start: u16 = 0,
+    node_count: u16 = 0,
+    strategy: proxy_types.LbStrategy = .round_robin,
+    unhealthy_after: u32 = proxy_types.default_unhealthy_after,
+    rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+
 pub const UpstreamState = struct {
     nodes: [proxy_types.max_upstreams]proxy_types.UpstreamNode = undefined,
     count: usize = 0,
@@ -140,8 +153,70 @@ pub const UpstreamState = struct {
     host_pool: [4096]u8 = undefined,
     host_used: usize = 0,
     rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    /// 负载均衡策略（[proxy].lb）；启动期设置，运行期只读。
+    /// 负载均衡策略（[proxy].lb）；作为隐式默认组/未指定组级策略时的缺省。
     strategy: proxy_types.LbStrategy = .round_robin,
+    /// 上游组表（旧 [[upstreams]] 自动归入名为 "default" 的隐式组）。
+    groups: [proxy_types.max_upstream_groups]UpstreamGroup = undefined,
+    group_count: usize = 0,
+    default_group_idx: u8 = 0xff,
+    group_name_pool: [512]u8 = undefined, // allow-hardcoded: 上游组名静态池
+    group_name_used: usize = 0,
+};
+
+/// location 路由条目：最长前缀匹配目标 + 位置级生效参数 + 请求/响应头操作。
+pub const LocationEntry = struct {
+    host: []const u8 = "",
+    match: []const u8 = "",
+    upstream_group: u8 = 0,
+    strip_prefix: ?[]const u8 = null,
+    forwarded_headers: bool = false,
+    connect_timeout_ns: i128 = proxy_types.default_connect_timeout_ns,
+    bridge_idle_ns: i128 = proxy_types.default_bridge_idle_ns,
+    max_buffered_request: usize = proxy_types.default_max_buffered_request,
+    req_ops: [header_ops.max_ops_per_direction]header_ops.Op = undefined,
+    req_op_count: u8 = 0,
+    resp_ops: [header_ops.max_ops_per_direction]header_ops.Op = undefined,
+    resp_op_count: u8 = 0,
+    /// 绑定的鉴权策略索引（no_policy = 不鉴权）。
+    auth_policy: u8 = auth_store.no_policy,
+    /// location 级 ACL（CIDR allow/deny）。
+    allow_rules: [ip_acl.location_acl_capacity]ip_acl.Cidr = [_]ip_acl.Cidr{.{}} ** ip_acl.location_acl_capacity,
+    allow_count: u8 = 0,
+    deny_rules: [ip_acl.location_acl_capacity]ip_acl.Cidr = [_]ip_acl.Cidr{.{}} ** ip_acl.location_acl_capacity,
+    deny_count: u8 = 0,
+    /// 代理缓存 TTL（秒，0 = 不缓存）。
+    cache_ttl_secs: u32 = 0,
+
+    pub fn reqOps(self: *const LocationEntry) []const header_ops.Op {
+        return self.req_ops[0..self.req_op_count];
+    }
+
+    pub fn respOps(self: *const LocationEntry) []const header_ops.Op {
+        return self.resp_ops[0..self.resp_op_count];
+    }
+
+    pub fn allowRules(self: *const LocationEntry) []const ip_acl.Cidr {
+        return self.allow_rules[0..self.allow_count];
+    }
+
+    pub fn denyRules(self: *const LocationEntry) []const ip_acl.Cidr {
+        return self.deny_rules[0..self.deny_count];
+    }
+};
+
+pub const LocationState = struct {
+    entries: [proxy_types.max_locations]LocationEntry = undefined,
+    count: usize = 0,
+    host_pool: [2048]u8 = undefined, // allow-hardcoded: location host 静态池
+    host_used: usize = 0,
+    match_pool: [8192]u8 = undefined, // allow-hardcoded: location match 静态池
+    match_used: usize = 0,
+    strip_pool: [4096]u8 = undefined, // allow-hardcoded: location strip_prefix 静态池
+    strip_used: usize = 0,
+    op_name_pool: [4096]u8 = undefined, // allow-hardcoded: location 头名静态池
+    op_name_used: usize = 0,
+    op_value_pool: [8192]u8 = undefined, // allow-hardcoded: location 头值静态池
+    op_value_used: usize = 0,
 };
 
 /// 静态重定向规则（[[redirects]]）；from/to 拷贝进静态池，启动后只读。
@@ -240,17 +315,33 @@ pub const TlsCertSnapshot = struct {
     ocsp_len: usize,
 };
 
+/// 可热加载的路由/上游/站点/头规则/鉴权策略快照。
+/// 热加载时在主线程构建新对象并原子发布；旧快照保留在 prev 链上供在途请求继续
+/// 读取（按 generation 查找），进程关停时统一释放。
+pub const RuntimeTables = struct {
+    generation: u64 = 1,
+    prev: ?*RuntimeTables = null,
+    upstreams: UpstreamState = .{},
+    locations: LocationState = .{},
+    redirects: RedirectState = .{},
+    response_headers: HeaderRuleState = .{},
+    rewrites: RewriteState = .{},
+    sites: SiteState = .{},
+    auth: auth_store.AuthState = .{},
+};
+
 pub const ServerContext = struct {
     static_root_buf: [4096]u8 = undefined,
     static_root_len: usize = 0,
     proxy: ProxyState = .{},
     alt_svc: AltSvcState = .{},
     static_cache: StaticCacheState = .{},
-    upstreams: UpstreamState = .{},
-    redirects: RedirectState = .{},
-    response_headers: HeaderRuleState = .{},
-    rewrites: RewriteState = .{},
-    sites: SiteState = .{},
+    /// 已发布的运行时表快照；null 时回退内联 tables_inline（启动前/单测）。
+    tables_pub: std.atomic.Value(?*RuntimeTables) = std.atomic.Value(?*RuntimeTables).init(null),
+    /// 未发布堆快照时的内联表（启动装配与单测直接使用）。
+    tables_inline: RuntimeTables = .{},
+    /// 堆快照分配器（仅主线程热加载发布时设置，关停时释放 prev 链）。
+    snapshot_allocator: ?std.mem.Allocator = null,
     access_log: AccessLogState = .{},
     guard_state: ?*anyopaque = null,
     firewall_state: ?*anyopaque = null,
@@ -332,6 +423,54 @@ pub const ServerContext = struct {
         };
     }
 
+    /// 当前生效的运行时表（原子读取；热路径只读）。
+    pub fn tables(self: *const ServerContext) *const RuntimeTables {
+        return self.tables_pub.load(.acquire) orelse &self.tables_inline;
+    }
+
+    /// 启动期/单测可变入口；若已发布堆快照则返回该快照（热加载构建应使用新对象）。
+    pub fn tablesMut(self: *ServerContext) *RuntimeTables {
+        return self.tables_pub.load(.acquire) orelse &self.tables_inline;
+    }
+
+    /// 按请求捕获的代际查找快照；未找到回退当前快照。
+    pub fn tablesForGen(self: *const ServerContext, gen: u64) *const RuntimeTables {
+        if (gen == 0) return self.tables();
+        var cur = self.tables_pub.load(.acquire);
+        while (cur) |t| {
+            if (t.generation == gen) return t;
+            cur = t.prev;
+        }
+        // 首次热加载前启动期请求捕获的是内联表代际（1）；内联表保留只读。
+        if (gen == self.tables_inline.generation) return &self.tables_inline;
+        return self.tables();
+    }
+
+    /// 当前快照代际。
+    pub fn tablesGeneration(self: *const ServerContext) u64 {
+        return self.tables().generation;
+    }
+
+    /// 原子发布新的运行时表快照（主线程 SIGHUP 调用）。
+    pub fn publishTables(self: *ServerContext, next: *RuntimeTables) void {
+        const old = self.tables_pub.load(.acquire);
+        next.prev = old;
+        next.generation = if (old) |o| o.generation + 1 else self.tables_inline.generation + 1;
+        self.tables_pub.store(next, .release);
+    }
+
+    /// 释放通过 publishTables 发布的全部堆快照（Worker 已停止后调用）。
+    pub fn freePublishedTables(self: *ServerContext) void {
+        const alloc = self.snapshot_allocator orelse return;
+        var cur = self.tables_pub.swap(null, .acq_rel);
+        while (cur) |t| {
+            const prev = t.prev;
+            alloc.destroy(t);
+            cur = prev;
+        }
+        self.snapshot_allocator = null;
+    }
+
     pub fn staticRoot(self: *const ServerContext) []const u8 {
         if (self.static_root_len == 0) return "www";
         return self.static_root_buf[0..self.static_root_len];
@@ -390,6 +529,29 @@ test "server_context: instances isolate static root and proxy route" {
 test "server_context: empty static root falls back to www" {
     const ctx = ServerContext{};
     try std.testing.expectEqualStrings("www", ctx.staticRoot());
+}
+
+test "server_context: published tables keep retired generations readable" {
+    var sc = ServerContext{};
+    sc.snapshot_allocator = std.testing.allocator;
+    const a = try std.testing.allocator.create(RuntimeTables);
+    a.* = .{};
+    a.locations.count = 0;
+    sc.publishTables(a);
+    const gen_a = sc.tablesGeneration();
+    try std.testing.expectEqual(@as(*const RuntimeTables, a), sc.tables());
+
+    const b = try std.testing.allocator.create(RuntimeTables);
+    b.* = .{};
+    sc.publishTables(b);
+    const gen_b = sc.tablesGeneration();
+    try std.testing.expectEqual(gen_a + 1, gen_b);
+    try std.testing.expectEqual(@as(*const RuntimeTables, b), sc.tables());
+    // 在途请求按旧代际仍可读取旧快照。
+    try std.testing.expectEqual(@as(*const RuntimeTables, a), sc.tablesForGen(gen_a));
+    try std.testing.expectEqual(@as(*const RuntimeTables, b), sc.tablesForGen(gen_b));
+    sc.freePublishedTables();
+    try std.testing.expect(sc.tables_pub.load(.acquire) == null);
 }
 
 test "server_context: alt-svc templates are per context" {

@@ -14,6 +14,7 @@ const h3_up = zlcore.quic.zlquic.http3.upstream_client;
 const h3_client = zlcore.quic.zlquic.http3.client;
 const proxy_types = @import("../handler/proxy_types.zig");
 const proxy_mod = @import("../handler/proxy.zig");
+const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 const h2_proxy = @import("h2_proxy.zig");
 const h3_proxy = @import("h3_proxy.zig");
 const worker_bridge = @import("worker_bridge.zig");
@@ -241,8 +242,10 @@ fn parseRequest(allocator: std.mem.Allocator, data: []const u8) !ParsedRequest {
 
 /// 复用同节点空闲会话；无可用会话时在池内创建一条新 QUIC 会话。
 fn acquireSession(self: anytype, family: h3_up.AddrFamily, ip4: u32, ip6: [16]u8, node: *proxy_types.UpstreamNode, ca_opt: ?[]const u8, now_ns: u64) ?*Session {
-    for (self.h3_sessions) |maybe| {
+    const cur_gen = self.server_ctx.tablesGeneration();
+    for (self.h3_sessions, 0..) |maybe, idx| {
         const s = maybe orelse continue;
+        if (self.h3_session_gens[idx] != cur_gen) continue;
         if (s.isClosed()) continue;
         if (s.activeCount() >= max_streams_per_session) continue;
         if (!s.matchesTarget(family, ip4, ip6, node.port, node.host)) continue;
@@ -274,6 +277,7 @@ fn acquireSession(self: anytype, family: h3_up.AddrFamily, ip4: u32, ip6: [16]u8
         return null;
     };
     self.h3_sessions[idx] = s;
+    self.h3_session_gens[idx] = cur_gen;
     self.h3_session_count += 1;
     return s;
 }
@@ -288,6 +292,7 @@ pub fn start(
     owner_id: u64,
     h1_request: []const u8,
     node: *proxy_types.UpstreamNode,
+    location_idx: u16,
 ) bool {
     _ = Net;
     if (self.h3_up_count >= self.h3_up_tasks.len) return false;
@@ -308,7 +313,7 @@ pub fn start(
     const cfg = self.server_ctx.proxy;
     const ca_str = cfg.caFile();
     const ca_opt: ?[]const u8 = if (ca_str.len > 0) ca_str else null;
-    const timeout_ns: u64 = @intCast(@max(proxy_mod.paramsFor(self.server_ctx).connect_timeout_ns, 1));
+    const timeout_ns: u64 = @intCast(@max(proxy_mod.paramsForLocation(self.server_ctx, location_idx).connect_timeout_ns, 1));
     const authority = if (parsed.authority.len > 0) parsed.authority else node.host;
     const is_ws = parsed.ws;
     const now_ns = time_util.monotonicNowNs();
@@ -685,11 +690,29 @@ fn pumpTaskOut(comptime Net: type, self: anytype, task: *Task) bool {
             while (taskPending(task).len > 0 and dctx.tx_len < dctx.tx_buffer.len) {
                 const room = dctx.tx_buffer.len - dctx.tx_len;
                 const n = @min(room, taskPending(task).len);
-                worker_bridge.bridgeForward(Net, dctx, dctx.id, taskPending(task)[0..n]) catch |err| {
-                    std.log.warn("Proxy(H3-up/H1): 写下游响应失败 conn={}: {s}", .{ dctx.id, @errorName(err) });
-                    if (self.conn_map.get(dctx.id) != null) self.closeConnection(dctx.id);
-                    return false;
-                };
+                const chunk = taskPending(task)[0..n];
+                if (dctx.proxy_h1_filter) |ptr| {
+                    const st: *proxy_h1_compress.State = @ptrCast(@alignCast(ptr));
+                    const out = st.feed(chunk) catch {
+                        if (self.conn_map.get(dctx.id) != null) self.closeConnection(dctx.id);
+                        return false;
+                    };
+                    if (out.len > 0) {
+                        @import("../handler/proxy_cache.zig").feedCtx(dctx, out);
+                        worker_bridge.bridgeForward(Net, dctx, dctx.id, out) catch |err| {
+                            std.log.warn("Proxy(H3-up/H1): 写下游响应失败 conn={}: {s}", .{ dctx.id, @errorName(err) });
+                            if (self.conn_map.get(dctx.id) != null) self.closeConnection(dctx.id);
+                            return false;
+                        };
+                    }
+                } else {
+                    @import("../handler/proxy_cache.zig").feedCtx(dctx, chunk);
+                    worker_bridge.bridgeForward(Net, dctx, dctx.id, chunk) catch |err| {
+                        std.log.warn("Proxy(H3-up/H1): 写下游响应失败 conn={}: {s}", .{ dctx.id, @errorName(err) });
+                        if (self.conn_map.get(dctx.id) != null) self.closeConnection(dctx.id);
+                        return false;
+                    };
+                }
                 taskConsume(task, n);
             }
         },
@@ -776,6 +799,17 @@ fn serviceTask(comptime Net: type, self: anytype, i: usize, task: *Task) bool {
             .h1_ctx => {
                 const dctx = self.conn_map.get(task.owner_id);
                 if (dctx) |d| {
+                    if (d.proxy_h1_filter) |ptr| {
+                        const st: *proxy_h1_compress.State = @ptrCast(@alignCast(ptr));
+                        const tail = st.finish();
+                        if (tail.len > 0) {
+                            @import("../handler/proxy_cache.zig").feedCtx(d, tail);
+                            worker_bridge.bridgeForward(Net, d, d.id, tail) catch |err| {
+                                std.log.debug("Proxy(H3-up/H1): 刷出过滤尾字节失败 conn={}: {}", .{ d.id, err });
+                            };
+                        }
+                        d.proxy_h1_filter = null;
+                    }
                     if (d.tx_len != 0) return false;
                     const down_id = d.id;
                     abortTask(self, i, task);
@@ -890,13 +924,16 @@ fn serviceSessions(self: anytype, now_ns: u64) void {
         if (s.pollTicket()) |ticket| {
             storeTicket(self, s.remote_family, s.remote_ip4, s.remote_ip6, s.remote_port, s.server_name, ticket);
         }
+        const stale_gen = self.h3_session_gens[i] != self.server_ctx.tablesGeneration();
         const idle_expired = if (s.activeCount() == 0) blk: {
+            if (stale_gen) break :blk true;
             const since = s.idleSince() orelse break :blk false;
             break :blk now_ns >= since and now_ns - since >= idle_ns;
         } else false;
         if ((s.isClosed() and s.activeCount() == 0) or idle_expired) {
             s.destroy();
             self.h3_sessions[i] = null;
+            self.h3_session_gens[i] = 0;
             if (self.h3_session_count > 0) self.h3_session_count -= 1;
         }
     }

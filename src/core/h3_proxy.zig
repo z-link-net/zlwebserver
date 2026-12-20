@@ -14,6 +14,7 @@ const server_context = @import("server_context.zig");
 const h3_server = @import("zlcore").quic.http3.server;
 const h3_client = @import("zlcore").quic.zlquic.http3.client;
 const worker_proxy_types_mod = @import("worker_proxy_types.zig");
+const header_ops = @import("../handler/header_ops.zig");
 
 /// 待发 H3 线上字节上限：上游读取按此背压，避免大响应整段驻留内存。
 pub const max_pending_out_bytes: usize = 1 << 16;
@@ -94,6 +95,17 @@ pub const Link = struct {
     pending_leader: bool = false,
     /// 建连合并等待者随发起者失败轮换节点：service 下一轮重新发起建连。
     retry_connect: bool = false,
+    /// 命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
+    location_idx: u16 = @import("../pipeline/context.zig").no_location,
+    /// 响应缓存捕获器（*handler/proxy_cache.Capture；非 WS 缓存 location）。
+    cache_fill: ?*@import("../handler/proxy_cache.zig").Capture = null,
+    /// 响应头操作与占位符上下文（由 worker 在 enqueue 时注入）。
+    resp_ops: []const header_ops.Op = &.{},
+    ph_peer: [16]u8 = undefined,
+    ph_peer_len: u8 = 0,
+    ph_host: [256]u8 = undefined,
+    ph_host_len: u16 = 0,
+    ph_scheme_https: bool = false,
     /// 会话流 WS 上行已发送 END_STREAM。
     sess_ws_end_sent: bool = false,
     /// 代理响应压缩（仅成功解析出 200 + Content-Length 且在阈值内时启用）：
@@ -115,6 +127,41 @@ pub fn setCompressionContext(link: *Link, server_ctx_ptr: *anyopaque, accept_enc
     const n = @min(accept_encoding.len, link.accept_encoding_buf.len);
     @memcpy(link.accept_encoding_buf[0..n], accept_encoding[0..n]);
     link.accept_encoding_len = n;
+}
+
+/// 注入 location 响应头操作与占位符上下文。
+pub fn setTransformContext(
+    link: *Link,
+    server_ctx_ptr: *anyopaque,
+    location_idx: u16,
+    host: []const u8,
+    scheme: []const u8,
+    peer_ip4: u32,
+    peer_known: bool,
+) void {
+    const sc: *const server_context.ServerContext = @ptrCast(@alignCast(server_ctx_ptr));
+    link.location_idx = location_idx;
+    link.resp_ops = &.{};
+    const locs = &sc.tables().locations;
+    if (location_idx != @import("../pipeline/context.zig").no_location and @as(usize, location_idx) < locs.count) {
+        link.resp_ops = locs.entries[location_idx].respOps();
+    }
+    var peer_buf: [16]u8 = undefined;
+    const peer = header_ops.formatPeerIp4(&peer_buf, peer_ip4, peer_known);
+    link.ph_peer_len = @intCast(peer.len);
+    @memcpy(link.ph_peer[0..peer.len], peer);
+    const hlen = @min(host.len, link.ph_host.len);
+    @memcpy(link.ph_host[0..hlen], host[0..hlen]);
+    link.ph_host_len = @intCast(hlen);
+    link.ph_scheme_https = std.ascii.eqlIgnoreCase(scheme, "https");
+}
+
+fn placeholderFor(link: *const Link) header_ops.PlaceholderCtx {
+    return .{
+        .peer_ip = link.ph_peer[0..link.ph_peer_len],
+        .host = link.ph_host[0..link.ph_host_len],
+        .scheme = if (link.ph_scheme_https) "https" else "http",
+    };
 }
 
 pub fn create(
@@ -155,6 +202,7 @@ pub fn destroy(link: *Link) void {
     link.ws_up.deinit(allocator);
     link.compress_buf.deinit(allocator);
     if (link.compress_pending.len > 0) allocator.free(link.compress_pending);
+    if (link.cache_fill) |cap| cap.destroy();
     allocator.destroy(link);
 }
 
@@ -364,9 +412,97 @@ const CollectSink = struct {
     link: *Link,
     allocator: std.mem.Allocator,
 
+    fn appendOwnedHeader(link: *Link, name: []const u8, value: []const u8) bool {
+        const nm = link.allocator.alloc(u8, name.len) catch return false;
+        for (name, 0..) |ch, i| nm[i] = std.ascii.toLower(ch);
+        link.owned_strings.append(link.allocator, nm) catch {
+            link.allocator.free(nm);
+            return false;
+        };
+        const val = link.allocator.dupe(u8, value) catch return false;
+        link.owned_strings.append(link.allocator, val) catch {
+            link.allocator.free(val);
+            return false;
+        };
+        link.headers.append(link.allocator, .{ .name = nm, .value = val }) catch {
+            link.allocator.free(val);
+            return false;
+        };
+        return true;
+    }
+
+    fn headTransformed(self: *CollectSink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
+        const link = self.link;
+        link.status = status;
+        var base: std.ArrayListUnmanaged(header_ops.Line) = .empty;
+        defer base.deinit(self.allocator);
+        for (lines) |line| {
+            if (line.name.len == 0 or line.name.len > 256 or line.name[0] == ':') continue;
+            if (isDroppedHeader(line.name)) continue;
+            if (!validFieldValue(line.value)) continue;
+            base.append(self.allocator, .{ .name = line.name, .value = line.value }) catch {
+                failLink(link, 502);
+                return false;
+            };
+        }
+        var transformed = header_ops.buildHeaders(self.allocator, base.items, link.resp_ops, placeholderFor(link), false, false) catch {
+            failLink(link, 502);
+            return false;
+        };
+        defer transformed.deinit();
+        for (transformed.items.items) |ln| {
+            if (!header_ops.isToken(ln.name) or !header_ops.isValidFieldValue(ln.value)) {
+                failLink(link, 502);
+                return false;
+            }
+            if (isDroppedHeader(ln.name)) continue;
+            if (!appendOwnedHeader(link, ln.name, ln.value)) {
+                failLink(link, 502);
+                return false;
+            }
+        }
+        const eff = transformed.items.items;
+        if (has_body and status == 200 and !link.ws and !link.failed and
+            link.server_ctx != null and link.accept_encoding_len > 0)
+        {
+            var cl_val: ?[]const u8 = null;
+            var ct_val: ?[]const u8 = null;
+            var has_te = false;
+            var has_ce = false;
+            for (eff) |ln| {
+                if (std.ascii.eqlIgnoreCase(ln.name, "content-length")) cl_val = ln.value;
+                if (std.ascii.eqlIgnoreCase(ln.name, "content-type")) ct_val = ln.value;
+                if (std.ascii.eqlIgnoreCase(ln.name, "transfer-encoding")) has_te = true;
+                if (std.ascii.eqlIgnoreCase(ln.name, "content-encoding")) has_ce = true;
+            }
+            if (cl_val != null and ct_val != null and !has_te and !has_ce) {
+                const cl = std.fmt.parseUnsigned(usize, cl_val.?, 10) catch null;
+                if (cl) |size| {
+                    const sc: *const server_context.ServerContext = @ptrCast(@alignCast(link.server_ctx.?));
+                    if (runtime_compress.canCompressResponse(sc, link.accept_encoding_buf[0..link.accept_encoding_len], ct_val.?, size, false)) {
+                        link.compress_active = true;
+                        link.head_encoded = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        h3_server.encodeResponse(.{
+            .status = status,
+            .headers = link.headers.items,
+            .body = &.{},
+        }, &link.out, self.allocator) catch {
+            failLink(link, 502);
+            return false;
+        };
+        link.head_encoded = true;
+        return true;
+    }
+
     pub fn head(self: *CollectSink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
         const link = self.link;
         if (link.head_encoded) return true;
+        if (link.resp_ops.len > 0) return self.headTransformed(status, lines, has_body);
         link.status = status;
         for (lines) |line| {
             if (line.name.len == 0 or line.name.len > 256) continue;
@@ -565,6 +701,7 @@ pub fn markWsDownEnd(link: *Link) void {
 pub fn feed(link: *Link, data: []const u8) void {
     if (link.failed or link.ended) return;
     if (data.len > 0) {
+        if (link.cache_fill) |cap| cap.feed(data);
         link.stage.appendSlice(link.allocator, data) catch {
             failLink(link, 502);
             return;

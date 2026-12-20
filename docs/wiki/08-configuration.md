@@ -178,6 +178,10 @@ key_file = "certs/site-b.key"
 
 ### 6.5 `[[routes]]`（运行期动态路由，P3）
 
+> 补充（[[upstreams]] 的 `group` 键）：每张 `[[upstreams]]` 表须先写 `node`，随后可写
+> `group = "name"`（可选，归入 `[[upstream_groups]]` 声明的组；缺省/`"default"` 归入隐式默认组）
+> 与 `weight`；`group`/`weight` 只作用于本表最后一条 `node`。未知组名在 `Config.validate()` 拒绝启动。
+
 不重新编译即可注册“路径 → 静态响应”，匹配由 radix 树完成，支持 `:name` 段参数（参数仅参与匹配，不注入正文）。键：`path`（表头，须 `/` 开头，禁止空段/`.`/`..`，支持 `:name`）、`status`（默认 200，范围 100–599）、`body`（默认空）、`content_type`（默认 `text/plain`）。重复 `path` 会被 `validate()` 拒绝。分发顺序：内置精确路由 → 动态路由 → `[[redirects]]` → 代理 → 静态回退。**重启生效**。
 
 ```toml
@@ -192,18 +196,91 @@ content_type = "application/json"
 body = "{\"created\":true}"
 ```
 
+### 6.6 `[[upstream_groups]]`（上游组，Phase 1）
+
+```toml
+[[upstream_groups]]
+name = "api"            # 锚点键，须先出现；1..32 字节 [A-Za-z0-9_-]；唯一；"default" 为保留名
+lb = "least_conn"       # 可选：round_robin / least_conn / ip_hash；缺省继承 [proxy].lb
+unhealthy_after = 2     # 可选：1..100；缺省继承 [proxy].unhealthy_after
+```
+
+- 组内节点按配置顺序连续存放，拥有独立 LB 游标与健康阈值；健康检查/建连失败按节点所属组阈值标记；
+- 选点/故障转移只在组内轮换，全灭即按现有语义收敛 502/504，**不跨组回退**；
+- 最多 16 个组（含隐式默认组）；显式声明的组允许为空但被 `[[locations]]` 引用时必须非空；
+- 支持 SIGHUP 热加载：重建运行时表快照并原子换代，在途请求按捕获代际继续读旧快照；H2/H3 回源会话池按代际隔离（旧空闲会话自动回收）。
+
+### 6.7 `[[locations]]`（按路径代理路由，Phase 1）
+
+```toml
+[[locations]]
+match = "/api/v1"                    # 锚点键，须先出现；/ 开头、段边界最长前缀、≤256、无尾随 /
+host = "api.example"                 # 可选：站点作用域（忽略大小写/端口）；缺省通配
+upstream_group = "api"               # 必填：引用已存在且非空的组或 "default"
+strip_prefix = ""                    # 可选：把匹配前缀替换为该值（"" 剥离，"/" 等价剥离）
+connect_timeout_ms = 2000            # 可选：[1, 60000]，覆盖 [proxy]
+bridge_idle_timeout_ms = 60000       # 可选：[1, 3600000]，覆盖 [proxy]
+max_buffered_request = 262144        # 可选：[256, 16777216]，覆盖 [proxy]
+forwarded_headers = true             # 可选，默认 false：注入 X-Forwarded-For/-Proto/-Host 与 X-Real-IP
+set_request_header = "Host: up.internal"    # 可重复；set/add/remove_request_header
+remove_request_header = "X-Internal"
+set_response_header = "X-Gateway: zl"       # 可重复；set/add/remove_response_header
+auth = "ops"                         # 可选：引用 [[auth_policies]].name（location 级鉴权）
+allow = "10.0.0.0/8, 2001:db8::/32"  # 可选：CIDR 白名单（可重复键/逗号分隔，最多 16 条）
+deny = "10.1.0.0/16"                 # 可选：CIDR 黑名单（可重复键/逗号分隔，最多 16 条）
+cache_ttl_secs = 60                  # 可选：[0, 86400]，0/缺省=不缓存（GET 200 定长响应）
+```
+
+- 匹配与优先级：仅 `[proxy].enabled=true` 生效；在动态路由/重定向之后、旧式代理前缀之前；先比路径长度（最长优先），同长度带 `host` 的优先于通配；`(host, match)` 重复在校验期拒绝；查询串不参与匹配；
+- 头操作：按配置顺序执行；`set/add` 值支持封闭占位符 `{peer_ip}`/`{host}`/`{scheme}`，头名须为 RFC 9110 token（≤64）、头值 ≤512 且禁止 CR/LF/控制符；请求侧禁止改 `Content-Length`/`Transfer-Encoding`/`Connection`/`Keep-Alive`/`Upgrade`/`TE`/`Trailer`/`Proxy-*`，Host 仅允许 `set`；响应侧禁止改 `Content-Length`/`Transfer-Encoding`/`Content-Encoding`/`Connection`/`Keep-Alive`/`Upgrade`/`Trailer`；
+- 自动转发头先于显式操作执行（显式操作可覆盖/删除）；`peer_known=false`（如 zlstack 后端，或 H3 引擎无法提供地址族的场景）时不伪造对端相关头；posix 后端支持 IPv4 与 IPv6 对端（H1/H2）；
+- 请求侧改写（头操作/`forwarded_headers`/`strip_prefix`/设置 Host）命中时：H1 下游截断为单请求并注入 `Connection: close`（WS Upgrade 例外）；H2/H3 按流独立应用；
+- 响应头操作贯通 H1 响应过滤器、H2/H3 流级代理与 H1 下游 `h3://` 回源；H2/H3 WS 握手响应头暂不应用；
+- 访问控制与鉴权（Phase 2）：`allow`/`deny` 支持 IPv4/IPv6 CIDR 文本（裸地址视为 /32 或 /128），按「deny 命中拒绝 → allow 非空必须命中 → 否则放行」判定；配置 ACL 时未知对端（`peer_known=false`）fail-closed 拒绝；`auth` 绑定 `[[auth_policies]]` 策略，未命中/无效凭据返回 `401 Unauthorized` + `WWW-Authenticate`（不记录、不回显凭据）；统一分发顺序为 防火墙 → location ACL → 令牌桶限流 → 鉴权（H1/H2/H3 一致，H2/H3 以帧内状态码返回，H1 401 文本响应 + close）；
+- 代理缓存（Phase 2）：`cache_ttl_secs > 0` 时启用每 Worker 有界内存 LRU（256 条 / 8 MiB / 单条 ≤512 KiB，无跨核锁）；键含表代际 + location 索引 + 方法 + Host + 路径/查询 + `Accept-Encoding`；仅缓存 GET 200 且带 `Content-Length` 的响应，带 `Set-Cookie`/`Cache-Control: no-store|private|no-cache|max-age=0`/`Transfer-Encoding` 或 `Vary` 含 `Accept-Encoding` 之外字段的响应不缓存；不缓存带 `Authorization` 的请求及绑定鉴权的 location；命中时回写 `Age` 头；H1/H2/H3 下游均接入缓存命中/回源捕获（H2/H3 仅对无响应头操作的 location 捕获原始响应，带响应头操作时 H2/H3 回源不写缓存，但可复用 H1 写入的缓存）；缓存内容在 `resp_ops` 之后存储/命中（H1 经响应过滤器，H2/H3 仅无 resp_ops 时原始响应等价）；
+- 容量：最多 64 条 location、每方向最多 16 条头操作、每 location 最多 16 条 allow / 16 条 deny；违规/未定义组/空组/非法头操作/未知鉴权策略/非法 CIDR/缓存 TTL 超界均在 `Config.validate()` fail-closed；`[[locations]]`/`[[upstream_groups]]`/`[[auth_policies]]` 支持 SIGHUP 热加载（快照换代）。详见 [09_location_routing_design.md](../09_location_routing_design.md)。
+
+### 6.8 `[[auth_policies]]`（鉴权策略，Phase 2）
+
+```toml
+[[auth_policies]]
+name = "ops"              # 锚点键，须先出现；1..32 字节 [A-Za-z0-9_-]，唯一
+type = "bearer"           # basic / bearer / jwt
+realm = "ops"             # 可选，默认 "restricted"；不得含引号/反斜杠/控制字符
+tokens = "tok-a, tok-b"   # bearer：逗号分隔静态令牌列表（常量时间比较）
+
+[[auth_policies]]
+name = "adm"
+type = "basic"
+credentials = "alice:pw, bob:secret"   # basic：逗号分隔 user:pass（比对 base64）
+
+[[auth_policies]]
+name = "jwt"
+type = "jwt"
+secret = "shared-hs256-secret"         # jwt：仅 HS256，拒绝 none/其他 alg
+issuer = "zl"                          # 可选：校验 iss
+audience = "api"                       # 可选：校验 aud（字符串或字符串数组）
+leeway_secs = 5                        # 可选：exp/nbf 时钟偏差容忍（0..86400）
+```
+
+- `type` 缺省按 `basic`，非法值告警后保持默认；basic 凭据必须含 `:` 且用户名非空，bearer 令牌列表非空，jwt 密钥非空；策略数上限 32。
+- JWT 必须包含 `exp`（过期拒绝），可选 `nbf`；签名使用 HMAC-SHA256 常量时间比较；Authorization 方案须为 `Bearer`（大小写不敏感）。
+- 401 响应携带 `WWW-Authenticate: Basic realm="..."`（basic）或 `Bearer realm="..."`（bearer/jwt），正文不包含凭据。
+- 支持 SIGHUP 热加载（随运行时表快照换代）；摘要：鉴权仅支持 Basic/Bearer/HS256 JWT，未实现 OAuth/OIDC 与 forward-auth 外发请求。
+
 ## 7. `[guard]`（令牌桶限流，默认关）
 
 `enabled`(false)、`rate`(0，req/s)、`burst`(0，取 rate)、`per_ip_rate`(0，0=关 per-IP 维度)、`per_ip_burst`(0)、`per_ip_slots`(4096，2 的幂，范围 `[64,4096]`)、`per_ip_probe`(16，范围 `[1,128]`)。算法与接线见 [09-过滤器与安全](09-filters-security.md)。`per_ip_slots` 变更会清空既有 per-IP 桶状态。
 
-## 8. `[firewall]`（L3/L4 黑名单，默认关）
+## 8. `[firewall]`（L3/L4 CIDR 黑白名单，默认关）
 
-`enabled`(false)、`blacklist`（逗号分隔 IPv4 字符串）、`unknown_peer`（`"allow"`，可选 `"reject"`）、`max_entries`（1024，运行时上限 `[1,1024]`）。黑名单只匹配已知 IPv4；`peer_known=false`（包括当前 zlstack 后端及无法表示为 IPv4 的来源）默认放行。设置 `unknown_peer="reject"` 后，这些来源返回 403，可能覆盖 zlstack 后端全部请求及 IPv6 请求；`enabled=false` 时策略不生效。非法策略值会使加载失败。示例：
+`enabled`(false)、`blacklist`（逗号分隔 IPv4/IPv6 CIDR 拒绝名单，如 `"192.0.2.10, 10.0.0.0/8, 2001:db8::/32"`；裸地址视为 /32 或 /128）、`allowlist`（逗号分隔 IPv4/IPv6 CIDR 允许名单，可选）、`unknown_peer`（`"allow"`，可选 `"reject"`）、`max_entries`（1024，两个名单各自运行时上限 `[1,1024]`）。判定：`deny` 命中即拒绝；`allowlist` 非空时仅允许命中项且未知对端（`peer_known=false`）一律拒绝；`allowlist` 为空时未知对端按 `unknown_peer` 处理。posix 后端支持 IPv4 与原生 IPv6 对端身份（H1/H2）；H3 对端地址由 QUIC 引擎透传（当前引擎接口仅提供 IPv4），zlstack 后端仍无对端身份。`enabled=false` 时策略不生效；非法 CIDR 条目告警跳过。示例：
 
 ```toml
 [firewall]
 enabled = true
-blacklist = "192.0.2.10"
+blacklist = "192.0.2.10, 10.1.0.0/16, 2001:db8::/32"
+allowlist = "10.0.0.0/8, 2001:db8:1::/48"
 unknown_peer = "reject"
 ```
 
@@ -274,21 +351,25 @@ allow_unknown_peer = false
 | 项 | 热加载 | 依据 |
 |----|--------|------|
 | `[guard]` 全部（含 `per_ip_slots`/`per_ip_probe`） | ✅ | 主循环重放 `guard.configurePerIpLimits`/`configure`（main_lifecycle.zig `applyHotReload`） |
-| `[firewall]`（含 `unknown_peer`/`max_entries`） | ✅ | 主循环调用 `setMaxEntries`/`configure`，读写同步保护热更新 |
+| `[firewall]`（含 `blacklist`/`allowlist`/`unknown_peer`/`max_entries`） | ✅ | 主循环调用 `setMaxEntries`/`configureRules`，读写同步保护热更新 |
 | `max_body_bytes` | ✅ | main_lifecycle.zig `applyHotReload` |
 | `max_header_bytes` | ✅ | main_lifecycle.zig `applyHotReload` |
 | `static_max_age_secs` / `alt_svc_*` | ✅ | `runtime_tuning.apply` 重写 `ServerContext` 与 Alt-Svc 模板，后续响应生效 |
 | `static_runtime_compress` / `static_runtime_compress_{min,max}_bytes` | ✅ | `runtime_tuning.apply` 写入 `ServerContext`（上限钳制到每线程 256 KiB 输出缓冲），后续静态响应立即生效 |
 | `[tuning]` 的 `h2_max_headers` / `h2_max_header_block_bytes` / `h3_max_*` / `h2_max_streams` | ✅ | 同上；`h2_max_streams` 只影响新连接 SETTINGS |
-| `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、DNS 超时与轮询间隔 | ✅ | `runtime_tuning.apply` 更新 `ProxyParams` 与 DNS 运行参数 |
-| `[proxy].upstream_verify_tls` / `upstream_ca_file` | ❌ | 启动期快照进 `ProxyState`，变更需重启 |
+| `[proxy]` 的 connect/bridge/buffer 超时、`unhealthy_after`、DNS 超时与轮询间隔、`enabled`/`path_prefix`/`lb` | ✅ | `runtime_tuning.apply` 更新 `ProxyParams`/DNS；`applyHotReload` 更新开关与前缀并重建默认组/上游组快照（`lb` 对新建快照生效） |
+| `[proxy].upstream_verify_tls` / `upstream_ca_file` / mTLS 客户端凭据 | ❌ | 启动期快照进 `ProxyState`（信任库/凭据预加载），变更需重启 |
+| `[[upstream_groups]]` / `[[upstreams]]`（节点、组、权重、组级 lb/threshold） | ✅ | `buildRuntimeTables` 重建运行时表快照并原子换代；旧快照保留供在途请求读取；H2/H3 回源会话池按代际过滤并回收旧空闲会话；健康检查读取当前快照 |
+| `[[locations]]`（含 `auth`/`allow`/`deny`/`cache_ttl_secs`/头操作/参数覆盖） | ✅ | 同上（运行时表快照换代；缓存键含代际，新请求不命中旧代际条目） |
+| `[[auth_policies]]` | ✅ | 同上（策略与凭据拷贝进快照静态池） |
+| `[[redirects]]` / `[[headers]]` / `[[rewrites]]` / `[[sites]]` | ✅ | 同上（站点根目录/代理前缀随快照生效；证书轮换仍走既有 TLS 重载路径） |
 | `[quic]` 传输参数 | ❌ 需重启 | Worker 初始化时注入 QUIC 引擎 |
 | `[tuning]` 的 metrics/trim/drain 节拍、`drain_timeout_secs`、`idle_sleep_*` 退避阈值 | ✅ | 维护线程每轮读取原子字段；drain 节拍/超时读取 `ServerContext`；退避阈值经 `worker_wait` 原子热更新 |
 | `[access_log]` | ✅ | `access_log.configureFor` 关闭并重开文件（支持轮转） |
 | `[tls]` 的 `cert_file` / `key_file` / `ocsp_file` | ✅（TCP/TLS 与 HTTP/3） | `applyHotReload` 调用 `TlsEngine.reloadCredentials`（TCP 新握手立即生效，存量连接按引用计数继续用旧凭据），并发布证书代际；各 Worker 在下一轮事件循环重建 QUIC provider（不重建引擎、不丢连接状态） |
 | `[tls].client_auth` / `client_ca_file` | ❌ 需重启 | 启动期快照进 TlsEngine；未纳入 SIGHUP 重放 |
-| `[keepalive]` / `[tls]` 的启停、端口、套件 / workers / 容量 / `path_prefix` / `[[upstreams]]` / `[[redirects]]` / `[[headers]]` / `[[rewrites]]` / `[[sites]]` / `[proxy].lb` | ❌ 需重启 | reload 重放列表未包含；监听/表结构/路由为启动期快照 |
-| `static_root` / `[[upstreams]]` / `path_prefix` / `max_upstreams` | ❌ 需重启 | 表结构与路由在 Worker 装配期快照（V1 决策） |
+| `[keepalive]` / `[tls]` 的启停、端口、套件 / workers / 容量 / `static_root` / `[[routes]]` | ❌ 需重启 | 监听套接字、TLS 引擎启停/套件、Worker 拓扑、静态根目录与动态路由表在启动期装配，未纳入 SIGHUP 重放 |
+| `[[sites]]` 站点证书增删/路径变更（HTTP/3） | ❌ 需重启（内容轮换除外） | TCP/TLS 站点证书随 SIGHUP 重放；HTTP/3 站点证书集合启动期确定，SIGHUP 仅按原路径轮换内容 |
 
 ## 12. 配置有效性审计（消费点实测）
 
@@ -325,7 +406,8 @@ done
 | `[tls]` 的 `enabled` / `port` / `cipher_suite` | main_boot.zig `initTlsEngine`（setup 参数） | ✅ |
 | `[tls]` 的 `cert_file` / `key_file` / `ocsp_file` | `TlsEngine.setup` → `quic_credentials.createWithOcsp`；握手使用 `credentials.cert_entries`/`ocsp_response` | ✅（EC 链 ≤7600B，ML-DSA 叶+CA 链 ≤12000B；`ocsp_file` 可选，DER staple） |
 | `[tls]` 的 `min_version` / `prefer_hardware_offload` | —（键已移除） | ❌ 已移除；旧键按未知键告警 |
-| `[proxy]` 12 键 / `[[upstreams]]` (含 `weight`) | `runtime_tuning.apply` → `ProxyParams`/DNS pacing（含热加载）；`max_upstreams`/`path_prefix`/`[[upstreams]]` 启动快照 | ✅（运行参数热加载；表结构需重启） |
+| `[proxy]` 12 键 / `[[upstreams]]` (含 `weight`) / `[[upstream_groups]]` | `runtime_tuning.apply` → `ProxyParams`/DNS pacing；`applyHotReload` 重建运行时表快照（含 `max_upstreams`/`path_prefix`/组与节点） | ✅（运行参数与路由/上游表热加载；`upstream_verify_tls`/CA/客户端凭据需重启） |
+| `[[locations]]`（含 `auth`/`allow`/`deny`/`cache_ttl_secs`） / `[[auth_policies]]` / `[firewall].allowlist` | `router/route_table.zig` → `ServerContext` 运行时表快照；`filter/preflight.zig` 门禁；`handler/proxy_cache.zig` 缓存 | ✅（含热加载） |
 | `[guard]` / `[firewall]` | main_boot.zig `wireFilters`、main_lifecycle.zig `applyHotReload` | ✅（含热加载） |
 | `[logging] level` | `runtime_tuning.apply` → `core/log_level.set`（`main.zig` filterLog 读取） | ✅（启动 + SIGHUP 热加载；编译期上限 info） |
 | `driver` 键 | config_parse.zig `setDriver` → main_env.zig `resolveDriver` | ✅（配置优先，`ZLWEBSERVER_DRIVER` 仅兜底） |

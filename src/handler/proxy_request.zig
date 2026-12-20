@@ -10,12 +10,53 @@
 const std = @import("std");
 const http_types = @import("../core/http_types.zig");
 const secure_random = @import("zlcore").utils.secure_random;
+const header_ops = @import("header_ops.zig");
+const server_context = @import("../core/server_context.zig");
+const ctx_mod = @import("../pipeline/context.zig");
 
 pub const BuildError = std.mem.Allocator.Error || error{
     InvalidRequestHead,
     MissingAuthority,
     InvalidHeaderField,
+    InvalidPlaceholder,
 };
+
+/// location 请求侧变换参数（strip_prefix + 头操作 + 自动转发头）。
+pub const LocationTransform = struct {
+    match: []const u8 = "",
+    strip_prefix: ?[]const u8 = null,
+    req_ops: []const header_ops.Op = &.{},
+    forwarded_headers: bool = false,
+    /// 入站 Host/:authority（占位符 {host} 与 X-Forwarded-Host 取值）。
+    host: []const u8 = "",
+    scheme: []const u8 = "http",
+    peer_ip: []const u8 = "",
+    peer_known: bool = false,
+};
+
+/// 从 ServerContext 的 location 条目构造请求侧变换参数；未命中返回 null。
+pub fn transformFor(
+    server_ctx: *const server_context.ServerContext,
+    location_idx: u16,
+    host: []const u8,
+    scheme: []const u8,
+    peer_ip: []const u8,
+    peer_known: bool,
+) ?LocationTransform {
+    const s = &server_ctx.tables().locations;
+    if (location_idx == ctx_mod.no_location or @as(usize, location_idx) >= s.count) return null;
+    const loc = &s.entries[location_idx];
+    return .{
+        .match = loc.match,
+        .strip_prefix = loc.strip_prefix,
+        .req_ops = loc.reqOps(),
+        .forwarded_headers = loc.forwarded_headers,
+        .host = host,
+        .scheme = scheme,
+        .peer_ip = peer_ip,
+        .peer_known = peer_known,
+    };
+}
 
 /// 构造上游请求字节；返回值由调用方释放。
 /// 带可用请求 trailers 时改用 chunked 编码（0\r\n 后跟 trailer 字段），
@@ -29,10 +70,49 @@ pub fn buildH1Request(
     body: []const u8,
     trailers: []const http_types.HeaderEntry,
 ) BuildError![]u8 {
+    return buildH1RequestInternal(allocator, method, path, authority, headers, body, trailers, null);
+}
+
+/// 带 location 请求侧变换的 H1 请求构造（H2/H3 下游与 WS/gRPC 共用）。
+pub fn buildH1RequestWithTransform(
+    allocator: std.mem.Allocator,
+    method: []const u8,
+    path: []const u8,
+    authority: []const u8,
+    headers: []const http_types.HeaderEntry,
+    body: []const u8,
+    trailers: []const http_types.HeaderEntry,
+    tf: LocationTransform,
+) BuildError![]u8 {
+    return buildH1RequestInternal(allocator, method, path, authority, headers, body, trailers, tf);
+}
+
+fn buildH1RequestInternal(
+    allocator: std.mem.Allocator,
+    method: []const u8,
+    path: []const u8,
+    authority: []const u8,
+    headers: []const http_types.HeaderEntry,
+    body: []const u8,
+    trailers: []const http_types.HeaderEntry,
+    tf_opt: ?LocationTransform,
+) BuildError![]u8 {
     if (method.len == 0 or !isToken(method)) return error.InvalidRequestHead;
-    if (!isRequestTarget(path)) return error.InvalidRequestHead;
     const host = if (authority.len > 0) authority else (findHeader(headers, "host") orelse return error.MissingAuthority);
     if (!isAuthorityValue(host)) return error.InvalidRequestHead;
+
+    var owned_path: ?[]u8 = null;
+    defer if (owned_path) |p| allocator.free(p);
+    var eff_path = path;
+    if (tf_opt) |tf| {
+        if (tf.strip_prefix) |sp| {
+            if (try header_ops.stripPrefixPath(allocator, path, tf.match, sp)) |np| {
+                owned_path = np;
+                eff_path = np;
+            }
+        }
+    }
+    if (!isRequestTarget(eff_path)) return error.InvalidRequestHead;
 
     var usable_trailers: usize = 0;
     for (trailers) |t| {
@@ -42,15 +122,43 @@ pub fn buildH1Request(
         usable_trailers += 1;
     }
 
+    var transformed: ?header_ops.OwnedLines = null;
+    defer if (transformed) |*t| t.deinit();
+    if (tf_opt) |tf| {
+        var base: std.ArrayListUnmanaged(header_ops.Line) = .empty;
+        defer base.deinit(allocator);
+        try base.append(allocator, .{ .name = "Host", .value = host });
+        for (headers) |h| {
+            if (h.name.len == 0 or h.name[0] == ':') continue;
+            if (isDroppedHeader(h.name)) continue;
+            if (!isToken(h.name) or !isFieldValue(h.value)) return error.InvalidHeaderField;
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) continue;
+            try base.append(allocator, .{ .name = h.name, .value = h.value });
+        }
+        const ph = header_ops.PlaceholderCtx{
+            .peer_ip = tf.peer_ip,
+            .host = if (tf.host.len > 0) tf.host else host,
+            .scheme = tf.scheme,
+        };
+        transformed = try header_ops.buildHeaders(allocator, base.items, tf.req_ops, ph, tf.forwarded_headers, tf.peer_known);
+    }
+
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
-    try appendFmt(&out, allocator, "{s} {s} HTTP/1.1\r\n", .{ method, path });
-    try appendFmt(&out, allocator, "Host: {s}\r\n", .{host});
-    for (headers) |h| {
-        if (h.name.len == 0 or h.name[0] == ':') continue;
-        if (isDroppedHeader(h.name)) continue;
-        if (!isToken(h.name) or !isFieldValue(h.value)) return error.InvalidHeaderField;
-        try appendFmt(&out, allocator, "{s}: {s}\r\n", .{ h.name, h.value });
+    try appendFmt(&out, allocator, "{s} {s} HTTP/1.1\r\n", .{ method, eff_path });
+    if (transformed) |*t| {
+        for (t.items.items) |ln| {
+            if (!isToken(ln.name) or !isFieldValue(ln.value)) return error.InvalidHeaderField;
+            try appendFmt(&out, allocator, "{s}: {s}\r\n", .{ ln.name, ln.value });
+        }
+    } else {
+        try appendFmt(&out, allocator, "Host: {s}\r\n", .{host});
+        for (headers) |h| {
+            if (h.name.len == 0 or h.name[0] == ':') continue;
+            if (isDroppedHeader(h.name)) continue;
+            if (!isToken(h.name) or !isFieldValue(h.value)) return error.InvalidHeaderField;
+            try appendFmt(&out, allocator, "{s}: {s}\r\n", .{ h.name, h.value });
+        }
     }
     if (usable_trailers == 0) {
         try appendFmt(&out, allocator, "Connection: close\r\nContent-Length: {d}\r\n\r\n", .{body.len});
@@ -111,21 +219,83 @@ pub fn buildWsUpgradeRequest(
     authority: []const u8,
     headers: []const http_types.HeaderEntry,
 ) BuildError![]u8 {
-    if (!isRequestTarget(path)) return error.InvalidRequestHead;
+    return buildWsUpgradeRequestInternal(allocator, path, authority, headers, null);
+}
+
+/// 带 location 请求侧变换的 WebSocket 升级请求构造。
+pub fn buildWsUpgradeRequestWithTransform(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    authority: []const u8,
+    headers: []const http_types.HeaderEntry,
+    tf: LocationTransform,
+) BuildError![]u8 {
+    return buildWsUpgradeRequestInternal(allocator, path, authority, headers, tf);
+}
+
+fn buildWsUpgradeRequestInternal(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    authority: []const u8,
+    headers: []const http_types.HeaderEntry,
+    tf_opt: ?LocationTransform,
+) BuildError![]u8 {
     const host = if (authority.len > 0) authority else (findHeader(headers, "host") orelse return error.MissingAuthority);
     if (!isAuthorityValue(host)) return error.InvalidRequestHead;
 
+    var owned_path: ?[]u8 = null;
+    defer if (owned_path) |p| allocator.free(p);
+    var eff_path = path;
+    if (tf_opt) |tf| {
+        if (tf.strip_prefix) |sp| {
+            if (try header_ops.stripPrefixPath(allocator, path, tf.match, sp)) |np| {
+                owned_path = np;
+                eff_path = np;
+            }
+        }
+    }
+    if (!isRequestTarget(eff_path)) return error.InvalidRequestHead;
+
+    var transformed: ?header_ops.OwnedLines = null;
+    defer if (transformed) |*t| t.deinit();
+    if (tf_opt) |tf| {
+        var base: std.ArrayListUnmanaged(header_ops.Line) = .empty;
+        defer base.deinit(allocator);
+        try base.append(allocator, .{ .name = "Host", .value = host });
+        for (headers) |h| {
+            if (h.name.len == 0 or h.name[0] == ':') continue;
+            if (isDroppedWsHeader(h.name)) continue;
+            if (!isToken(h.name) or !isFieldValue(h.value)) return error.InvalidHeaderField;
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) continue;
+            try base.append(allocator, .{ .name = h.name, .value = h.value });
+        }
+        const ph = header_ops.PlaceholderCtx{
+            .peer_ip = tf.peer_ip,
+            .host = if (tf.host.len > 0) tf.host else host,
+            .scheme = tf.scheme,
+        };
+        transformed = try header_ops.buildHeaders(allocator, base.items, tf.req_ops, ph, tf.forwarded_headers, tf.peer_known);
+    }
+
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
-    try appendFmt(&out, allocator, "GET {s} HTTP/1.1\r\n", .{path});
-    try appendFmt(&out, allocator, "Host: {s}\r\n", .{host});
+    try appendFmt(&out, allocator, "GET {s} HTTP/1.1\r\n", .{eff_path});
     var version_seen = false;
-    for (headers) |h| {
-        if (h.name.len == 0 or h.name[0] == ':') continue;
-        if (isDroppedWsHeader(h.name)) continue;
-        if (!isToken(h.name) or !isFieldValue(h.value)) return error.InvalidHeaderField;
-        if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-version")) version_seen = true;
-        try appendFmt(&out, allocator, "{s}: {s}\r\n", .{ h.name, h.value });
+    if (transformed) |*t| {
+        for (t.items.items) |ln| {
+            if (!isToken(ln.name) or !isFieldValue(ln.value)) return error.InvalidHeaderField;
+            if (std.ascii.eqlIgnoreCase(ln.name, "sec-websocket-version")) version_seen = true;
+            try appendFmt(&out, allocator, "{s}: {s}\r\n", .{ ln.name, ln.value });
+        }
+    } else {
+        try appendFmt(&out, allocator, "Host: {s}\r\n", .{host});
+        for (headers) |h| {
+            if (h.name.len == 0 or h.name[0] == ':') continue;
+            if (isDroppedWsHeader(h.name)) continue;
+            if (!isToken(h.name) or !isFieldValue(h.value)) return error.InvalidHeaderField;
+            if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-version")) version_seen = true;
+            try appendFmt(&out, allocator, "{s}: {s}\r\n", .{ h.name, h.value });
+        }
     }
     if (!version_seen) try appendFmt(&out, allocator, "Sec-WebSocket-Version: 13\r\n", .{});
     var raw: [16]u8 = undefined;
@@ -317,4 +487,73 @@ test "proxy_request: websocket upgrade request rebuilds H1 handshake headers" {
     defer testing.allocator.free(out2);
     try testing.expect(std.mem.indexOf(u8, out2, "Sec-WebSocket-Version: 13\r\n") != null);
     try testing.expectError(error.MissingAuthority, buildWsUpgradeRequest(testing.allocator, "/", "", &.{}));
+}
+
+test "proxy_request: transform strips prefix and applies headers and forwarded" {
+    const testing = std.testing;
+    const headers = [_]http_types.HeaderEntry{
+        .{ .name = "accept", .value = "application/json" },
+        .{ .name = "x-remove", .value = "bye" },
+        .{ .name = "host", .value = "in.test" },
+    };
+    const ops = [_]header_ops.Op{
+        .{ .kind = .set, .name = "Host", .value = "up.internal" },
+        .{ .kind = .remove, .name = "X-Remove" },
+        .{ .kind = .add, .name = "X-Scheme", .value = "{scheme}" },
+    };
+    const tf = LocationTransform{
+        .match = "/api/v1",
+        .strip_prefix = "/v2",
+        .req_ops = &ops,
+        .forwarded_headers = true,
+        .host = "in.test",
+        .scheme = "https",
+        .peer_ip = "10.0.0.5",
+        .peer_known = true,
+    };
+    const out = try buildH1RequestWithTransform(
+        testing.allocator,
+        "POST",
+        "/api/v1/users?x=1",
+        "in.test",
+        &headers,
+        "abc",
+        &.{},
+        tf,
+    );
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "POST /v2/users?x=1 HTTP/1.1\r\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "Host: up.internal\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "X-Remove") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "X-Scheme: https\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "X-Forwarded-For: 10.0.0.5\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "X-Forwarded-Proto: https\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "X-Forwarded-Host: in.test\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, out, "Content-Length: 3\r\n\r\nabc"));
+}
+
+test "proxy_request: ws transform preserves upgrade handshake headers" {
+    const testing = std.testing;
+    const headers = [_]http_types.HeaderEntry{
+        .{ .name = "sec-websocket-version", .value = "13" },
+        .{ .name = "sec-websocket-protocol", .value = "chat" },
+    };
+    const ops = [_]header_ops.Op{
+        .{ .kind = .add, .name = "X-Edge", .value = "zl" },
+    };
+    const tf = LocationTransform{
+        .match = "/ws",
+        .strip_prefix = "",
+        .req_ops = &ops,
+        .host = "ws.test",
+        .scheme = "http",
+    };
+    const out = try buildWsUpgradeRequestWithTransform(testing.allocator, "/ws/chat?room=1", "ws.test:8080", &headers, tf);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "GET /chat?room=1 HTTP/1.1\r\n"));
+    try testing.expect(std.mem.indexOf(u8, out, "Host: ws.test:8080\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "X-Edge: zl\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "sec-websocket-protocol: chat\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Upgrade: websocket\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "Connection: Upgrade\r\n") != null);
 }

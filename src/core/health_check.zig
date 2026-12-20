@@ -58,7 +58,7 @@ pub fn HealthChecker(comptime Net: type) type {
                     node.markHealthy();
                 } else {
                     // 与数据面同口径：连续 [proxy].unhealthy_after 次失败才置死
-                    node.markUnhealthy(proxy.paramsFor(self.server_ctx).unhealthy_after);
+                    node.markUnhealthy(proxy.unhealthyAfterForNodePtrFor(self.server_ctx, node));
                     if (!node.is_alive.load(.monotonic)) {
                         std.log.warn("[HEALTH] 节点 {s}:{d} 探测失败，已下线", .{ node.host, node.port });
                     }

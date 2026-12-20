@@ -92,10 +92,15 @@ test {
     _ = @import("handler/proxy.zig");
     _ = @import("handler/proxy_test.zig");
     _ = @import("handler/proxy_request.zig");
+    _ = @import("handler/proxy_cache.zig");
     _ = @import("router/radix_router.zig");
     _ = @import("router/router_gen.zig");
     _ = @import("filter/rate_limit.zig");
     _ = @import("filter/firewall.zig");
+    _ = @import("filter/auth.zig");
+    _ = @import("core/ip_acl.zig");
+    _ = @import("core/auth_store.zig");
+    _ = @import("filter/preflight.zig");
     _ = @import("filter/metrics.zig");
     _ = @import("core/config_manager.zig");
     _ = @import("core/runtime_tuning.zig");

@@ -10,7 +10,7 @@ const std = @import("std");
 const server_context = @import("../core/server_context.zig");
 
 pub fn addFor(server_ctx: *server_context.ServerContext, from: []const u8, to: []const u8) bool {
-    const s = &server_ctx.rewrites;
+    const s = &server_ctx.tablesMut().rewrites;
     if (from.len == 0 or from[0] != '/' or from[from.len - 1] == '/') return false;
     if (to.len == 0 or to[0] != '/') return false;
     if (s.count >= server_context.max_rewrites) return false;
@@ -37,7 +37,7 @@ fn segMatch(path: []const u8, from: []const u8) bool {
 
 /// 按最长前缀重写到 `out_buf`（保留查询串）。无命中返回 null（调用方用原路径）。
 pub fn applyFor(server_ctx: *const server_context.ServerContext, path: []const u8, out_buf: []u8) ?[]const u8 {
-    const s = &server_ctx.rewrites;
+    const s = &server_ctx.tables().rewrites;
     if (s.count == 0) return null;
     const q = std.mem.indexOfScalar(u8, path, '?');
     const p = if (q) |i| path[0..i] else path;
@@ -56,7 +56,7 @@ pub fn applyFor(server_ctx: *const server_context.ServerContext, path: []const u
 }
 
 pub fn resetForTestFor(server_ctx: *server_context.ServerContext) void {
-    const s = &server_ctx.rewrites;
+    const s = &server_ctx.tablesMut().rewrites;
     s.count = 0;
     s.from_used = 0;
     s.to_used = 0;

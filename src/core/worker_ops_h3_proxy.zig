@@ -16,6 +16,7 @@ const h3_proxy_hook = @import("h3_proxy_hook.zig");
 const proxy_mod = @import("../handler/proxy.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
 const proxy_request = @import("../handler/proxy_request.zig");
+const header_ops = @import("../handler/header_ops.zig");
 const upstream_tls = @import("upstream_tls.zig");
 const worker_bridge = @import("worker_bridge.zig");
 const worker_proxy_types = @import("worker_proxy_types.zig");
@@ -33,23 +34,57 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
     if (comptime !@hasDecl(Net, "connectAsync")) return false;
     if (intent.conn_cid_len == 0 or intent.conn_cid_len > 20) return false;
     if (self.h3_link_count >= self.h3_links.len) return false;
+    var peer_buf: [16]u8 = undefined;
+    const tf_opt = proxy_request.transformFor(
+        self.server_ctx,
+        intent.location_idx,
+        intent.authority,
+        intent.scheme,
+        header_ops.formatPeerIp4(&peer_buf, intent.peer_ip4, intent.peer_known),
+        intent.peer_known,
+    );
     const req = if (intent.ws)
-        proxy_request.buildWsUpgradeRequest(
-            self.allocator,
-            intent.path,
-            intent.authority,
-            intent.headers,
-        ) catch return false
+        (if (tf_opt) |tf|
+            proxy_request.buildWsUpgradeRequestWithTransform(
+                self.allocator,
+                intent.path,
+                intent.authority,
+                intent.headers,
+                tf,
+            ) catch return false
+        else
+            proxy_request.buildWsUpgradeRequest(
+                self.allocator,
+                intent.path,
+                intent.authority,
+                intent.headers,
+            ) catch return false)
     else
-        proxy_request.buildH1Request(
-            self.allocator,
-            intent.method,
-            intent.path,
-            intent.authority,
-            intent.headers,
-            intent.body,
-            intent.trailers,
-        ) catch return false;
+        (if (tf_opt) |tf|
+            proxy_request.buildH1RequestWithTransform(
+                self.allocator,
+                intent.method,
+                intent.path,
+                intent.authority,
+                intent.headers,
+                intent.body,
+                intent.trailers,
+                tf,
+            ) catch return false
+        else
+            proxy_request.buildH1Request(
+                self.allocator,
+                intent.method,
+                intent.path,
+                intent.authority,
+                intent.headers,
+                intent.body,
+                intent.trailers,
+            ) catch return false);
+    if (req.len > proxy_mod.paramsForLocation(self.server_ctx, intent.location_idx).max_buffered_request) {
+        self.allocator.free(req);
+        return false;
+    }
     const link = h3_proxy.create(
         self.allocator,
         self.next_h3_link_id,
@@ -72,6 +107,43 @@ pub fn enqueueIntent(comptime Net: type, self: anytype, intent: h3_proxy_hook.Pr
         }
     }
     h3_proxy.setCompressionContext(link, @ptrCast(self.server_ctx), accept_enc);
+    h3_proxy.setTransformContext(link, @ptrCast(self.server_ctx), intent.location_idx, intent.authority, intent.scheme, intent.peer_ip4, intent.peer_known);
+    link.location_idx = intent.location_idx;
+    // 缓存 location（无响应头改写）的 GET 流：挂载响应捕获器，随上游字节写入缓存。
+    if (!intent.ws and std.mem.eql(u8, intent.method, "GET")) {
+        var has_range = false;
+        var has_auth = false;
+        for (intent.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "range")) has_range = true;
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) has_auth = true;
+        }
+        const cache_mod = @import("../handler/proxy_cache.zig");
+        if (!has_range and !has_auth) {
+            if (cache_mod.threadCache()) |cache| {
+                const gen = self.server_ctx.tablesGeneration();
+                const ttl = cache_mod.locationTtl(self.server_ctx, gen, intent.location_idx);
+                if (ttl > 0) {
+                    const loc = &self.server_ctx.tablesForGen(gen).locations.entries[intent.location_idx];
+                    if (loc.resp_op_count == 0) {
+                        if (cache_mod.Capture.createForRequest(
+                            self.allocator,
+                            cache,
+                            gen,
+                            intent.location_idx,
+                            intent.method,
+                            intent.authority,
+                            intent.path,
+                            accept_enc,
+                            ttl,
+                        )) |cap| {
+                            link.cache_fill = cap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    link.start_idx = @intCast(proxy_mod.selectStartForLocationFor(self.server_ctx, intent.location_idx, intent.peer_ip4, intent.peer_known));
     self.next_h3_link_id +%= 1;
     self.h3_links[self.h3_link_count] = link;
     self.h3_link_count += 1;
@@ -92,7 +164,7 @@ fn failH3Link(link: *h3_proxy.Link, status: u16) void {
 /// 发起一次 H3 流级外联（节点选择 + 槽位 + 异步 connect + pending 登记）。
 fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) void {
     if (link.closed or link.failed) return;
-    const idx = proxy_mod.selectNodeFor(self.server_ctx, link.tries, link.start_idx) orelse {
+    const idx = proxy_mod.selectNodeForLocationFor(self.server_ctx, link.location_idx, link.tries, link.start_idx) orelse {
         failH3Link(link, 502);
         return;
     };
@@ -102,14 +174,12 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
     };
     if (node.proto == .h3) {
         link.node = @ptrCast(node);
-        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h3_link, @ptrCast(link), 0, link.req, node)) {
+        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h3_link, @ptrCast(link), 0, link.req, node, link.location_idx)) {
             link.h3_up_pending = true;
             return;
         }
         link.tries +%= 1;
-        if (link.tries < proxy_mod.upstreamCountFor(self.server_ctx) and
-            proxy_mod.selectNodeFor(self.server_ctx, link.tries, link.start_idx) != null)
-        {
+        if (proxy_mod.selectNodeForLocationFor(self.server_ctx, link.location_idx, link.tries, link.start_idx) != null) {
             startH3ProxyConnect(Net, self, link);
         } else {
             failH3Link(link, 502);
@@ -146,11 +216,9 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
     link.node = @ptrCast(node);
     Net.connectAsync(&slot.req) catch {
         slot.used = false;
-        node.markUnhealthy(proxy_mod.paramsFor(self.server_ctx).unhealthy_after);
+        proxy_mod.markUpstreamUnhealthyFor(self.server_ctx, idx);
         link.tries +%= 1;
-        if (link.tries < proxy_mod.upstreamCountFor(self.server_ctx) and
-            proxy_mod.selectNodeFor(self.server_ctx, link.tries, link.start_idx) != null)
-        {
+        if (proxy_mod.selectNodeForLocationFor(self.server_ctx, link.location_idx, link.tries, link.start_idx) != null) {
             if (node.h2) ops_proxy_h2.respawnPendingLeaderH3(Net, self, link, link.tries);
             startH3ProxyConnect(Net, self, link);
         } else {
@@ -163,7 +231,7 @@ fn startH3ProxyConnect(comptime Net: type, self: anytype, link: *h3_proxy.Link) 
         .conn_id = link.id,
         .slot = slot_idx,
         .node_idx = @intCast(idx),
-        .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsFor(self.server_ctx).connect_timeout_ns,
+        .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsForLocation(self.server_ctx, link.location_idx).connect_timeout_ns,
         .kind = .h3_stream,
         .h3_link = @ptrCast(link),
         .pending_slot = link.pending_slot,
@@ -217,8 +285,8 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
     if (err_opt == null and up_opt != null) {
         finishH3ProxyBridge(Net, self, up_opt.?, l) catch |err| {
             std.log.warn("Proxy(H3): 建桥失败 id={}: {}", .{ l.id, err });
-            if (proxy_mod.upstreamAtFor(self.server_ctx, e.node_idx)) |node| {
-                node.markUnhealthy(proxy_mod.paramsFor(self.server_ctx).unhealthy_after);
+            if (proxy_mod.upstreamAtFor(self.server_ctx, e.node_idx)) |_| {
+                proxy_mod.markUpstreamUnhealthyFor(self.server_ctx, e.node_idx);
             }
             if (l.pending_slot != worker_proxy_types.h2_session_none) ops_proxy_h2.abandonPendingLeaderH3(Net, self, l);
             ops_proxy_h2.failPendingBySlotForH3(Net, self, e.pending_slot, e.pending_epoch, 502);
@@ -226,13 +294,11 @@ pub fn serviceH3Connect(comptime Net: type, self: anytype, i: usize, e: worker_p
         };
         return true;
     }
-    if (proxy_mod.upstreamAtFor(self.server_ctx, e.node_idx)) |node| {
-        node.markUnhealthy(proxy_mod.paramsFor(self.server_ctx).unhealthy_after);
+    if (proxy_mod.upstreamAtFor(self.server_ctx, e.node_idx)) |_| {
+        proxy_mod.markUpstreamUnhealthyFor(self.server_ctx, e.node_idx);
     }
     l.tries +%= 1;
-    if (l.tries < proxy_mod.upstreamCountFor(self.server_ctx) and
-        proxy_mod.selectNodeFor(self.server_ctx, l.tries, l.start_idx) != null)
-    {
+    if (proxy_mod.selectNodeForLocationFor(self.server_ctx, l.location_idx, l.tries, l.start_idx) != null) {
         if (l.pending_slot != worker_proxy_types.h2_session_none) ops_proxy_h2.respawnPendingLeaderH3(Net, self, l, l.tries);
         startH3ProxyConnect(Net, self, l);
     } else {
@@ -652,7 +718,7 @@ pub fn serviceH3Proxy(comptime Net: type, self: anytype, now: i128) void {
                     link.up_eof = true;
                 }
                 if (link.up_id != 0) {
-                    const idle_limit = proxy_mod.paramsFor(self.server_ctx).bridge_idle_ns;
+                    const idle_limit = proxy_mod.paramsForLocation(self.server_ctx, link.location_idx).bridge_idle_ns;
                     if (!link.failed and now - uctx.last_active >= idle_limit) {
                         failH3Link(link, 504);
                     }
@@ -672,7 +738,7 @@ pub fn serviceH3Proxy(comptime Net: type, self: anytype, now: i128) void {
             link.pending_slot == worker_proxy_types.h2_session_none and
             !link.failed and !link.ended and !link.h3_up_pending)
         {
-            const limit = proxy_mod.paramsFor(self.server_ctx).connect_timeout_ns;
+            const limit = proxy_mod.paramsForLocation(self.server_ctx, link.location_idx).connect_timeout_ns;
             if (now - link.created_ns > limit * 2) failH3Link(link, 502);
         }
         // 排空背压 stage 后继续推进解析器；EOF 挂起在 stage 排空后收尾。

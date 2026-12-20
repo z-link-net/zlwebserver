@@ -20,6 +20,9 @@ const types = @import("proxy_types.zig");
 const dns = @import("proxy_dns.zig");
 const sites_mod = @import("sites.zig");
 const upstreams = @import("proxy_upstreams.zig");
+const header_ops = @import("header_ops.zig");
+const route_table = @import("../router/route_table.zig");
+const proxy_h1_compress = @import("proxy_h1_compress.zig");
 const server_context = @import("../core/server_context.zig");
 
 // ============================================================================
@@ -62,6 +65,20 @@ pub const selectNodeFor = upstreams.selectNodeFor;
 pub const selectStartFor = upstreams.selectStartFor;
 pub const selectStart = upstreams.selectStart;
 pub const beginProxy = upstreams.beginProxy;
+pub const addGroupFor = upstreams.addGroupFor;
+pub const addUpstreamInGroupFor = upstreams.addUpstreamInGroupFor;
+pub const groupCountFor = upstreams.groupCountFor;
+pub const groupAtFor = upstreams.groupAtFor;
+pub const groupIndexByNameFor = upstreams.groupIndexByNameFor;
+pub const defaultGroupIndexFor = upstreams.defaultGroupIndexFor;
+pub const groupIndexForLocationFor = upstreams.groupIndexForLocationFor;
+pub const selectStartForGroup = upstreams.selectStartForGroup;
+pub const selectNodeInGroupFor = upstreams.selectNodeInGroupFor;
+pub const selectStartForLocationFor = upstreams.selectStartForLocationFor;
+pub const selectNodeForLocationFor = upstreams.selectNodeForLocationFor;
+pub const unhealthyAfterForNodeFor = upstreams.unhealthyAfterForNodeFor;
+pub const unhealthyAfterForNodePtrFor = upstreams.unhealthyAfterForNodePtrFor;
+pub const markUpstreamUnhealthyFor = upstreams.markUpstreamUnhealthyFor;
 
 fn state() *server_context.ProxyState {
     return &server_context.global.proxy;
@@ -80,6 +97,29 @@ pub fn paramsFor(server_ctx: *server_context.ServerContext) ProxyParams {
 }
 pub fn params() ProxyParams {
     return paramsFor(&server_context.global);
+}
+
+/// location 生效参数：命中 [[locations]] 时覆盖连接/空闲超时与请求缓冲上限。
+pub fn paramsForLocation(server_ctx: *server_context.ServerContext, location_idx: u16) ProxyParams {
+    return paramsForLocationGen(server_ctx, 0, location_idx);
+}
+
+/// 按请求代际取 location 生效参数。
+pub fn paramsForLocationGen(server_ctx: *server_context.ServerContext, table_gen: u64, location_idx: u16) ProxyParams {
+    var p = server_ctx.proxy.params;
+    const locs = &server_ctx.tablesForGen(table_gen).locations;
+    if (location_idx != ctx_mod.no_location and @as(usize, location_idx) < locs.count) {
+        const loc = &locs.entries[location_idx];
+        p.connect_timeout_ns = loc.connect_timeout_ns;
+        p.bridge_idle_ns = loc.bridge_idle_ns;
+        p.max_buffered_request = loc.max_buffered_request;
+    }
+    return p;
+}
+
+/// 请求上下文生效参数（H1 下游链路使用，按请求捕获代际读取）。
+pub fn paramsForCtx(ctx: *const ctx_mod.RequestContext) ProxyParams {
+    return paramsForLocationGen(ctx.server_ctx, ctx.table_gen, ctx.location_idx);
 }
 
 /// P3 路由挂载配置（docs/08 §4）：enabled 与前缀在启动时从 config 快照进静态区，
@@ -141,12 +181,97 @@ pub fn resetProxyConfigForTest() void {
 pub fn captureRequestIfProxied(ctx: *ctx_mod.RequestContext) !void {
     const s = &ctx.server_ctx.proxy;
     if (!s.enabled) return;
-    // 与 router_gen 的代理判定保持一致：站点级前缀或全局前缀命中。
-    if (!sites_mod.proxyMatchFor(ctx.server_ctx, ctx.host, ctx.path) and !routeMatchFor(ctx.server_ctx, ctx.path)) return;
+    // 统一路由判定：location 最长前缀优先，未命中回退旧式站点/全局前缀。
+    const resolved = route_table.resolveProxyFor(ctx.server_ctx, ctx.host, ctx.path) orelse return;
+    ctx.location_idx = resolved;
+    // 零拷贝分离前提取鉴权与升级头（arena 持有），供后续统一门禁/缓存判定使用。
+    const raw_request = ctx.requestBytes();
+    if (header_ops.rawHeaderValue(raw_request, "authorization")) |auth_val| {
+        ctx.auth_present = true;
+        ctx.auth_header = try ctx.arena.allocator().dupe(u8, auth_val);
+    }
+    ctx.upgrade_present = header_ops.rawHeaderValue(raw_request, "upgrade") != null;
+    const auth_store = @import("../core/auth_store.zig");
+    if (route_table.locationAtFor(ctx.server_ctx, resolved)) |loc| {
+        // 带鉴权的 location 不参与代理缓存，避免跨用户内容泄漏。
+        if (loc.auth_policy == auth_store.no_policy) ctx.cache_ttl_secs = loc.cache_ttl_secs;
+    }
+    const sanitized = try sanitizeProxyRequest(ctx);
+    if (route_table.hasRequestTransformsFor(ctx.server_ctx, resolved)) {
+        ctx.proxy_buf = try transformH1ProxyRequest(ctx, sanitized, resolved);
+        return;
+    }
     // 转发"当前已收到的全部字节"（含管线化尾包）：detach 后 rx_buffer 残留不会再
     // 被本连接处理，故不存在重复发送；而截断到 req_len 会把已缓冲的后续请求丢弃，
     // 导致客户端在该连接上挂起。上游按序处理，HTTP/1.1 天然支持。
-    ctx.proxy_buf = try sanitizeProxyRequest(ctx);
+    ctx.proxy_buf = sanitized;
+}
+
+/// 判断 H1 原始请求是否为 WebSocket Upgrade（保留 Connection/Upgrade 握手语义）。
+fn isWebSocketUpgradeH1(first_line: []const u8, raw: []const u8) bool {
+    _ = first_line;
+    const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse raw.len;
+    var lines = std.mem.splitSequence(u8, raw[0..head_end], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "upgrade")) continue;
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        return std.ascii.eqlIgnoreCase(value, "websocket");
+    }
+    return false;
+}
+
+/// 按 location 请求侧规则改写 H1 原始请求：
+/// - 仅保留本次请求字节（丢弃管线化尾包），并强制 `Connection: close`（上游响应后
+///   级联关闭下游，避免后续 keep-alive/pipelined 请求绕过改写）；
+/// - `strip_prefix` 改写请求目标；`forwarded_headers` 自动注入转发头；
+/// - 配置的请求头操作按出现顺序执行。
+fn transformH1ProxyRequest(ctx: *ctx_mod.RequestContext, sanitized: []const u8, location_idx: u16) ![]const u8 {
+    const loc = route_table.locationAtGenFor(ctx.server_ctx, ctx.table_gen, location_idx) orelse return sanitized;
+    const allocator = ctx.arena.allocator();
+    const raw = if (ctx.req_len > 0 and ctx.req_len <= sanitized.len) sanitized[0..ctx.req_len] else sanitized;
+
+    const first_eol = std.mem.indexOf(u8, raw, "\r\n") orelse raw.len;
+    const first_line = raw[0..first_eol];
+    var new_first_line: ?[]const u8 = null;
+    if (loc.strip_prefix) |sp| {
+        const sp1 = std.mem.indexOfScalar(u8, first_line, ' ') orelse return error.InvalidRequestHead;
+        const target_start = sp1 + 1;
+        const sp2 = std.mem.indexOfScalarPos(u8, first_line, target_start, ' ') orelse return error.InvalidRequestHead;
+        const target = first_line[target_start..sp2];
+        if (try header_ops.stripPrefixPath(allocator, target, loc.match, sp)) |new_target| {
+            new_first_line = try std.fmt.allocPrint(allocator, "{s} {s} {s}", .{
+                first_line[0..sp1], new_target, first_line[sp2 + 1 ..],
+            });
+        }
+    }
+
+    var ops_buf: [header_ops.max_ops_per_direction + 1]header_ops.Op = undefined;
+    const loc_ops = loc.reqOps();
+    for (loc_ops, 0..) |op, i| ops_buf[i] = op;
+    var op_count = loc_ops.len;
+    if (!isWebSocketUpgradeH1(first_line, raw)) {
+        ops_buf[op_count] = .{ .kind = .set, .name = "Connection", .value = "close" };
+        op_count += 1;
+    }
+
+    var peer_buf: [64]u8 = undefined;
+    const ph = header_ops.PlaceholderCtx{
+        .peer_ip = ctx.formatPeer(&peer_buf),
+        .host = ctx.host,
+        .scheme = if (ctx.is_tls) "https" else "http",
+    };
+    return try header_ops.rewriteRawH1Head(
+        allocator,
+        raw,
+        new_first_line,
+        ops_buf[0..op_count],
+        ph,
+        loc.forwarded_headers,
+        ctx.peer_known,
+    );
 }
 
 const max_conn_tokens = 8;
@@ -247,6 +372,38 @@ fn sanitizeProxyRequest(ctx: *ctx_mod.RequestContext) ![]const u8 {
     @memcpy(out[w..][0..rest.len], rest);
     w += rest.len;
     return out[0..w];
+}
+
+/// 构造 H1 下游响应过滤器（响应头操作 + 可选压缩）；无需处理时返回 null。
+pub fn createH1ResponseFilterFor(
+    ctx: *ctx_mod.RequestContext,
+    accept_encoding: []const u8,
+    has_range: bool,
+    is_head: bool,
+) ?*proxy_h1_compress.State {
+    const sc = ctx.server_ctx;
+    const loc = route_table.locationAtGenFor(sc, ctx.table_gen, ctx.location_idx);
+    const need_ops = if (loc) |l| l.resp_op_count > 0 else false;
+    if (!need_ops and accept_encoding.len == 0) return null;
+    const allocator = ctx.arena.allocator();
+    if (need_ops) {
+        var peer_buf: [64]u8 = undefined;
+        const ph = header_ops.PlaceholderCtx{
+            .peer_ip = ctx.formatPeer(&peer_buf),
+            .host = ctx.host,
+            .scheme = if (ctx.is_tls) "https" else "http",
+        };
+        return proxy_h1_compress.createWithTransform(
+            allocator,
+            sc,
+            accept_encoding,
+            has_range,
+            is_head,
+            loc.?.respOps(),
+            ph,
+        );
+    }
+    return proxy_h1_compress.create(allocator, sc, accept_encoding, has_range, is_head);
 }
 
 /// 构建 502 Bad Gateway 响应并写入 ctx.tx_buffer。

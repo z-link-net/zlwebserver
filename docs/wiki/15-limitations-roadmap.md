@@ -7,6 +7,8 @@
 
 ## 0. 本轮进展（P0/P1/P2/P4）
 
+- **Phase 2 鉴权 / ACL / 代理缓存 / 热加载**：`[[locations]]` 新增 `auth`（绑定 `[[auth_policies]]`：Basic/Bearer/HS256 JWT）、`allow`/`deny`（IPv4/IPv6 CIDR，未知对端 fail-closed）与 `cache_ttl_secs`（每 Worker 有界 LRU，键含代际/location/方法/Host/路径查询/Accept-Encoding，仅 GET 200 定长响应，跳过 Set-Cookie 与禁缓存指令，命中回写 Age）；`[firewall]` 支持 IPv4/IPv6 CIDR `blacklist` + `allowlist`；posix 对端身份扩展原生 IPv6（H1/H2），H1/H2/H3 统一分发顺序为防火墙 → location ACL → 限流 → 鉴权；SIGHUP 重建 `[[auth_policies]]`/`[[upstream_groups]]`/`[[upstreams]]`/`[[locations]]`/`[[redirects]]`/`[[headers]]`/`[[rewrites]]`/`[[sites]]` 运行时表快照并原子换代（旧快照保留供在途请求按代际读取，H2/H3 会话池按代际回收旧空闲会话）；端到端脚本 `scripts/phase2_features_check.sh` 27/27 通过（JWT/Bearer/Basic、IPv4/IPv6 ACL、H1+H2C 鉴权/缓存、SIGHUP 热加载响应头/鉴权策略/location ACL/路由与上游节点）；`scripts/phase2_h3_check.sh` 11/11 通过（aioquic HTTP/3 下游：Bearer/JWT、location ACL、缓存捕获/命中、Set-Cookie 不缓存）；zlquic native 引擎补充 H3 请求对端 IPv4 回填（ACL/转发头在 native 引擎下生效）。限制：未实现 OAuth/OIDC 与 forward-auth；缓存仅针对 GET 200 定长响应且无响应头操作的 H2/H3 location 才捕获原始响应；H3 引擎 Request 接口仅提供 IPv4 对端（原生 IPv6 H3 对端仍未知）；带鉴权 location 不缓存。
+- **Phase 1 路由与上游组模型**：新增 `[[upstream_groups]]`（组内独立 LB/健康阈值、故障转移不跨组）与 `[[locations]]`（Host + 路径段边界最长前缀 → 上游组）；支持位置级 `strip_prefix`、`connect_timeout_ms`/`bridge_idle_timeout_ms`/`max_buffered_request` 覆盖、`forwarded_headers`（`X-Forwarded-For` 追加 / `X-Real-IP` / `X-Forwarded-Proto` / `X-Forwarded-Host`）与请求/响应头 `set`/`add`/`remove`（封闭占位符、禁止改定界/逐跳头）；H1/H2/H3 与 WS/gRPC 共享统一解析器与头操作语义，响应头操作贯通 H1 响应过滤器、H2/H3 流级代理与 `h3://` 回源 H1 路径；旧配置（无 groups/locations）行为不变。设计见 [docs/09_location_routing_design.md](../09_location_routing_design.md)。附带修复 posix 后端 IPv6 双栈监听下 IPv4 对端身份识别（`::ffff:a.b.c.d` → IPv4），使防火墙/限流与转发头在 posix 后端生效。
 - **P0 静态协议**：条件请求 `304`、单段 `Range` `206/416`、`Date`/`Server`/`Vary`/`ETag`/`Last-Modified`/`Accept-Ranges`、静态 `405` 与 `OPTIONS`/`OPTIONS *` 的 `Allow`；H1/H2/H3 语义一致（H2 经 `emitResponseHeadersEx` HPACK 字面量编码发送响应头）。
 - **P1**：负载均衡 `[proxy].lb`（round_robin 加权 / least_conn / ip_hash）+ `[[upstreams]].weight`；静态预压缩 sidecar 协商（`Accept-Encoding`/`Content-Encoding`/`Vary`）；指令化 `[[redirects]]`/`[[headers]]`/`[[rewrites]]`。
 - **P2**：访问日志轮转（`max_size_bytes`/`keep_files`/`max_age_secs`）；`/metrics` Prometheus 文本（主 H1 监听 + allowlist，默认关闭）；`[logging].level` 运行期过滤（SIGHUP 热加载，编译期上限 info）；`[[sites]]` 按 Host 选静态根目录、站点级代理前缀与站点证书（TCP/TLS 与 HTTP/3 均按 SNI 选择）。
@@ -97,7 +99,7 @@
 
 ### 4.2 后端与数据面
 
-- **zlstack 后端对端 IP 不可得**（`peer_known=false`）：firewall 默认放行；显式配置 `[firewall] enabled=true, unknown_peer="reject"` 时会拒绝未知来源，可能覆盖全部 zlstack 请求。无法表示为 IPv4 的来源（如 IPv6）同样按此策略处理；黑名单仍只支持已知 IPv4。per-IP 限流对未知来源仍不生效。安全相关验证必须在 posix 后端主测（[11](11-testing-validation.md) §4）。
+- **zlstack 后端对端 IP 不可得**（`peer_known=false`）：firewall 默认放行；显式配置 `[firewall] enabled=true, unknown_peer="reject"` 或配置非空 `allowlist`/location ACL 时会拒绝未知来源，可能覆盖全部 zlstack 请求。posix 后端已支持 IPv4 与原生 IPv6 对端（地址族见 `PeerAddr`）；H3 对端由 QUIC 引擎回填 IPv4（native 与 hybrid 均已支持），H3 对端原生 IPv6 在引擎 `Request` 接口补充前仍按未知处理。per-IP 限流仍按 IPv4 键控，未知来源不生效。安全相关验证必须在 posix 后端主测（[11](11-testing-validation.md) §4）。
 - **代理连接占双份资源**：每条桥接连接 2 个 conn ctx + 2 对池缓冲，`max_conns_per_worker` 需按 2 倍核算（[docs/08](../08_proxy_wiring_design.md) §8 风险 1）。
 - **`ConnectRequest` 由 `ctx.arena` 持有**：若下游在 `done` 前关闭，轮询方可能读到悬垂指针；缓解依赖 arena 释放时置 `done=true` + `Cancelled`（同 §8 风险 2）。
 - **zlstack 主动外联依赖 owner worker 路由**：上游响应事件能否回到该 worker 仍需双机验证（同 §8 风险 3）。
@@ -109,7 +111,7 @@
 - **zlstack 构建不能脱离 zlstackd 单独跑**：H3 的 QUIC 传输经 zlcore `QuicTransportProvider`（UDS）建立，无控制面时 Worker 初始化失败退出（见 [17](17-troubleshooting.md) §3、[02](02-build-deploy.md) §5 注）。
 - 指标**格式**以 `[LIFECYCLE_METRICS]` 与 `=== DIAGNOSTIC METRICS ===` 为准（可见性受日志级别限制，见上条）；README 的 `[METRICS] 活跃连接: …` 是早期示意（[10](10-observability-operations.md) §1 注）。
 - Watchdog 必须同时看 `rx/tx` 字节推进，否则桥接流量会被误判停滞（已修复，勿回退）。
-- 热加载覆盖 `guard` / `firewall` / `max_body_bytes` / `max_header_bytes` / `[access_log]` / `[metrics]` / `[logging].level` / `[tuning]` 与 TCP/TLS 证书；监听、端口、套件、路由表、`[[upstreams]]`、`[[sites]]` 等仍须重启（[08](08-configuration.md) §11）。
+- 热加载覆盖 `guard` / `firewall`（含 CIDR 黑白名单）/ `max_body_bytes` / `max_header_bytes` / `[access_log]` / `[metrics]` / `[logging].level` / `[tuning]` / TCP/TLS 证书与站点证书重放，以及 `[[auth_policies]]`/`[[upstream_groups]]`/`[[upstreams]]`/`[[locations]]`/`[[redirects]]`/`[[headers]]`/`[[rewrites]]`/`[[sites]]` 运行时表快照换代；监听端口、TLS 启停/套件、`workers`/容量、`static_root`、`[[routes]]` 动态路由表、`[proxy].upstream_verify_tls`/CA/mTLS 客户端凭据与 HTTP/3 站点证书增删仍须重启（[08](08-configuration.md) §11）。
 
 ### 4.4 验证覆盖
 

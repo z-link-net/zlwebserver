@@ -23,7 +23,133 @@ pub const UpstreamConfig = struct {
     tls: bool = false,
     /// 是否使用 HTTP/2 上游（`h2://` / `h2c://` / `grpc://` / `grpcs://`）。
     h2: bool = false,
+    /// 所属上游组名；空串或 "default" 归入隐式默认组。
+    group: []const u8 = "",
 };
+
+/// 上游组配置（[[upstream_groups]]）：组级 LB 与健康阈值，可空继承 [proxy]。
+pub const UpstreamGroupConfig = struct {
+    name: []const u8 = "",
+    lb: ?proxy_types.LbStrategy = null,
+    unhealthy_after: ?u32 = null,
+};
+
+/// location 级头操作配置（[[locations]] 内重复键展开）。
+pub const HeaderOpConfig = @import("../handler/header_ops.zig").Op;
+
+/// 按路径的代理路由配置（[[locations]]）：段边界最长前缀 → 上游组 + 位置级参数。
+pub const LocationConfig = struct {
+    host: []const u8 = "",
+    match: []const u8 = "",
+    upstream_group: []const u8 = "",
+    /// null 表示未配置（不改路径）；"" 表示剥离匹配前缀；"/v2" 表示替换前缀。
+    strip_prefix: ?[]const u8 = null,
+    connect_timeout_ms: ?u32 = null,
+    bridge_idle_timeout_ms: ?u32 = null,
+    max_buffered_request: ?usize = null,
+    forwarded_headers: bool = false,
+    /// 引用的 [[auth_policies]].name；空串表示不鉴权。
+    auth: []const u8 = "",
+    /// location 级 ACL：允许/拒绝的 IPv4/IPv6 CIDR（可重复键或逗号分隔）。
+    allow: std.ArrayListUnmanaged([]const u8) = .empty,
+    deny: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// 代理缓存 TTL（秒）；null/0 表示禁用缓存。
+    cache_ttl_secs: ?u32 = null,
+    req_ops: std.ArrayListUnmanaged(HeaderOpConfig) = .empty,
+    resp_ops: std.ArrayListUnmanaged(HeaderOpConfig) = .empty,
+};
+
+/// 鉴权策略类型（[[auth_policies]]）。
+pub const AuthPolicyType = enum {
+    basic,
+    bearer,
+    jwt,
+
+    pub fn parse(s: []const u8) ?AuthPolicyType {
+        if (std.ascii.eqlIgnoreCase(s, "basic")) return .basic;
+        if (std.ascii.eqlIgnoreCase(s, "bearer")) return .bearer;
+        if (std.ascii.eqlIgnoreCase(s, "jwt")) return .jwt;
+        return null;
+    }
+};
+
+/// 鉴权策略配置（[[auth_policies]]）：name 锚点 + 类型与凭据/校验参数。
+pub const AuthPolicyConfig = struct {
+    name: []const u8 = "",
+    kind: AuthPolicyType = .basic,
+    realm: []const u8 = "restricted",
+    /// Basic：逗号分隔的 `user:pass` 列表。
+    credentials: []const u8 = "",
+    /// Bearer：逗号分隔静态令牌列表。
+    tokens: []const u8 = "",
+    /// JWT HS256：共享密钥、可选 issuer/audience 与时钟偏差容忍秒数。
+    secret: []const u8 = "",
+    issuer: []const u8 = "",
+    audience: []const u8 = "",
+    leeway_secs: u32 = 0,
+};
+
+/// 策略名合法：1..32 字节字母数字/_/-。
+pub fn validAuthPolicyName(name: []const u8) bool {
+    return validGroupName(name);
+}
+
+/// 单个 location 允许/拒绝 CIDR 规则条数上限（与运行时共用同一常量）。
+pub const max_location_acl: usize = @import("ip_acl.zig").location_acl_capacity;
+
+/// 鉴权 realm 合法：非空 ≤128，不含引号/反斜杠/控制字符（避免响应头注入）。
+pub fn validAuthRealm(realm: []const u8) bool {
+    if (realm.len == 0 or realm.len > 128) return false;
+    for (realm) |ch| {
+        if (ch < 0x20 or ch == 0x7f or ch == '"' or ch == '\\') return false;
+    }
+    return true;
+}
+
+/// 上游组名合法：1..32 字节，字母数字/_/-，保留名 "default" 不可显式声明。
+pub fn validGroupName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32) return false;
+    for (name) |ch| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// location match 合法：以 '/' 开头、≤256、无尾随 '/'（根 "/" 除外）、
+/// 无空段/`.`/`..`/控制字符/查询与片段分隔符。
+pub fn validLocationMatch(path: []const u8) bool {
+    if (path.len == 0 or path.len > 256 or path[0] != '/') return false;
+    if (path.len > 1 and path[path.len - 1] == '/') return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    _ = it.next();
+    var saw_segment = false;
+    while (it.next()) |part| {
+        saw_segment = true;
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |c| {
+            if (c <= 0x20 or c == 0x7f or c == '?' or c == '#' or c == '\\') return false;
+        }
+    }
+    return saw_segment;
+}
+
+/// strip_prefix 合法：空串（剥离）、"/"（等价空替换）或合法路径前缀。
+pub fn validStripPrefix(value: []const u8) bool {
+    if (value.len == 0) return true;
+    if (std.mem.eql(u8, value, "/")) return true;
+    return validLocationMatch(value);
+}
+
+/// location host 合法：空（通配）或 ≤255、无空白/控制字符/路径分隔符。
+pub fn validLocationHost(host: []const u8) bool {
+    if (host.len == 0) return true;
+    if (host.len > 255) return false;
+    for (host) |ch| {
+        if (ch <= 0x20 or ch == 0x7f or ch == '/' or ch == '\\' or ch == '?' or ch == '#' or ch == '@') return false;
+    }
+    return true;
+}
 
 /// 静态重定向规则（[[redirects]]）：前缀匹配后 3xx 重定向到 `to`。
 pub const RedirectConfig = struct {
@@ -348,11 +474,13 @@ pub const GuardConfig = struct {
 /// L3/L4 防火墙配置（[firewall] 段）：默认关闭；未知对端默认放行。
 pub const FirewallConfig = struct {
     enabled: bool = false,
-    /// 逗号分隔 IPv4 黑名单（如 "1.2.3.4, 5.6.7.8"）
+    /// 逗号分隔 IPv4/IPv6 CIDR 黑名单（如 "1.2.3.4, 10.0.0.0/8, 2001:db8::/32"）
     blacklist: []const u8 = "",
+    /// 逗号分隔 IPv4/IPv6 CIDR 白名单；非空时仅允许命中项（未知对端一律拒绝）。
+    allowlist: []const u8 = "",
     /// peer_known=false（包括无 IPv4 身份的后端）时的决策。
     unknown_peer: @import("../filter/firewall.zig").UnknownPeerPolicy = .allow,
-    /// 黑名单条目运行时上限（不得超过编译期容量 1024）
+    /// 每个名单的条目运行时上限（不得超过编译期容量 1024）
     max_entries: usize = 1024, // allow-hardcoded: 防火墙默认值单一事实源
 };
 

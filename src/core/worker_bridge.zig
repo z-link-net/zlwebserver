@@ -21,10 +21,10 @@ pub const bridge_idle_ns_default: i128 = proxy_types.default_bridge_idle_ns;
 /// 已建桥的下游连接取 max(idle, bridge_idle)，避免长连接被常规窗口误杀。
 pub fn effectiveIdleNs(idle_timeout_ns: i128, c: *const ctx_mod.RequestContext) ?i128 {
     if (c.role == .upstream) {
-        if (c.is_dgram) return proxy_mod.paramsFor(c.server_ctx).bridge_idle_ns;
+        if (c.is_dgram) return proxy_mod.paramsForCtx(c).bridge_idle_ns;
         return null;
     }
-    if (c.peer_id != null) return @max(idle_timeout_ns, proxy_mod.paramsFor(c.server_ctx).bridge_idle_ns);
+    if (c.peer_id != null) return @max(idle_timeout_ns, proxy_mod.paramsForCtx(c).bridge_idle_ns);
     return idle_timeout_ns;
 }
 

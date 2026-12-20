@@ -24,6 +24,8 @@ const runtime_compress = @import("../handler/runtime_compress.zig");
 const server_context = @import("server_context.zig");
 const worker_base = @import("worker_base.zig");
 const worker_proxy_types_mod = @import("worker_proxy_types.zig");
+const route_table = @import("../router/route_table.zig");
+const header_ops = @import("../handler/header_ops.zig");
 
 pub const status_bad_gateway: u16 = 502;
 /// WS 握手响应头上限（上游 101/错误页头）。
@@ -103,6 +105,17 @@ pub const Link = struct {
     h3_resp_off: usize = 0,
     /// 代理响应压缩（200 + Content-Length + 可压缩 MIME 时缓冲后在 EOF 压缩写回）。
     server_ctx: ?*anyopaque = null,
+    /// 命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
+    location_idx: u16 = ctx_mod.no_location,
+    /// 响应缓存捕获器（*handler/proxy_cache.Capture；仅缓存 location 的非 WS 流）。
+    cache_fill: ?*@import("../handler/proxy_cache.zig").Capture = null,
+    /// 响应头操作与占位符上下文（由 worker 在创建 Link 后注入）。
+    resp_ops: []const header_ops.Op = &.{},
+    ph_peer: [16]u8 = undefined,
+    ph_peer_len: u8 = 0,
+    ph_host: [256]u8 = undefined,
+    ph_host_len: u16 = 0,
+    ph_scheme_https: bool = false,
     accept_encoding_buf: [64]u8 = undefined,
     accept_encoding_len: usize = 0,
     compress_active: bool = false,
@@ -203,6 +216,7 @@ const Sink = struct {
     pub fn head(self: *Sink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
         const link = self.link;
         if (link.err_status != null) return false; // 已转入错误收尾
+        if (link.resp_ops.len > 0) return self.headTransformed(status, lines, has_body);
         if (!link.hdr_encoded and has_body and status == 200 and !link.ws and
             link.server_ctx != null and link.accept_encoding_len > 0)
         {
@@ -256,6 +270,85 @@ const Sink = struct {
         return true;
     }
 
+    fn headTransformed(self: *Sink, status: u16, lines: []const resp_parse.Line, has_body: bool) bool {
+        const link = self.link;
+        if (link.hdr_encoded) return self.emitHeadOnly(status, has_body);
+        var base: std.ArrayListUnmanaged(header_ops.Line) = .empty;
+        defer base.deinit(link.allocator);
+        for (lines) |line| {
+            if (line.name.len == 0 or line.name.len > 256 or line.name[0] == ':') continue;
+            if (isDroppedResponseHeader(line.name)) continue;
+            if (!isFieldValue(line.value)) continue;
+            base.append(link.allocator, .{ .name = line.name, .value = line.value }) catch {
+                link.err_status = status_bad_gateway;
+                return false;
+            };
+        }
+        var transformed = header_ops.buildHeaders(link.allocator, base.items, link.resp_ops, placeholderFor(link), false, false) catch {
+            link.err_status = status_bad_gateway;
+            return false;
+        };
+        defer transformed.deinit();
+        for (transformed.items.items) |ln| {
+            if (!header_ops.isToken(ln.name) or !header_ops.isValidFieldValue(ln.value)) {
+                link.err_status = status_bad_gateway;
+                return false;
+            }
+        }
+        const eff = transformed.items.items;
+        if (has_body and status == 200 and !link.ws and
+            link.server_ctx != null and link.accept_encoding_len > 0)
+        {
+            const cl_val = findTransformedLine(eff, "content-length");
+            const ct_val = findTransformedLine(eff, "content-type");
+            const has_te = findTransformedLine(eff, "transfer-encoding") != null;
+            const has_ce = findTransformedLine(eff, "content-encoding") != null;
+            if (cl_val != null and ct_val != null and !has_te and !has_ce) {
+                const cl = std.fmt.parseUnsigned(usize, cl_val.?, 10) catch null;
+                if (cl) |size| {
+                    const sc: *const server_context.ServerContext = @ptrCast(@alignCast(link.server_ctx.?));
+                    if (runtime_compress.canCompressResponse(sc, link.accept_encoding_buf[0..link.accept_encoding_len], ct_val.?, size, false)) {
+                        for (eff) |ln| {
+                            const nm = link.allocator.alloc(u8, ln.name.len) catch {
+                                link.err_status = status_bad_gateway;
+                                return false;
+                            };
+                            for (ln.name, 0..) |ch, i| nm[i] = std.ascii.toLower(ch);
+                            const val = link.allocator.dupe(u8, ln.value) catch {
+                                link.allocator.free(nm);
+                                link.err_status = status_bad_gateway;
+                                return false;
+                            };
+                            link.compress_lines.append(link.allocator, .{ .name = nm, .value = val }) catch {
+                                link.allocator.free(nm);
+                                link.allocator.free(val);
+                                link.err_status = status_bad_gateway;
+                                return false;
+                            };
+                        }
+                        link.compress_status = status;
+                        link.compress_active = true;
+                        link.hdr_encoded = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        encodeHeadBlockFromTransformed(link, status, eff);
+        link.hdr_encoded = true;
+        return self.emitHeadOnly(status, has_body);
+    }
+
+    fn emitHeadOnly(self: *Sink, status: u16, has_body: bool) bool {
+        _ = status;
+        const link = self.link;
+        const end_stream = !has_body;
+        if (!h2resp.writeHeadersBlock(self.dctx, self.link.stream_id, link.hdr_block.items, end_stream)) return false;
+        link.hdr_sent = true;
+        link.end_stream_sent = end_stream;
+        return true;
+    }
+
     pub fn body(self: *Sink, data: []const u8) usize {
         if (self.link.compress_active) {
             self.link.compress_buf.appendSlice(self.link.allocator, data) catch {
@@ -291,7 +384,61 @@ const Sink = struct {
     }
 };
 
+fn findHostInH1Request(req: []const u8) []const u8 {
+    const head_end = std.mem.indexOf(u8, req, "\r\n\r\n") orelse req.len;
+    var it = std.mem.splitSequence(u8, req[0..head_end], "\r\n");
+    _ = it.next();
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "host")) continue;
+        return std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return "";
+}
+
+/// 注入 location 响应头操作与占位符上下文（从 H1 请求字节提取 Host）。
+pub fn setTransformContextFromH1(
+    link: *Link,
+    server_ctx_ptr: *anyopaque,
+    location_idx: u16,
+    peer_ip: []const u8,
+    is_https: bool,
+) void {
+    const sc: *const server_context.ServerContext = @ptrCast(@alignCast(server_ctx_ptr));
+    link.location_idx = location_idx;
+    link.resp_ops = &.{};
+    const locs = &sc.tables().locations;
+    if (location_idx != ctx_mod.no_location and @as(usize, location_idx) < locs.count) {
+        const loc = &locs.entries[location_idx];
+        link.resp_ops = loc.respOps();
+    }
+    const n_peer = @min(peer_ip.len, link.ph_peer.len);
+    @memcpy(link.ph_peer[0..n_peer], peer_ip[0..n_peer]);
+    link.ph_peer_len = @intCast(n_peer);
+    const host = findHostInH1Request(link.req);
+    const n = @min(host.len, link.ph_host.len);
+    @memcpy(link.ph_host[0..n], host[0..n]);
+    link.ph_host_len = @intCast(n);
+    link.ph_scheme_https = is_https;
+}
+
+fn placeholderFor(link: *const Link) header_ops.PlaceholderCtx {
+    return .{
+        .peer_ip = link.ph_peer[0..link.ph_peer_len],
+        .host = link.ph_host[0..link.ph_host_len],
+        .scheme = if (link.ph_scheme_https) "https" else "http",
+    };
+}
+
 fn findRespLine(lines: []const resp_parse.Line, name: []const u8) ?[]const u8 {
+    for (lines) |line| {
+        if (std.ascii.eqlIgnoreCase(line.name, name)) return line.value;
+    }
+    return null;
+}
+
+fn findTransformedLine(lines: []const header_ops.Line, name: []const u8) ?[]const u8 {
     for (lines) |line| {
         if (std.ascii.eqlIgnoreCase(line.name, name)) return line.value;
     }
@@ -421,6 +568,24 @@ fn encodeHeadBlock(link: *Link, status: u16, lines: []const resp_parse.Line) voi
     }
 }
 
+fn encodeHeadBlockFromTransformed(link: *Link, status: u16, lines: []const header_ops.Line) void {
+    link.hdr_block.clearRetainingCapacity();
+    var status_buf: [8]u8 = undefined;
+    const status_text = std.fmt.bufPrint(&status_buf, "{d}", .{status}) catch return;
+    hpack_enc.appendFieldList(&link.hdr_block, link.allocator, ":status", status_text) catch {
+        link.hdr_block.clearRetainingCapacity();
+        return;
+    };
+    var lower: [256]u8 = undefined;
+    for (lines) |line| {
+        if (line.name.len == 0 or line.name.len > lower.len or line.name[0] == ':') continue;
+        if (isDroppedResponseHeader(line.name)) continue;
+        if (!isFieldValue(line.value)) continue;
+        for (line.name, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
+        hpack_enc.appendFieldList(&link.hdr_block, link.allocator, lower[0..line.name.len], line.value) catch return;
+    }
+}
+
 /// 尾随头编码：与响应头同一套过滤（去掉伪头/逐跳头/非法值），但无 `:status`。
 fn encodeTrailersBlock(link: *Link, lines: []const resp_parse.Line) void {
     link.trailer_block.clearRetainingCapacity();
@@ -476,6 +641,9 @@ pub fn driveResponseSlice(
     if (link.err_status != null) return .{ .blocked = true };
     var sink = Sink{ .link = link, .dctx = dctx, .s = s };
     const step = try link.parser.advance(data, &sink);
+    if (!link.ws and link.cache_fill != null and step.consumed > 0) {
+        link.cache_fill.?.feed(data[0..step.consumed]);
+    }
     return .{ .consumed = step.consumed, .blocked = step.blocked };
 }
 
@@ -716,11 +884,13 @@ pub fn failStreamDirect(dctx: *ctx_mod.RequestContext, s: *ctx_mod.H2StreamState
 }
 
 /// 下游 H2 请求是否命中代理前缀（与 router_gen 的判定顺序保持一致）。
-pub fn isProxyHit(dctx: *ctx_mod.RequestContext, req: *const http_types.HttpRequest) bool {
-    if (!proxy_mod.isEnabledFor(dctx.server_ctx)) return false;
+pub fn resolveProxyLocation(dctx: *ctx_mod.RequestContext, req: *const http_types.HttpRequest) ?u16 {
     const host = req.host() orelse dctx.host;
-    return sites_mod.proxyMatchFor(dctx.server_ctx, host, req.uri) or
-        proxy_mod.routeMatchFor(dctx.server_ctx, req.uri);
+    return route_table.resolveProxyFor(dctx.server_ctx, host, req.uri);
+}
+
+pub fn isProxyHit(dctx: *ctx_mod.RequestContext, req: *const http_types.HttpRequest) bool {
+    return resolveProxyLocation(dctx, req) != null;
 }
 
 // ============================================================================

@@ -1,12 +1,15 @@
-//! H1 代理透明桥的响应压缩（上游 H1 响应 → 下游 H1 字节）。
+//! H1 代理透明桥的响应过滤（状态行/头改写 + 可选响应压缩）。
 // ============================================================================
-// 仅处理可安全整段缓冲的响应：200 + Content-Length + 无 Transfer-Encoding /
-// Content-Encoding + 可压缩 MIME + 正文 ≤ runtime_compress 单次上限。
-// 其余响应立即回落原始字节透传；HEAD、Range、101/非 200 一律不压缩。
+// - 仅处理可安全整段缓冲的压缩候选：200 + Content-Length + 无 Transfer-Encoding /
+//   Content-Encoding + 可压缩 MIME + 正文 ≤ runtime_compress 单次上限；
+// - 其余响应立即回落原始字节透传；HEAD、Range、101/非 200 一律不压缩；
+// - 命中 location 的响应头操作时，先改写响应头块再决定压缩/透传（流式响应只
+//   缓冲头块，正文边收边转）；无头操作时保持原有行为完全不变。
 // ============================================================================
 const std = @import("std");
 const server_context = @import("../core/server_context.zig");
 const runtime_compress = @import("runtime_compress.zig");
+const header_ops = @import("header_ops.zig");
 
 /// 头部 + 正文的总缓冲上限；超出立即回落透传。
 pub const max_buffered: usize = runtime_compress.scratch_capacity + (1 << 16);
@@ -31,6 +34,19 @@ pub fn create(
     return State.create(allocator, server_ctx, accept_encoding, has_range, is_head);
 }
 
+/// 带响应头操作的构造入口（location 命中禁用压缩时也可只做头改写）。
+pub fn createWithTransform(
+    allocator: std.mem.Allocator,
+    server_ctx: *const server_context.ServerContext,
+    accept_encoding: []const u8,
+    has_range: bool,
+    is_head: bool,
+    resp_ops: []const header_ops.Op,
+    ph: header_ops.PlaceholderCtx,
+) ?*State {
+    return State.createInternal(allocator, server_ctx, accept_encoding, has_range, is_head, resp_ops, ph);
+}
+
 pub const State = struct {
     allocator: std.mem.Allocator,
     server_ctx: *const server_context.ServerContext,
@@ -42,6 +58,10 @@ pub const State = struct {
     head_off: usize = 0,
     passthrough: bool = false,
     done: bool = false,
+    /// 响应头操作（空 = 不做头改写，行为与旧实现一致）。
+    resp_ops: []const header_ops.Op = &.{},
+    ph: header_ops.PlaceholderCtx = .{},
+    rewritten_head: ?[]u8 = null,
 
     pub fn create(
         allocator: std.mem.Allocator,
@@ -50,13 +70,38 @@ pub const State = struct {
         has_range: bool,
         is_head: bool,
     ) ?*State {
+        return State.createInternal(allocator, server_ctx, accept_encoding, has_range, is_head, &.{}, null);
+    }
+
+    fn createInternal(
+        allocator: std.mem.Allocator,
+        server_ctx: *const server_context.ServerContext,
+        accept_encoding: []const u8,
+        has_range: bool,
+        is_head: bool,
+        resp_ops: []const header_ops.Op,
+        ph_opt: ?header_ops.PlaceholderCtx,
+    ) ?*State {
         const st = allocator.create(State) catch return null;
+        const ae = allocator.dupe(u8, accept_encoding) catch {
+            allocator.destroy(st);
+            return null;
+        };
+        var ph = header_ops.PlaceholderCtx{};
+        if (ph_opt) |src| {
+            const peer = if (src.peer_ip.len > 0) (allocator.dupe(u8, src.peer_ip) catch return null) else "";
+            const host = if (src.host.len > 0) (allocator.dupe(u8, src.host) catch return null) else "";
+            const scheme = if (src.scheme.len > 0) (allocator.dupe(u8, src.scheme) catch return null) else "http";
+            ph = .{ .peer_ip = peer, .host = host, .scheme = scheme };
+        }
         st.* = .{
             .allocator = allocator,
             .server_ctx = server_ctx,
-            .accept_encoding = allocator.dupe(u8, accept_encoding) catch return null,
+            .accept_encoding = ae,
             .has_range = has_range,
             .is_head = is_head,
+            .resp_ops = resp_ops,
+            .ph = ph,
         };
         return st;
     }
@@ -80,20 +125,35 @@ pub const State = struct {
             };
             const head_end = self.head_off + head_rel;
             const info = parseHead(self.raw.items[self.head_off..head_end]) orelse return self.fallback();
-            if (info.status >= 100 and info.status < 200) {
-                // 跳过 1xx 临时响应（101 不在可压缩范围，后续正文会回落透传）。
+            if (info.status >= 100 and info.status < 200 and info.status != 101) {
+                // 跳过 1xx 临时响应（101 非临时头，按普通头处理）。
                 self.head_off = head_end + 4;
                 continue;
             }
             const body_off = head_end + 4;
-            if (self.is_head or self.has_range or info.status != 200 or info.has_te or info.has_ce) {
-                return self.fallback();
+            var head_text: []const u8 = self.raw.items[self.head_off..head_end];
+            if (self.resp_ops.len > 0) {
+                if (self.rewritten_head == null) {
+                    self.rewritten_head = header_ops.rewriteHeadLines(
+                        self.allocator,
+                        head_text,
+                        null,
+                        self.resp_ops,
+                        self.ph,
+                        false,
+                        false,
+                    ) catch return self.fallback();
+                }
+                head_text = self.rewritten_head.?;
             }
-            const cl = info.content_length orelse return self.fallback();
-            if (cl == 0 or cl > runtime_compress.scratch_capacity) return self.fallback();
-            const mime = info.content_type orelse return self.fallback();
+            if (self.is_head or self.has_range or info.status != 200 or info.has_te or info.has_ce or info.status == 101) {
+                return self.fallbackWithHead(head_end, body_off, head_text);
+            }
+            const cl = info.content_length orelse return self.fallbackWithHead(head_end, body_off, head_text);
+            if (cl == 0 or cl > runtime_compress.scratch_capacity) return self.fallbackWithHead(head_end, body_off, head_text);
+            const mime = info.content_type orelse return self.fallbackWithHead(head_end, body_off, head_text);
             if (!runtime_compress.canCompressResponse(self.server_ctx, self.accept_encoding, mime, cl, false)) {
-                return self.fallback();
+                return self.fallbackWithHead(head_end, body_off, head_text);
             }
             if (self.raw.items.len < body_off + cl) return &.{};
             const body = self.raw.items[body_off .. body_off + cl];
@@ -103,8 +163,8 @@ pub const State = struct {
                 .mime = mime,
                 .size = cl,
                 .has_range = false,
-            }, body) orelse return self.fallback();
-            try self.buildResponse(self.raw.items[self.head_off..head_end], info, encoded.coding, encoded.data, extra);
+            }, body) orelse return self.fallbackWithHead(head_end, body_off, head_text);
+            try self.buildResponse(head_text, info, encoded.coding, encoded.data, extra);
             self.done = true;
             self.passthrough = true;
             return self.out.items;
@@ -159,9 +219,47 @@ pub const State = struct {
         return self.raw.items;
     }
 
-    /// 上游关闭：未完成压缩候选的字节原样交出，避免静默吞掉响应。
+    /// 头已解析但不可压缩/无需压缩：命中 resp_ops 时先改写头再透传正文。
+    fn fallbackWithHead(self: *State, head_end: usize, body_off: usize, head_text: []const u8) []const u8 {
+        if (self.resp_ops.len == 0) return self.fallback();
+        self.out.clearRetainingCapacity();
+        self.out.appendSlice(self.allocator, self.raw.items[0..self.head_off]) catch return self.fallback();
+        self.out.appendSlice(self.allocator, head_text) catch return self.fallback();
+        self.out.appendSlice(self.allocator, "\r\n\r\n") catch return self.fallback();
+        if (body_off <= self.raw.items.len) {
+            self.out.appendSlice(self.allocator, self.raw.items[body_off..]) catch return self.fallback();
+        }
+        _ = head_end;
+        self.raw.clearRetainingCapacity();
+        self.passthrough = true;
+        return self.out.items;
+    }
+
+    /// 上游关闭：未完成压缩候选的字节原样（或改写头后）交出，避免静默吞掉响应。
     pub fn finish(self: *State) []const u8 {
         if (self.passthrough or self.done or self.raw.items.len == 0) return &.{};
+        if (self.resp_ops.len > 0) {
+            if (std.mem.indexOf(u8, self.raw.items[self.head_off..], "\r\n\r\n")) |rel| {
+                const head_end = self.head_off + rel;
+                if (parseHead(self.raw.items[self.head_off..head_end])) |_| {
+                    const body_off = head_end + 4;
+                    const head_text = if (self.rewritten_head) |rh| rh else blk: {
+                        const rewritten = header_ops.rewriteHeadLines(
+                            self.allocator,
+                            self.raw.items[self.head_off..head_end],
+                            null,
+                            self.resp_ops,
+                            self.ph,
+                            false,
+                            false,
+                        ) catch return self.fallback();
+                        self.rewritten_head = rewritten;
+                        break :blk rewritten;
+                    };
+                    return self.fallbackWithHead(head_end, body_off, head_text);
+                }
+            }
+        }
         self.passthrough = true;
         return self.raw.items;
     }
@@ -261,4 +359,21 @@ test "proxy_h1_compress: finish flushes incomplete response unchanged" {
     const partial = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\nhalf";
     try std.testing.expectEqual(@as(usize, 0), (try st.feed(partial)).len);
     try std.testing.expectEqualStrings(partial, st.finish());
+}
+
+test "proxy_h1_compress: response header ops rewrite streaming response head" {
+    const sc = server_context.ServerContext{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ops = [_]header_ops.Op{
+        .{ .kind = .set, .name = "X-Gateway", .value = "zl" },
+        .{ .kind = .remove, .name = "Server" },
+    };
+    const st = State.createInternal(arena.allocator(), &sc, "", false, false, &ops, null) orelse return error.TestUnexpectedResult;
+    const raw = "HTTP/1.1 200 OK\r\nServer: upstream\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n";
+    const out = (try st.feed(raw))[0..];
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "Server: upstream") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "X-Gateway: zl\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out, "\r\n\r\n4\r\ntest\r\n0\r\n\r\n"));
 }

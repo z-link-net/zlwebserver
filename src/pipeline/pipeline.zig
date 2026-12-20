@@ -485,6 +485,8 @@ fn onRequestParsed(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.R
     if (comptime has_stats) {
         _ = Net.globalStageStats().app_parse_ok.fetchAdd(1, .monotonic);
     }
+    // 捕获本次请求所用运行时表代际：热加载后在途请求继续读旧快照。
+    ctx.table_gen = ctx.server_ctx.tablesGeneration();
     // P4: 零拷贝分离前捕获待代理请求的完整原始字节（关闭态零成本）。
     proxy_mod.captureRequestIfProxied(ctx) catch {
         swallowed.note(.proxy_capture);
@@ -561,12 +563,20 @@ fn applyRequestGates(ctx: *ctx_mod.RequestContext) ?StateFlow {
     // 与 H2/H3 共用；拒绝时 H1 明文回 403/429 + close，H2/TLS 关连接。
     switch (preflight.decideCtx(ctx)) {
         .allow => {},
-        .firewall_reject => {
+        .firewall_reject, .acl_reject => {
             firewall_mod.reject(ctx);
             return .loop;
         },
         .guard_reject => {
             guard_mod.reject(ctx);
+            return .loop;
+        },
+        .auth_reject => {
+            if (preflight.authPolicyFor(ctx.server_ctx, ctx.table_gen, ctx.location_idx)) |policy| {
+                @import("../filter/auth.zig").rejectH1(ctx, policy);
+            } else {
+                firewall_mod.reject(ctx);
+            }
             return .loop;
         },
     }

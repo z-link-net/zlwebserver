@@ -31,6 +31,7 @@ const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
 const hot = @import("hot_counters.zig");
 const worker_base = @import("worker_base.zig");
 const socket_traits = @import("zlcore").traits.socket;
+const proxy_cache_mod = @import("../handler/proxy_cache.zig");
 
 pub fn dumpProxyDiag(comptime Net: type, self: anytype, now: i128) void {
     _ = Net;
@@ -74,9 +75,13 @@ fn forwardProxyPayload(comptime Net: type, to_ctx: *ctx_mod.RequestContext, to_i
     if (to_ctx.proxy_h1_filter) |ptr| {
         const st: *proxy_h1_compress.State = @ptrCast(@alignCast(ptr));
         const out = try st.feed(data);
-        if (out.len > 0) try worker_bridge.bridgeForward(Net, to_ctx, to_id, out);
+        if (out.len > 0) {
+            proxy_cache_mod.feedCtx(to_ctx, out);
+            try worker_bridge.bridgeForward(Net, to_ctx, to_id, out);
+        }
         return;
     }
+    proxy_cache_mod.feedCtx(to_ctx, data);
     try worker_bridge.bridgeForward(Net, to_ctx, to_id, data);
 }
 
@@ -145,7 +150,7 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         self.proxyFail502(down_id, dctx);
         return;
     }
-    const idx = proxy_mod.selectNodeFor(dctx.server_ctx, dctx.proxy_tries, dctx.proxy_start_idx) orelse {
+    const idx = proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) orelse {
         self.proxyFail502(down_id, dctx);
         return;
     };
@@ -157,16 +162,23 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         if (@import("worker_ops_proxy_h2.zig").startH1H2(Net, self, down_id, dctx, node, @intCast(idx))) return;
     }
     if (node.proto == .h3) {
-        // H1 下游回源 H3/QUIC 上游：由非阻塞任务流式合成响应并经 bridgeForward 写出。
-        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h1_ctx, @ptrCast(dctx), dctx.id, dctx.proxy_buf, node)) {
+        // H1 下游回源 H3/QUIC 上游：响应头操作/压缩过滤器与普通桥一致。
+        if (dctx.proxy_h1_filter == null) {
+            dctx.proxy_h1_filter = if (proxy_mod.createH1ResponseFilterFor(
+                dctx,
+                dctx.accept_encoding,
+                dctx.range.len > 0,
+                dctx.isHead(),
+            )) |f| @ptrCast(f) else null;
+        }
+        // 由非阻塞任务流式合成响应并经 bridgeForward 写出。
+        if (@import("worker_ops_h3_upstream.zig").start(Net, self, .h1_ctx, @ptrCast(dctx), dctx.id, dctx.proxy_buf, node, dctx.location_idx)) {
             dctx.synthetic_upstream = true;
             dctx.synthetic_tunnel = @import("worker_ops_h3_upstream.zig").ownerIsTunnel(self, @ptrCast(dctx));
             return;
         }
         dctx.proxy_tries +%= 1;
-        if (dctx.proxy_tries < proxy_mod.upstreamCountFor(dctx.server_ctx) and
-            proxy_mod.selectNodeFor(dctx.server_ctx, dctx.proxy_tries, dctx.proxy_start_idx) != null)
-        {
+        if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
             self.startProxyConnect(down_id, dctx);
         } else {
             self.proxyFail502(down_id, dctx);
@@ -193,11 +205,9 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         slot.used = false;
         // 同步失败（如 ECONNREFUSED 立即返回）：与异步失败同口径，标记节点并轮换
         // 下一节点；直接 502 会让多上游容灾在"同步拒绝"路径上失效。
-        if (proxy_mod.upstreamAtFor(dctx.server_ctx, idx)) |n| n.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
+        if (proxy_mod.upstreamAtFor(dctx.server_ctx, idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, idx);
         dctx.proxy_tries +%= 1;
-        if (dctx.proxy_tries < proxy_mod.upstreamCountFor(dctx.server_ctx) and
-            proxy_mod.selectNodeFor(dctx.server_ctx, dctx.proxy_tries, dctx.proxy_start_idx) != null)
-        {
+        if (proxy_mod.selectNodeForLocationFor(dctx.server_ctx, dctx.location_idx, dctx.proxy_tries, dctx.proxy_start_idx) != null) {
             self.startProxyConnect(down_id, dctx);
         } else {
             self.proxyFail502(down_id, dctx);
@@ -208,7 +218,7 @@ pub fn startProxyConnect(comptime Net: type, self: anytype, down_id: u64, dctx: 
         .conn_id = down_id,
         .slot = slot_idx,
         .node_idx = @intCast(idx),
-        .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsFor(dctx.server_ctx).connect_timeout_ns,
+        .deadline_ns = @as(i128, @intCast(time_util.nanoTimestamp())) + proxy_mod.paramsForCtx(dctx).connect_timeout_ns,
     })) {
         // 理论不可达（槽与 pending 同容量）；兜底宣告放弃，等 done 回收。
         slot.req.cancelled.store(true, .release);
@@ -222,10 +232,17 @@ pub fn onProxyIntent(comptime Net: type, self: anytype, id: u64, dctx: *ctx_mod.
     // 负载必须由 pipeline 于零拷贝分离前捕获（docs/08 §3.4）。缺失即
     // fail-closed——绝不回退 detach 后的 rx_buffer（那里只剩管线化尾包，
     // 转发即污染上游语义）。
-    if (dctx.proxy_buf.len == 0 or dctx.proxy_buf.len > proxy_mod.paramsFor(dctx.server_ctx).max_buffered_request) {
+    if (dctx.proxy_buf.len == 0 or dctx.proxy_buf.len > proxy_mod.paramsForCtx(dctx).max_buffered_request) {
         std.log.warn("Proxy: 请求负载缺失或超限 (len={d})", .{dctx.proxy_buf.len});
         self.proxyFail502(id, dctx);
         return;
+    }
+    // 命中缓存 location 且未命中缓存：启动响应捕获器，凑齐 200 固定长度响应后写入缓存。
+    if (dctx.cache_ttl_secs > 0 and dctx.proxy_cache != null and dctx.cache_fill == null) {
+        const cache: *proxy_cache_mod.WorkerCache = @ptrCast(@alignCast(dctx.proxy_cache.?));
+        if (proxy_cache_mod.Capture.createFromCtx(dctx.arena.allocator(), cache, dctx)) |cap| {
+            dctx.cache_fill = @ptrCast(cap);
+        }
     }
     self.startProxyConnect(id, dctx);
 }
@@ -262,15 +279,14 @@ pub fn finishProxyBridge(comptime Net: type, self: anytype, down_id: u64, dctx: 
     const upstream_node: ?*proxy_types.UpstreamNode = if (uctx.proxy_node) |np| @ptrCast(@alignCast(np)) else null;
     const tls_upstream = if (upstream_node) |node| node.tls else false;
     const h2_upstream = if (upstream_node) |node| node.h2 else false;
-    // H1 透明桥响应压缩：仅非 H2 上游、客户端接受编码、无 Range、非 HEAD。
-    if (!h2_upstream and dctx.accept_encoding.len > 0) {
-        dctx.proxy_h1_filter = proxy_h1_compress.create(
-            dctx.arena.allocator(),
-            dctx.server_ctx,
+    // H1 透明桥响应过滤：响应头操作或压缩候选（非 H2 上游）。
+    if (!h2_upstream) {
+        dctx.proxy_h1_filter = if (proxy_mod.createH1ResponseFilterFor(
+            dctx,
             dctx.accept_encoding,
             dctx.range.len > 0,
             dctx.isHead(),
-        );
+        )) |f| @ptrCast(f) else null;
     }
     if (tls_upstream or h2_upstream) {
         const cfg_proxy = uctx.server_ctx.proxy;
@@ -356,7 +372,7 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
             dctx.proxy_node = if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |n| @ptrCast(n) else null;
             self.finishProxyBridge(e.conn_id, dctx, up_opt.?) catch |err| {
                 std.log.warn("Proxy: 建桥失败 conn={}: {}", .{ e.conn_id, err });
-                if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| node.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
+                if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, e.node_idx);
                 dctx.close_reason = .bridge_error;
                 self.closeConnection(e.conn_id); // P1 级联会一并关闭已注册的上游端
             };
@@ -370,7 +386,7 @@ pub fn serviceProxyConnects(comptime Net: type, self: anytype, now: i128) void {
             continue;
         }
         // 真实失败：标记节点并轮换下一尝试（全灭 → startProxyConnect 内部 502 收敛）。
-        if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |node| node.markUnhealthy(proxy_mod.paramsFor(dctx.server_ctx).unhealthy_after);
+        if (proxy_mod.upstreamAtFor(dctx.server_ctx, e.node_idx)) |_| proxy_mod.markUpstreamUnhealthyFor(dctx.server_ctx, e.node_idx);
         dctx.proxy_tries +%= 1;
         self.startProxyConnect(e.conn_id, dctx);
     }
@@ -800,7 +816,7 @@ pub fn serviceH2Proxy(comptime Net: type, self: anytype, now: i128) void {
         }
         // 兜底建连超时：pending 若失联（done 未写回），Link 不能无限滞留。
         if (link.up_id == 0 and !link.stream_closed and !link.h3_pending) {
-            const connect_ns = proxy_mod.paramsFor(dctx.server_ctx).connect_timeout_ns;
+            const connect_ns = proxy_mod.paramsForCtx(dctx).connect_timeout_ns;
             if (now - link.created_ns > connect_ns * 2) {
                 h2_proxy.failStream(link, dctx, s, h2_proxy.status_bad_gateway);
             }

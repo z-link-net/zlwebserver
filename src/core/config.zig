@@ -98,6 +98,18 @@ pub const Config = struct {
     static_root: []const u8 = "www",
     /// 上游反向代理节点列表
     upstreams: std.ArrayListUnmanaged(UpstreamConfig),
+    /// 上游组（[[upstream_groups]]）：组级 LB 与健康阈值。
+    upstream_groups: std.ArrayListUnmanaged(types.UpstreamGroupConfig) = .empty,
+    upstream_group_epoch: u32 = 0,
+    upstream_group_cur_epoch: u32 = 0,
+    /// 按路径的代理路由（[[locations]]）：最长前缀 → 上游组 + 位置级参数。
+    locations: std.ArrayListUnmanaged(types.LocationConfig) = .empty,
+    location_epoch: u32 = 0,
+    location_cur_epoch: u32 = 0,
+    /// 鉴权策略（[[auth_policies]]）：name 锚点 + 类型/凭据。
+    auth_policies: std.ArrayListUnmanaged(types.AuthPolicyConfig) = .empty,
+    auth_policy_epoch: u32 = 0,
+    auth_policy_cur_epoch: u32 = 0,
     /// 静态重定向规则（[[redirects]]）
     redirects: std.ArrayListUnmanaged(types.RedirectConfig) = .empty,
     /// [[redirects]] 表边界计数：from 为表头；to/status 仅作用于本表已接受的 from。
@@ -195,8 +207,47 @@ pub const Config = struct {
     pub fn deinit(self: *Config) void {
         for (self.upstreams.items) |item| {
             self.allocator.free(item.host);
+            if (item.group.len > 0) self.allocator.free(item.group);
         }
         self.upstreams.deinit(self.allocator);
+        for (self.upstream_groups.items) |item| {
+            if (item.name.len > 0) self.allocator.free(item.name);
+        }
+        self.upstream_groups.deinit(self.allocator);
+        for (self.locations.items) |*item| {
+            if (item.host.len > 0) self.allocator.free(item.host);
+            if (item.match.len > 0) self.allocator.free(item.match);
+            if (item.upstream_group.len > 0) self.allocator.free(item.upstream_group);
+            if (item.auth.len > 0) self.allocator.free(item.auth);
+            if (item.strip_prefix) |sp| {
+                if (sp.len > 0) self.allocator.free(sp);
+            }
+            for (item.allow.items) |rule| self.allocator.free(rule);
+            item.allow.deinit(self.allocator);
+            for (item.deny.items) |rule| self.allocator.free(rule);
+            item.deny.deinit(self.allocator);
+            for (item.req_ops.items) |op| {
+                if (op.name.len > 0) self.allocator.free(op.name);
+                if (op.value.len > 0) self.allocator.free(op.value);
+            }
+            item.req_ops.deinit(self.allocator);
+            for (item.resp_ops.items) |op| {
+                if (op.name.len > 0) self.allocator.free(op.name);
+                if (op.value.len > 0) self.allocator.free(op.value);
+            }
+            item.resp_ops.deinit(self.allocator);
+        }
+        self.locations.deinit(self.allocator);
+        for (self.auth_policies.items) |item| {
+            if (item.name.len > 0) self.allocator.free(item.name);
+            if (item.realm.len > 0) self.allocator.free(item.realm);
+            if (item.credentials.len > 0) self.allocator.free(item.credentials);
+            if (item.tokens.len > 0) self.allocator.free(item.tokens);
+            if (item.secret.len > 0) self.allocator.free(item.secret);
+            if (item.issuer.len > 0) self.allocator.free(item.issuer);
+            if (item.audience.len > 0) self.allocator.free(item.audience);
+        }
+        self.auth_policies.deinit(self.allocator);
         for (self.redirects.items) |item| {
             self.allocator.free(item.from);
             self.allocator.free(item.to);
@@ -410,6 +461,8 @@ pub const Config = struct {
             }
         }
 
+        try self.validateRoutingTables();
+
         if (self.access_log.enabled) {
             const path = self.access_log.path;
             if (path.len == 0 or
@@ -554,6 +607,195 @@ pub const Config = struct {
             self.tuning.quic_cleanup_interval_ms > 60 * std.time.ms_per_s)
         {
             return error.InvalidQuicCleanupInterval;
+        }
+    }
+
+    fn bareHost(h: []const u8) []const u8 {
+        if (h.len == 0) return h;
+        if (h[0] == '[') {
+            if (std.mem.indexOfScalar(u8, h, ']')) |rb| return h[0 .. rb + 1];
+            return h;
+        }
+        if (std.mem.lastIndexOfScalar(u8, h, ':')) |idx| {
+            if (idx > 0) {
+                var all_digits = true;
+                for (h[idx + 1 ..]) |ch| {
+                    if (!std.ascii.isDigit(ch)) {
+                        all_digits = false;
+                        break;
+                    }
+                }
+                if (all_digits) return h[0..idx];
+            }
+        }
+        return h;
+    }
+
+    fn groupExists(groups: []const types.UpstreamGroupConfig, name: []const u8) bool {
+        for (groups) |g| {
+            if (std.mem.eql(u8, g.name, name)) return true;
+        }
+        return false;
+    }
+
+    fn groupNodeCount(self: *const Config, name: []const u8) usize {
+        var count: usize = 0;
+        for (self.upstreams.items) |u| {
+            const uname = if (u.group.len == 0) "default" else u.group;
+            if (std.mem.eql(u8, uname, name)) count += 1;
+        }
+        return count;
+    }
+
+    fn authPolicyExists(policies: []const types.AuthPolicyConfig, name: []const u8) bool {
+        for (policies) |p| {
+            if (std.mem.eql(u8, p.name, name)) return true;
+        }
+        return false;
+    }
+
+    fn validateAuthPolicies(self: *const Config) !void {
+        const auth_store = @import("auth_store.zig");
+        if (self.auth_policies.items.len > auth_store.max_auth_policies) {
+            return error.AuthPolicyCapacityExceeded;
+        }
+        for (self.auth_policies.items, 0..) |p, i| {
+            if (!types.validAuthPolicyName(p.name)) return error.InvalidAuthPolicyName;
+            if (!types.validAuthRealm(p.realm)) return error.InvalidAuthRealm;
+            for (self.auth_policies.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, p.name)) return error.DuplicateAuthPolicy;
+            }
+            switch (p.kind) {
+                .basic => {
+                    if (p.credentials.len == 0) return error.EmptyAuthCredentials;
+                    var it = std.mem.splitScalar(u8, p.credentials, ',');
+                    var any = false;
+                    while (it.next()) |raw| {
+                        const cred = std.mem.trim(u8, raw, " \t");
+                        if (cred.len == 0) continue;
+                        const colon = std.mem.indexOfScalar(u8, cred, ':') orelse return error.InvalidAuthCredential;
+                        if (colon == 0) return error.InvalidAuthCredential;
+                        any = true;
+                    }
+                    if (!any) return error.EmptyAuthCredentials;
+                },
+                .bearer => {
+                    if (p.tokens.len == 0) return error.EmptyAuthTokens;
+                },
+                .jwt => {
+                    if (p.secret.len == 0) return error.EmptyJwtSecret;
+                    if (p.leeway_secs > 86400) return error.InvalidJwtLeeway; // allow-hardcoded: 校验边界
+                },
+            }
+        }
+    }
+
+    /// 路由表校验（[[upstream_groups]] / [[locations]] / [[auth_policies]]）：引用与格式 fail-closed。
+    fn validateRoutingTables(self: *const Config) !void {
+        try self.validateAuthPolicies();
+        const ip_acl = @import("ip_acl.zig");
+        var has_default = false;
+        for (self.upstreams.items) |u| {
+            if (u.group.len == 0 or std.mem.eql(u8, u.group, "default")) {
+                has_default = true;
+            } else if (!types.validGroupName(u.group)) {
+                std.log.warn("config: upstreams.group '{s}' invalid", .{u.group});
+                return error.InvalidUpstreamGroupName;
+            } else if (!groupExists(self.upstream_groups.items, u.group)) {
+                std.log.warn("config: upstreams.group '{s}' references undefined [[upstream_groups]]", .{u.group});
+                return error.UnknownUpstreamGroup;
+            }
+        }
+        for (self.upstream_groups.items, 0..) |g, i| {
+            if (!types.validGroupName(g.name)) return error.InvalidUpstreamGroupName;
+            if (std.mem.eql(u8, g.name, "default")) {
+                std.log.warn("config: upstream_groups.name 'default' is reserved", .{});
+                return error.ReservedUpstreamGroupName;
+            }
+            for (self.upstream_groups.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, g.name)) return error.DuplicateUpstreamGroup;
+            }
+            if (g.unhealthy_after) |ua| {
+                if (ua == 0 or ua > 100) return error.InvalidUnhealthyAfter;
+            }
+        }
+        const group_total = self.upstream_groups.items.len + @as(usize, if (has_default) 1 else 0);
+        if (group_total > @import("../handler/proxy_types.zig").max_upstream_groups) {
+            return error.UpstreamGroupCapacityExceeded;
+        }
+        if (self.locations.items.len > @import("../handler/proxy_types.zig").max_locations) {
+            return error.LocationCapacityExceeded;
+        }
+        const header_ops = @import("../handler/header_ops.zig");
+        for (self.locations.items, 0..) |loc, i| {
+            if (!types.validLocationMatch(loc.match)) {
+                std.log.warn("config: locations.match '{s}' invalid", .{loc.match});
+                return error.InvalidLocationMatch;
+            }
+            if (!types.validLocationHost(loc.host)) {
+                std.log.warn("config: locations.host '{s}' invalid", .{loc.host});
+                return error.InvalidLocationHost;
+            }
+            if (loc.upstream_group.len == 0 or !types.validGroupName(loc.upstream_group)) {
+                std.log.warn("config: locations.upstream_group '{s}' invalid", .{loc.upstream_group});
+                return error.InvalidLocationUpstreamGroup;
+            }
+            if (!std.mem.eql(u8, loc.upstream_group, "default")) {
+                if (!groupExists(self.upstream_groups.items, loc.upstream_group)) {
+                    std.log.warn("config: locations.upstream_group '{s}' undefined", .{loc.upstream_group});
+                    return error.UnknownUpstreamGroup;
+                }
+            }
+            if (self.groupNodeCount(loc.upstream_group) == 0) {
+                std.log.warn("config: locations.upstream_group '{s}' has no upstreams", .{loc.upstream_group});
+                return error.EmptyUpstreamGroup;
+            }
+            if (loc.strip_prefix) |sp| {
+                if (!types.validStripPrefix(sp)) return error.InvalidLocationStripPrefix;
+            }
+            if (loc.connect_timeout_ms) |v| {
+                if (v == 0 or v > 60_000) return error.InvalidLocationTimeout; // allow-hardcoded: 校验边界
+            }
+            if (loc.bridge_idle_timeout_ms) |v| {
+                if (v == 0 or v > 3_600_000) return error.InvalidLocationBridgeTimeout; // allow-hardcoded: 校验边界
+            }
+            if (loc.max_buffered_request) |v| {
+                if (v < 256 or v > 16 * 1024 * 1024) return error.InvalidLocationBufferedRequest; // allow-hardcoded: 校验边界
+            }
+            if (loc.auth.len > 0) {
+                if (!types.validAuthPolicyName(loc.auth) or !authPolicyExists(self.auth_policies.items, loc.auth)) {
+                    std.log.warn("config: locations.auth '{s}' undefined or invalid", .{loc.auth});
+                    return error.UnknownAuthPolicy;
+                }
+            }
+            if (loc.allow.items.len > types.max_location_acl or loc.deny.items.len > types.max_location_acl) {
+                return error.LocationAclCapacityExceeded;
+            }
+            for (loc.allow.items) |rule| {
+                if (ip_acl.parseCidr(rule) == null) return error.InvalidLocationAcl;
+            }
+            for (loc.deny.items) |rule| {
+                if (ip_acl.parseCidr(rule) == null) return error.InvalidLocationAcl;
+            }
+            if (loc.cache_ttl_secs) |v| {
+                if (v > 86400) return error.InvalidLocationCacheTtl; // allow-hardcoded: 校验边界（最长 24h）
+            }
+            if (loc.req_ops.items.len > header_ops.max_ops_per_direction or
+                loc.resp_ops.items.len > header_ops.max_ops_per_direction)
+            {
+                return error.TooManyLocationHeaderOps;
+            }
+            for (loc.req_ops.items) |op| {
+                if (!header_ops.validateHeaderOp(op, true)) return error.InvalidLocationHeaderOp;
+            }
+            for (loc.resp_ops.items) |op| {
+                if (!header_ops.validateHeaderOp(op, false)) return error.InvalidLocationHeaderOp;
+            }
+            const bare = bareHost(loc.host);
+            for (self.locations.items[0..i]) |prev| {
+                if (!std.mem.eql(u8, prev.match, loc.match)) continue;
+                if (std.ascii.eqlIgnoreCase(bareHost(prev.host), bare)) return error.DuplicateLocation;
+            }
         }
     }
 };

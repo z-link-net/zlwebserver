@@ -30,6 +30,10 @@ const http3_server = zlquic.http3.server;
 const guard_mod = @import("../../filter/guard.zig");
 const firewall_mod = @import("../../filter/firewall.zig");
 const preflight = @import("../../filter/preflight.zig");
+const auth_mod = @import("../../filter/auth.zig");
+const route_table = @import("../../router/route_table.zig");
+const ctx_const = @import("../../pipeline/context.zig");
+const time_util = @import("../../utils/time.zig");
 const static_mod = @import("../../handler/static.zig");
 const range_response = @import("../../handler/range_response.zig");
 
@@ -47,6 +51,8 @@ threadlocal var g_default_resp_headers: [2]http3_server.Header = undefined;
 threadlocal var g_custom_resp_headers: [response_header_capacity]http3_server.Header = undefined;
 /// 独立头名槽（小写化后供 HTTP/3 编码使用；避免同一缓冲互相覆盖）。
 threadlocal var g_custom_resp_name_slots: [response_header_capacity][128]u8 = undefined;
+/// 401 鉴权挑战头值缓冲：生命周期需覆盖 dispatch 返回后的引擎编码阶段。
+threadlocal var g_auth_challenge_buf: [192]u8 = undefined;
 
 /// 设置指定上下文的 Alt-Svc 通告端口（启动期由 main 依据配置调用）。
 pub fn setAltSvcPortFor(server_ctx: *server_context.ServerContext, port: u16) void {
@@ -69,6 +75,63 @@ fn respondPlain(h3_resp: *http3_server.Response, status: u16, body: []const u8) 
     h3_resp.body = body;
     g_default_resp_headers[0] = .{ .name = "content-type", .value = "text/plain" };
     h3_resp.headers = g_default_resp_headers[0..1];
+}
+
+/// 代理缓存命中：将缓存响应填入统一响应（body 拷贝到请求级 allocator）。
+fn fillFromCache(
+    server_ctx: *server_context.ServerContext,
+    req: *const http_types.HttpRequest,
+    location_idx: u16,
+    allocator: std.mem.Allocator,
+    out: *http_types.HttpResponse,
+) bool {
+    if (req.method != .GET) return false;
+    if (req.headers.get("range") != null) return false;
+    if (req.headers.get("authorization") != null) return false;
+    const cache_mod = @import("../../handler/proxy_cache.zig");
+    const cache = cache_mod.threadCache() orelse return false;
+    const gen = server_ctx.tablesGeneration();
+    const ttl = cache_mod.locationTtl(server_ctx, gen, location_idx);
+    if (ttl == 0) return false;
+    const host = req.host() orelse "";
+    const ae = req.headers.get("accept-encoding") orelse "";
+    var key_buf: [cache_mod.max_key_len]u8 = undefined;
+    const key = cache_mod.buildKey(&key_buf, gen, location_idx, "GET", host, req.uri, ae) orelse return false;
+    const now_ms: i64 = @intCast(@divFloor(time_util.nanoTimestamp(), std.time.ns_per_ms));
+    const view = cache_mod.lookupView(cache, key, now_ms) orelse return false;
+    const body_copy = allocator.dupe(u8, view.body) catch return false;
+    var entries: [ctx_const.h2_max_headers]http_types.HeaderEntry = undefined;
+    var cnt: usize = 0;
+    var lines = std.mem.splitSequence(u8, view.head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (name.len == 0 or cnt >= entries.len - 1) continue;
+        if (std.ascii.eqlIgnoreCase(name, "connection") or
+            std.ascii.eqlIgnoreCase(name, "keep-alive") or
+            std.ascii.eqlIgnoreCase(name, "age") or
+            std.ascii.eqlIgnoreCase(name, "transfer-encoding"))
+        {
+            continue;
+        }
+        const name_copy = allocator.dupe(u8, name) catch return false;
+        const value_copy = allocator.dupe(u8, value) catch return false;
+        entries[cnt] = .{ .name = name_copy, .value = value_copy };
+        cnt += 1;
+    }
+    var age_buf: [32]u8 = undefined;
+    const age_text = std.fmt.bufPrint(&age_buf, "{d}", .{view.age_secs}) catch "0";
+    const age_copy = allocator.dupe(u8, age_text) catch return false;
+    entries[cnt] = .{ .name = "age", .value = age_copy };
+    cnt += 1;
+    const headers_out = allocator.alloc(http_types.HeaderEntry, cnt) catch return false;
+    @memcpy(headers_out, entries[0..cnt]);
+    out.status = view.status;
+    out.body = body_copy;
+    out.headers = headers_out;
+    return true;
 }
 
 pub const Http3Adapter = struct {
@@ -137,15 +200,30 @@ pub const Http3Adapter = struct {
             .h3_conn_cid_len = h3_req.conn_cid_len,
             .h3_stream_id = h3_req.stream_id,
             .ws = method == .CONNECT,
+            .peer_ip4 = h3_req.peer_ip4,
+            .peer_known = h3_req.peer_known,
+            .scheme = h3_req.scheme,
         };
         g_req_entry_count = n;
 
-        // WAF L3/L4 + 令牌桶限流：判定顺序收敛到 filter/preflight.zig。
-        // 对端地址经 zlquic 引擎连接级透传（Request.peer_ip4/peer_known），引擎已把
-        // 主机序 ip 转为网络序对齐黑名单口径。命中回帧内 403/429（非 H1 文本）。
-        switch (preflight.decidePeerFor(server_ctx, h3_req.peer_ip4, h3_req.peer_known)) {
+        // WAF L3/L4 + location ACL + 令牌桶限流 + 鉴权：判定顺序收敛到 filter/preflight.zig。
+        // 对端地址经 zlquic 引擎连接级透传（Request.peer_ip4/peer_known）。
+        const loc_opt = route_table.resolveProxyFor(server_ctx, unified_req.host() orelse "", unified_req.uri);
+        const loc_idx: u16 = loc_opt orelse ctx_const.no_location;
+        const need_auth = preflight.authPolicyFor(server_ctx, 0, loc_idx) != null;
+        const authz: ?[]const u8 = if (need_auth) auth_mod.authorizationFromEntries(unified_req.headers.entries) else null;
+        switch (preflight.decidePeerForLocation(
+            server_ctx,
+            0,
+            loc_idx,
+            null,
+            h3_req.peer_ip4,
+            h3_req.peer_known,
+            authz,
+            time_util.epochSecs(),
+        )) {
             .allow => {},
-            .firewall_reject => {
+            .firewall_reject, .acl_reject => {
                 h3_resp.status = 403;
                 h3_resp.body = "forbidden";
                 g_default_resp_headers[0] = .{ .name = "content-type", .value = "text/plain" };
@@ -157,6 +235,16 @@ pub const Http3Adapter = struct {
                 h3_resp.body = "rate limited";
                 g_default_resp_headers[0] = .{ .name = "content-type", .value = "text/plain" };
                 h3_resp.headers = g_default_resp_headers[0..1];
+                return;
+            },
+            .auth_reject => {
+                h3_resp.status = 401;
+                h3_resp.body = "unauthorized";
+                const policy = preflight.authPolicyFor(server_ctx, 0, loc_idx);
+                const ch = if (policy) |p| auth_mod.challenge(p, &g_auth_challenge_buf) else "Bearer realm=\"restricted\"";
+                g_default_resp_headers[0] = .{ .name = "content-type", .value = "text/plain" };
+                g_default_resp_headers[1] = .{ .name = "www-authenticate", .value = ch };
+                h3_resp.headers = g_default_resp_headers[0..2];
                 return;
             },
         }
@@ -174,12 +262,14 @@ pub const Http3Adapter = struct {
             }
         }
 
-        // 2. 业务派发：直接调用统一业务路由器（100% 沿用已有的 Router/Handler，零业务重写）
+        // 2. 业务派发：先查 per-worker 代理缓存命中，再交统一业务路由器。
         var unified_resp = http_types.HttpResponse{
             .status = 200,
             .body = &.{},
         };
-        router_gen.dispatchUnifiedFor(server_ctx, &unified_req, &unified_resp);
+        if (!fillFromCache(server_ctx, &unified_req, loc_idx, allocator, &unified_resp)) {
+            router_gen.dispatchUnifiedFor(server_ctx, &unified_req, &unified_resp);
+        }
         // 多段 Range 的 multipart 正文分配到引擎提供的请求级 allocator（响应编码后回收）。
         range_response.applyAlloc(allocator, &unified_req, &unified_resp);
         if (unified_resp.defer_response) {

@@ -32,7 +32,7 @@ pub fn hostOnly(h: []const u8) []const u8 {
 }
 
 pub fn addFor(server_ctx: *server_context.ServerContext, host: []const u8, root: []const u8, proxy_prefix: []const u8) bool {
-    const s = &server_ctx.sites;
+    const s = &server_ctx.tablesMut().sites;
     const bare = hostOnly(host);
     if (bare.len == 0 or (root.len == 0 and proxy_prefix.len == 0)) return false;
     if (proxy_prefix.len > 0 and proxy_prefix[0] != '/') return false;
@@ -59,7 +59,7 @@ pub fn addFor(server_ctx: *server_context.ServerContext, host: []const u8, root:
 fn entryForHost(server_ctx: *const server_context.ServerContext, host: []const u8) ?*const server_context.SiteEntry {
     if (host.len == 0) return null;
     const bare = hostOnly(host);
-    const s = &server_ctx.sites;
+    const s = &server_ctx.tables().sites;
     var i: usize = 0;
     while (i < s.count) : (i += 1) {
         if (std.ascii.eqlIgnoreCase(s.entries[i].host, bare)) return &s.entries[i];
@@ -84,7 +84,7 @@ pub fn proxyMatchFor(server_ctx: *const server_context.ServerContext, host: []co
 }
 
 pub fn resetForTestFor(server_ctx: *server_context.ServerContext) void {
-    const s = &server_ctx.sites;
+    const s = &server_ctx.tablesMut().sites;
     s.count = 0;
     s.host_used = 0;
     s.root_used = 0;

@@ -23,6 +23,11 @@ pub fn nanoTimestamp() i128 {
     return 0;
 }
 
+/// 获取当前 Unix 秒时间戳（JWT exp/nbf 校验等）。
+pub fn epochSecs() i64 {
+    return @intCast(@divFloor(nanoTimestamp(), std.time.ns_per_s));
+}
+
 /// 获取单调时间戳（纳秒，自系统启动）
 /// 不受系统时间调整（NTP、手动设置）影响，适用于性能测量和耗时统计
 /// 使用 vDSO 加速（std.c.clock_gettime），避免 raw syscall 的 entry/exit 开销

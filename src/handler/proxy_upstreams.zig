@@ -1,9 +1,9 @@
-//! 反向代理上游节点表。
+//! 反向代理上游节点表与上游组选点。
 // ============================================================================
-// 反向代理上游节点表（Proxy Upstream Registry）
-//
 // 自 handler/proxy.zig 拆分（2026-12-05）：节点静态表、host 静态池、注册/
 // 选点与请求建桥态入口；proxy.zig 保留门面 re-export，调用方零改动。
+// Phase 1：节点按上游组连续存放（groups[].node_start/node_count），
+// 组内独立 LB 游标与健康阈值；旧式单表 API 保留为隐式默认组门面。
 // ============================================================================
 const std = @import("std");
 const ctx_mod = @import("../pipeline/context.zig");
@@ -19,7 +19,7 @@ const UpstreamNode = types.UpstreamNode;
 const host_pool_cap: usize = 4096;
 
 fn state(server_ctx: *server_context.ServerContext) *server_context.UpstreamState {
-    return &server_ctx.upstreams;
+    return &server_ctx.tablesMut().upstreams;
 }
 
 /// 配置上游节点运行时上限（[proxy].max_upstreams）；需在 addUpstream* 前调用。
@@ -27,18 +27,103 @@ pub fn setMaxUpstreamsFor(server_ctx: *server_context.ServerContext, max_nodes: 
     state(server_ctx).max_nodes = @min(@max(max_nodes, 1), max_upstreams);
 }
 
-/// 设置负载均衡策略（[proxy].lb）；需在 beginProxy 前调用。
+/// 设置默认负载均衡策略（[proxy].lb）；同时更新隐式默认组策略。
 pub fn setLbStrategyFor(server_ctx: *server_context.ServerContext, strategy: types.LbStrategy) void {
-    state(server_ctx).strategy = strategy;
+    const s = state(server_ctx);
+    s.strategy = strategy;
+    if (s.default_group_idx != 0xff and s.default_group_idx < s.group_count) {
+        s.groups[s.default_group_idx].strategy = strategy;
+    }
 }
 
 pub fn setLbStrategy(strategy: types.LbStrategy) void {
     setLbStrategyFor(&server_context.global, strategy);
 }
 
-/// 注册一个上游节点（带协议支持与 IP 族偏好）。表满/池满/host 非法返回 false。
-pub fn addUpstreamWithProtoAndFamilyFor(server_ctx: *server_context.ServerContext, proto: UpstreamProtocol, host: []const u8, port: u16, prefer_ipv6: bool) bool {
+/// 创建上游组（装配期调用）；返回组索引；表满/重名/池满/非法名返回 null。
+/// 组节点区间在首次追加节点时确定，装配期需保证同组节点连续追加。
+pub fn addGroupFor(server_ctx: *server_context.ServerContext, name: []const u8, strategy: types.LbStrategy, unhealthy_after: u32) ?u8 {
     const s = state(server_ctx);
+    if (name.len == 0 or s.group_count >= s.groups.len) return null;
+    for (s.groups[0..s.group_count]) |g| {
+        if (std.mem.eql(u8, g.name, name)) return null;
+    }
+    if (std.mem.eql(u8, name, "default") and s.default_group_idx != 0xff) return null;
+    if (s.group_name_used + name.len > s.group_name_pool.len) return null;
+    @memcpy(s.group_name_pool[s.group_name_used..][0..name.len], name);
+    const stored = s.group_name_pool[s.group_name_used..][0..name.len];
+    s.group_name_used += name.len;
+    const idx: u8 = @intCast(s.group_count);
+    s.groups[s.group_count] = .{
+        .name = stored,
+        .node_start = 0,
+        .node_count = 0,
+        .strategy = strategy,
+        .unhealthy_after = unhealthy_after,
+    };
+    s.group_count += 1;
+    if (std.mem.eql(u8, name, "default")) s.default_group_idx = idx;
+    return idx;
+}
+
+/// 兼容旧入口/测试：确保隐式默认组存在并返回其索引。
+fn ensureDefaultGroupFor(server_ctx: *server_context.ServerContext) ?u8 {
+    const s = state(server_ctx);
+    if (s.default_group_idx != 0xff and s.default_group_idx < s.group_count) return s.default_group_idx;
+    if (s.group_count >= s.groups.len) return null;
+    const idx: u8 = @intCast(s.group_count);
+    s.groups[s.group_count] = .{
+        .name = "default",
+        .node_start = 0,
+        .node_count = 0,
+        .strategy = s.strategy,
+        .unhealthy_after = server_ctx.proxy.params.unhealthy_after,
+    };
+    s.group_count += 1;
+    s.default_group_idx = idx;
+    return idx;
+}
+
+pub fn groupCountFor(server_ctx: *server_context.ServerContext) usize {
+    return state(server_ctx).group_count;
+}
+
+pub fn groupAtFor(server_ctx: *server_context.ServerContext, idx: usize) ?*server_context.UpstreamGroup {
+    const s = state(server_ctx);
+    if (idx >= s.group_count) return null;
+    return &s.groups[idx];
+}
+
+pub fn defaultGroupIndexFor(server_ctx: *server_context.ServerContext) ?u8 {
+    const s = state(server_ctx);
+    if (s.default_group_idx == 0xff or s.default_group_idx >= s.group_count) return null;
+    return s.default_group_idx;
+}
+
+/// 按组名查索引；"default" 返回隐式默认组（若存在）。
+pub fn groupIndexByNameFor(server_ctx: *server_context.ServerContext, name: []const u8) ?u8 {
+    const s = state(server_ctx);
+    if (std.mem.eql(u8, name, "default")) return defaultGroupIndexFor(server_ctx);
+    for (s.groups[0..s.group_count], 0..) |g, i| {
+        if (std.mem.eql(u8, g.name, name)) return @intCast(i);
+    }
+    return null;
+}
+
+/// 追加节点到指定组（持续保持组区间连续；装配期按组逐个追加）。
+fn appendNodeFor(
+    server_ctx: *server_context.ServerContext,
+    group_idx: u8,
+    proto: UpstreamProtocol,
+    host: []const u8,
+    port: u16,
+    prefer_ipv6: bool,
+    tls: bool,
+    h2: bool,
+    weight: u16,
+) bool {
+    const s = state(server_ctx);
+    if (group_idx >= s.group_count) return false;
     if (host.len == 0 or s.count >= s.max_nodes) return false;
     if (s.host_used + host.len > s.host_pool.len) return false;
     @memcpy(s.host_pool[s.host_used..][0..host.len], host);
@@ -49,9 +134,12 @@ pub fn addUpstreamWithProtoAndFamilyFor(server_ctx: *server_context.ServerContex
         .proto = proto,
         .host = stored,
         .port = port,
+        .weight = @max(weight, 1),
+        .tls = tls,
+        .h2 = h2,
+        .group_idx = group_idx,
     };
     if (proto == .h3) {
-        // H3 上游优先 IPv4，无 A 记录时回落 IPv6。
         if (dns.resolveDnsIpv4(host, port)) |ip| {
             node.resolved_ip.store(ip, .release);
         } else if (dns.resolveDnsIpv6(host, port)) |ip6| {
@@ -75,13 +163,38 @@ pub fn addUpstreamWithProtoAndFamilyFor(server_ctx: *server_context.ServerContex
             }
         }
     }
-    s.nodes[s.count] = node;
+    const node_idx = s.count;
+    s.nodes[node_idx] = node;
     s.count += 1;
+    const g = &s.groups[group_idx];
+    if (g.node_count == 0) g.node_start = @intCast(node_idx);
+    g.node_count += 1;
     return true;
+}
+
+/// 注册一个上游节点（带协议支持与 IP 族偏好）。表满/池满/host 非法返回 false。
+pub fn addUpstreamWithProtoAndFamilyFor(server_ctx: *server_context.ServerContext, proto: UpstreamProtocol, host: []const u8, port: u16, prefer_ipv6: bool) bool {
+    const group_idx = ensureDefaultGroupFor(server_ctx) orelse return false;
+    return appendNodeFor(server_ctx, group_idx, proto, host, port, prefer_ipv6, false, false, 1);
 }
 
 pub fn addUpstreamWithProtoAndFamily(proto: UpstreamProtocol, host: []const u8, port: u16, prefer_ipv6: bool) bool {
     return addUpstreamWithProtoAndFamilyFor(&server_context.global, proto, host, port, prefer_ipv6);
+}
+
+/// 注册节点到指定组（装配期使用，支持权重/TLS/H2 标志）。
+pub fn addUpstreamInGroupFor(
+    server_ctx: *server_context.ServerContext,
+    group_idx: u8,
+    proto: UpstreamProtocol,
+    host: []const u8,
+    port: u16,
+    tls: bool,
+    h2: bool,
+    weight: u16,
+) bool {
+    const prefer_ipv6 = std.mem.indexOfScalar(u8, host, ':') != null;
+    return appendNodeFor(server_ctx, group_idx, proto, host, port, prefer_ipv6, tls, h2, weight);
 }
 
 /// 注册一个上游节点（带协议支持，自动识别 IPv6 偏好）。表满/池满/host 非法返回 false。
@@ -133,26 +246,47 @@ pub fn upstreamAt(i: usize) ?*UpstreamNode {
     return upstreamAtFor(&server_context.global, i);
 }
 
-/// 清空节点表（仅测试复位用）。
+/// 清空节点表与组表（仅测试复位用）。
 pub fn resetUpstreamsForTestFor(server_ctx: *server_context.ServerContext) void {
     const s = state(server_ctx);
     s.count = 0;
     s.host_used = 0;
     s.rr_cursor.store(0, .monotonic);
     s.strategy = .round_robin;
+    s.group_count = 0;
+    s.default_group_idx = 0xff;
+    s.group_name_used = 0;
 }
 
 pub fn resetUpstreamsForTest() void {
     resetUpstreamsForTestFor(&server_context.global);
 }
 
-/// 选点：从 start 偏移起线性尝试第 tried 次（跳过死亡节点）。
-/// tried>=count 或全灭返回 null（调用方 502；半开恢复由健康检查负责）。
+/// 组内选点：从 start 偏移起线性尝试第 tried 次（跳过死亡节点）。
+pub fn selectNodeInGroupFor(server_ctx: *server_context.ServerContext, group_idx: u8, tried: u8, start: usize) ?usize {
+    const s = state(server_ctx);
+    if (group_idx >= s.group_count) return null;
+    const g = &s.groups[group_idx];
+    const count: usize = g.node_count;
+    if (count == 0 or tried >= count) return null;
+    var k: usize = tried;
+    while (k < count) : (k += 1) {
+        const local = (start + k) % count;
+        const idx = @as(usize, g.node_start) + local;
+        if (idx < s.count and s.nodes[idx].is_alive.load(.monotonic)) return idx;
+    }
+    return null;
+}
+
+/// 选点：默认组内尝试第 tried 次（旧式单表 API 兼容入口）。
 pub fn selectNodeFor(server_ctx: *server_context.ServerContext, tried: u8, start: usize) ?usize {
+    if (defaultGroupIndexFor(server_ctx)) |g| {
+        return selectNodeInGroupFor(server_ctx, g, tried, start);
+    }
+    // 无组兜底（理论上仅测试直接写入节点表才会出现）：按旧逻辑遍历全表。
     const s = state(server_ctx);
     const count = s.count;
-    if (count == 0) return null;
-    if (tried >= count) return null;
+    if (count == 0 or tried >= count) return null;
     var k: usize = tried;
     while (k < count) : (k += 1) {
         const idx = (start + k) % count;
@@ -165,76 +299,135 @@ pub fn selectNode(tried: u8, start: usize) ?usize {
     return selectNodeFor(&server_context.global, tried, start);
 }
 
-/// 加权轮询基准：按节点权重取「轮询票号」映射到具体节点（跳过死亡节点）。
-fn rrBase(s: *server_context.UpstreamState) usize {
-    const count = s.count;
+fn groupNodes(s: *server_context.UpstreamState, g: *const server_context.UpstreamGroup) []UpstreamNode {
+    const start: usize = g.node_start;
+    const count: usize = g.node_count;
+    if (start + count > s.count) return s.nodes[0..0];
+    return s.nodes[start..][0..count];
+}
+
+/// 组内加权轮询基准（返回组内偏移）。
+fn rrBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup) usize {
+    const nodes = groupNodes(s, g);
+    const count = nodes.len;
     if (count == 0) return 0;
     var total: usize = 0;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        if (s.nodes[i].is_alive.load(.monotonic)) total += @max(@as(usize, s.nodes[i].weight), 1);
+    for (nodes) |*n| {
+        if (n.is_alive.load(.monotonic)) total += @max(@as(usize, n.weight), 1);
     }
-    const cursor = s.rr_cursor.fetchAdd(1, .monotonic);
+    const cursor = g.rr_cursor.fetchAdd(1, .monotonic);
     if (total == 0) return cursor % count;
     const ticket = cursor % total;
     var acc: usize = 0;
-    i = 0;
-    while (i < count) : (i += 1) {
-        if (!s.nodes[i].is_alive.load(.monotonic)) continue;
-        acc += @max(@as(usize, s.nodes[i].weight), 1);
+    for (nodes, 0..) |*n, i| {
+        if (!n.is_alive.load(.monotonic)) continue;
+        acc += @max(@as(usize, n.weight), 1);
         if (ticket < acc) return i;
     }
     return 0;
 }
 
-/// least_conn 基准：取活跃连接数最小的存活节点；并列时按 rr_cursor 轮转，
-/// 避免空闲（全 0）时恒选 0 号节点。全灭时退回加权轮询。
-fn leastConnBase(s: *server_context.UpstreamState) usize {
-    const count = s.count;
+/// 组内 least_conn 基准（返回组内偏移）；并列按组游标轮转。
+fn leastConnBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup) usize {
+    const nodes = groupNodes(s, g);
+    const count = nodes.len;
     if (count == 0) return 0;
     var alive: usize = 0;
     var min_conns: u32 = std.math.maxInt(u32);
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        if (!s.nodes[i].is_alive.load(.monotonic)) continue;
+    for (nodes) |*n| {
+        if (!n.is_alive.load(.monotonic)) continue;
         alive += 1;
-        min_conns = @min(min_conns, s.nodes[i].active_conns.load(.monotonic));
+        min_conns = @min(min_conns, n.active_conns.load(.monotonic));
     }
-    if (alive == 0) return rrBase(s);
-    const pick = s.rr_cursor.fetchAdd(1, .monotonic) % alive;
+    if (alive == 0) return rrBaseGroup(s, g);
+    const pick = g.rr_cursor.fetchAdd(1, .monotonic) % alive;
     var seen: usize = 0;
-    i = 0;
-    while (i < count) : (i += 1) {
-        if (!s.nodes[i].is_alive.load(.monotonic)) continue;
-        if (s.nodes[i].active_conns.load(.monotonic) != min_conns) continue;
+    for (nodes, 0..) |*n, i| {
+        if (!n.is_alive.load(.monotonic)) continue;
+        if (n.active_conns.load(.monotonic) != min_conns) continue;
         if (seen == pick) return i;
         seen += 1;
     }
     return 0;
 }
 
-/// ip_hash 基准：对客户端 IPv4 做亲和哈希（同 IP 固定落点）；未知对端退回轮询。
-fn ipHashBase(s: *server_context.UpstreamState, client_ip: u32) usize {
-    const count = s.count;
+/// 组内 ip_hash 基准（返回组内偏移）；未知对端退回轮询。
+fn ipHashBaseGroup(s: *server_context.UpstreamState, g: *server_context.UpstreamGroup, client_ip: u32) usize {
+    const nodes = groupNodes(s, g);
+    const count = nodes.len;
     if (count == 0) return 0;
     var b: [4]u8 = undefined;
     std.mem.writeInt(u32, &b, client_ip, .big);
     return @intCast(std.hash.Wyhash.hash(0, &b) % count);
 }
 
-/// 按当前 [proxy].lb 策略计算本轮选点基准（实际节点由 selectNodeFor 从该基准
-/// 起跳过死亡节点）。`client_ip`/`peer_known` 供 ip_hash 使用。
-pub fn selectStartFor(server_ctx: *server_context.ServerContext, client_ip: u32, peer_known: bool) usize {
+/// 按组策略计算选点基准（返回组内偏移；调用方再经 selectNodeInGroupFor 跳过死亡节点）。
+pub fn selectStartForGroup(server_ctx: *server_context.ServerContext, group_idx: u8, client_ip: u32, peer_known: bool) usize {
     const s = state(server_ctx);
-    return switch (s.strategy) {
-        .round_robin => rrBase(s),
-        .least_conn => leastConnBase(s),
-        .ip_hash => if (peer_known) ipHashBase(s, client_ip) else rrBase(s),
+    if (group_idx >= s.group_count) return 0;
+    const g = &s.groups[group_idx];
+    return switch (g.strategy) {
+        .round_robin => rrBaseGroup(s, g),
+        .least_conn => leastConnBaseGroup(s, g),
+        .ip_hash => if (peer_known) ipHashBaseGroup(s, g, client_ip) else rrBaseGroup(s, g),
     };
+}
+
+/// 默认组选点基准（旧式单表 API 兼容入口）。
+pub fn selectStartFor(server_ctx: *server_context.ServerContext, client_ip: u32, peer_known: bool) usize {
+    const g = defaultGroupIndexFor(server_ctx) orelse return 0;
+    return selectStartForGroup(server_ctx, g, client_ip, peer_known);
 }
 
 pub fn selectStart(client_ip: u32, peer_known: bool) usize {
     return selectStartFor(&server_context.global, client_ip, peer_known);
+}
+
+/// 由 location 索引解析上游组索引；未命中 location 走隐式默认组。
+pub fn groupIndexForLocationFor(server_ctx: *server_context.ServerContext, location_idx: u16) ?u8 {
+    const s = state(server_ctx);
+    const locs = &server_ctx.tables().locations;
+    if (location_idx != ctx_mod.no_location and @as(usize, location_idx) < locs.count) {
+        const loc = &locs.entries[location_idx];
+        if (loc.upstream_group < s.group_count) return loc.upstream_group;
+        return null;
+    }
+    return defaultGroupIndexFor(server_ctx);
+}
+
+/// 按 location 语义选点基准（H2/H3 Link 与 H1 首次建连共用）。
+pub fn selectStartForLocationFor(server_ctx: *server_context.ServerContext, location_idx: u16, client_ip: u32, peer_known: bool) usize {
+    const g = groupIndexForLocationFor(server_ctx, location_idx) orelse return 0;
+    return selectStartForGroup(server_ctx, g, client_ip, peer_known);
+}
+
+/// 按 location 语义选点（限定在对应上游组内）。
+pub fn selectNodeForLocationFor(server_ctx: *server_context.ServerContext, location_idx: u16, tried: u8, start: usize) ?usize {
+    const g = groupIndexForLocationFor(server_ctx, location_idx) orelse return null;
+    return selectNodeInGroupFor(server_ctx, g, tried, start);
+}
+
+/// 节点所属组的 unhealthy_after 阈值；无组信息时回落 [proxy] 默认值。
+pub fn unhealthyAfterForNodeFor(server_ctx: *server_context.ServerContext, node_idx: usize) u32 {
+    const s = state(server_ctx);
+    if (upstreamAtFor(server_ctx, node_idx)) |node| {
+        if (node.group_idx < s.group_count) return s.groups[node.group_idx].unhealthy_after;
+    }
+    return server_ctx.proxy.params.unhealthy_after;
+}
+
+/// 按节点指针取所属组 unhealthy_after（健康检查线程用）。
+pub fn unhealthyAfterForNodePtrFor(server_ctx: *server_context.ServerContext, node: *const UpstreamNode) u32 {
+    const s = state(server_ctx);
+    if (node.group_idx < s.group_count) return s.groups[node.group_idx].unhealthy_after;
+    return server_ctx.proxy.params.unhealthy_after;
+}
+
+/// 标记节点失败一次（按所属组阈值决定是否下线）。
+pub fn markUpstreamUnhealthyFor(server_ctx: *server_context.ServerContext, node_idx: usize) void {
+    if (upstreamAtFor(server_ctx, node_idx)) |node| {
+        node.markUnhealthy(unhealthyAfterForNodeFor(server_ctx, node_idx));
+    }
 }
 
 /// A 层 handler 入口：把请求标记为「代理待建桥」，交由 worker 异步驱动。
@@ -244,6 +437,9 @@ pub fn beginProxy(ctx: *ctx_mod.RequestContext) void {
     ctx.proxy_started = false;
     ctx.proxy_node = null;
     // 不清 proxy_buf：零拷贝分离前已捕获的完整请求负载须保留至建桥。
-    ctx.proxy_start_idx = @intCast(selectStartFor(ctx.server_ctx, ctx.peer_ip4, ctx.peer_known));
+    const group_opt = groupIndexForLocationFor(ctx.server_ctx, ctx.location_idx);
+    ctx.proxy_group_idx = group_opt orelse ctx_mod.no_group;
+    const start = if (group_opt) |g| selectStartForGroup(ctx.server_ctx, g, ctx.peer_ip4, ctx.peer_known) else 0;
+    ctx.proxy_start_idx = @intCast(start);
     ctx.state = .ProxyConnecting;
 }

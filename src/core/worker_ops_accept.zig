@@ -248,10 +248,20 @@ pub fn registerConnContext(comptime Net: type, self: anytype, id: u64) !*ctx_mod
     // 桩返回 null → peer_known=false → 上层按“身份未知”放行。
     if (comptime @hasDecl(Net, "peerAddr")) {
         if (Net.peerAddr(id)) |peer| {
-            ctx.peer_ip4 = peer.ip4;
+            if (peer.family == 10) {
+                ctx.peer_ip6 = peer.ip6;
+                ctx.peer_is_v6 = true;
+            } else {
+                ctx.peer_ip4 = peer.ip4;
+                ctx.peer_is_v6 = false;
+            }
             ctx.peer_port = peer.port;
             ctx.peer_known = true;
         }
+    }
+    // 每 Worker 独立的有界内存代理缓存句柄（仅在实例支持时注入）。
+    if (@hasField(@TypeOf(self.*), "proxy_cache")) {
+        if (self.proxy_cache) |pc| ctx.proxy_cache = @ptrCast(pc);
     }
 
     self.conn_map.put(id, ctx) catch |err| {

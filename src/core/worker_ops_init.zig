@@ -371,10 +371,12 @@ fn initProxyState(comptime Net: type, self: anytype) void {
     self.h3_up_tasks = [_]?*@import("worker_ops_h3_upstream.zig").Task{null} ** worker_proxy_types_mod.proxy_slot_capacity;
     self.h3_session_count = 0;
     self.h3_sessions = [_]?*@import("worker_ops_h3_upstream.zig").Session{null} ** @import("worker_ops_h3_upstream.zig").session_capacity;
+    self.h3_session_gens = [_]u64{0} ** @import("worker_ops_h3_upstream.zig").session_capacity;
     // H2 回源复用连接池：同上，字段默认值不生效，逐个复位（in_use/sess 必须为空）。
     self.h2_session_count = 0;
     self.h2_sessions = [_]worker_proxy_types_mod.H2SessionEntry{.{}} ** worker_proxy_types_mod.h2_session_capacity;
     self.proxy_diag_enabled = std.c.getenv("ZWSPROXY_DIAG") != null;
+    self.proxy_cache = @import("../handler/proxy_cache.zig").WorkerCache.init(self.allocator) catch null;
 }
 
 /// 销毁 Worker：释放所有资源池、队列、连接上下文
@@ -441,6 +443,10 @@ pub fn deinit(comptime Net: type, self: anytype) void {
         self.allocator.destroy(ctx);
     }
     self.conn_map.deinit();
+    if (self.proxy_cache) |cache| {
+        cache.deinit();
+        self.proxy_cache = null;
+    }
     // P2-fix: 归还并 munmap 收发缓冲区池（否则每 worker 数十 MB mmap 常驻泄漏）
     self.rx_pool.deinit();
     self.tx_pool.deinit();

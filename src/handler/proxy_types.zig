@@ -10,6 +10,10 @@ const std = @import("std");
 
 /// 上游节点表容量
 pub const max_upstreams: usize = 64;
+/// 上游组容量上限（含隐式默认组）。
+pub const max_upstream_groups: usize = 16; // allow-hardcoded: 上游组容量上限
+/// location 路由容量上限。
+pub const max_locations: usize = 64; // allow-hardcoded: location 路由容量上限
 
 /// 启动期默认运行参数：`[proxy]` 配置与 ProxyParams 共用同一事实源。
 pub const default_connect_timeout_ms: u32 = 3000; // allow-hardcoded: 代理默认参数单一事实源
@@ -66,6 +70,8 @@ pub const UpstreamNode = struct {
     is_alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     /// 连续失败次数（用于健康检查决策）
     fail_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// 所属上游组索引（装配期写入；用于组级 unhealthy_after 判定）。
+    group_idx: u8 = 0,
     /// 是否属于 IPv6 上游节点
     pub fn isIpv6(self: *const UpstreamNode) bool {
         return self.has_ipv6.load(.acquire);

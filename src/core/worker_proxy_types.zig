@@ -40,6 +40,8 @@ pub const h2_session_capacity: usize = ctx_mod.h2_max_streams;
 /// 仅 worker 线程访问（无锁）；Link 以 槽位 + 世代 反查，避免槽位复用后误指。
 pub const H2SessionEntry = struct {
     in_use: bool = false,
+    /// 本会话链路的空闲上限（取绑定流中最大的 location bridge_idle_ns；0=用全局默认）。
+    idle_limit_ns: i128 = 0,
     /// 所属下游代理类型（同一会话只承载同类型 Link）。
     kind: SessionKind = .h2,
     /// 分配代数：每次复用槽位 +1，Link 记录该代数做有效性校验。
@@ -56,6 +58,8 @@ pub const H2SessionEntry = struct {
     idle_since: i128 = 0,
     /// 正在失败收敛（防冲刷路径递归进入收敛逻辑）。
     failing: bool = false,
+    /// 创建该会话时的运行时表代际；热加载换代后旧会话不再复用并按空闲回收。
+    generation: u64 = 0,
 };
 
 /// pending 清单条目：conn ↔ slot 绑定与超时截止。
