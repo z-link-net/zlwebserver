@@ -26,6 +26,8 @@ max_conns_per_worker = 32768
 # initial_rtt_ms = 2
 # max_ack_delay_ms = 1
 # ack_frequency = 4
+# enable_pacing = true
+# pacing_burst_packets = 1
 # initial_ptu = 1472
 # max_ptu = 1472
 
@@ -98,12 +100,12 @@ key_file = "certs/server.key"
 # ocsp_file = "certs/ocsp.der"
 # 加密套件动态配置（可在运行时配置切换，严禁硬编码）：
 # 支持选项：
-#   - "aes_128_gcm"        (TLS_AES_128_GCM_SHA256: 硬件 AES-NI 加速，默认首选)
-#   - "aes_256_gcm"        (TLS_AES_256_GCM_SHA384: 256 位高强度硬件加速)
-#   - "chacha20_poly1305"  (TLS_CHACHA20_POLY1305_SHA256: 纯软件流式密码学最佳实践)
-#   - "sm4_gcm"            (TLCP/TLS1.3 SM4-GCM-SM3: 国家商用密码算法)
-#   - "mlkem768_x25519"    (TLS_MLKEM768_X25519_SHA256: NIST ML-KEM-768 + X25519 抗量子攻击混合后量子密码算法)
-cipher_suite = "aes_128_gcm"
+#   - "mlkem768_x25519"    (默认: NIST ML-KEM-768 + X25519 抗量子混合 KEX + AES-128-GCM)
+#   - "aes_128_gcm"        (可选: TLS_AES_128_GCM_SHA256 经典套件)
+#   - "aes_256_gcm"        (可选: TLS_AES_256_GCM_SHA384 经典套件)
+#   - "chacha20_poly1305"  (可选: TLS_CHACHA20_POLY1305_SHA256 经典套件)
+#   - "sm4_gcm"            (可选: TLCP/TLS1.3 SM4-GCM-SM3 国密套件)
+cipher_suite = "mlkem768_x25519"
 
 # [firewall]
 # enabled = true

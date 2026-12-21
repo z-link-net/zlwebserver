@@ -100,7 +100,7 @@ zlwebserver -d /etc/zlwebserver
 每秒由定时器线程输出诊断指标并写 proc 文件：
 
 - 指标行格式为 `=== DIAGNOSTIC METRICS ===`（10 项编号指标）与 `[LIFECYCLE_METRICS]`（生命周期计数），均为 `std.log.info`，在编译期 `.warn` 下不输出。
-- 默认可见的是每秒 `[WORKER_PATH_DIAG]`（warn）与停滞时的 `ZLWEBSERVER_WATCHDOG|…`。
+- 默认只输出停滞时的 `ZLWEBSERVER_WATCHDOG|…`；每秒 `[WORKER_PATH_DIAG]` 需设置 `ZLWEBSERVER_PATH_DIAG=1`，QUIC `[QUIC_TX_DIAG]` 需设置 `ZLWEBSERVER_QUIC_TX_DIAG=1`（默认关闭以降低压测热路径开销）。
 - proc 快照写入目录优先级：`[metrics].proc_dir` > `ZLWEBSERVER_RUN_DIR` > 按后端默认（`/var/run/zlstack` 或 `/var/run/zlwebserver`），文件为 `metrics` / `timeout` / `app_stage`。
 
 ## 性能压测与基准

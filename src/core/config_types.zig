@@ -377,14 +377,15 @@ pub const TlsConfig = struct {
     key_file: []const u8 = "",
     /// 可选 OCSP BasicResponse DER 文件路径（作为叶证书 staple 下发）
     ocsp_file: []const u8 = "",
-    /// 加密算法套件：aes_128_gcm, aes_256_gcm, chacha20_poly1305, sm4_gcm, mlkem768_x25519
-    cipher_suite: []const u8 = "aes_128_gcm",
+    /// 加密算法套件：默认后量子混合 mlkem768_x25519（X25519MLKEM768 + AES-128-GCM）；
+    /// aes_128_gcm / aes_256_gcm / chacha20_poly1305 / sm4_gcm 仅作为显式可选项。
+    cipher_suite: []const u8 = "mlkem768_x25519",
     /// mTLS：要求客户端证书（`client_auth = "require"`）
     client_auth_required: bool = false,
     /// 客户端证书 CA 文件（PEM/DER）；mTLS 必填
     client_ca_file: []const u8 = "",
-    /// TLS 1.3 0-RTT 早期数据开关（默认关闭；依赖会话票据与 PSK 恢复）
-    enable_0rtt: bool = false,
+    /// TLS 1.3 0-RTT 早期数据开关（默认开启，票据单次消费防重放；可用 false 显式关闭）
+    enable_0rtt: bool = true,
     /// 单张票据允许的 0-RTT 早期数据上限（字节）
     max_early_data: u32 = 16384, // allow-hardcoded: 0-RTT 默认早期数据上限
 };
@@ -451,6 +452,10 @@ pub const QuicParamsConfig = struct {
     max_ack_delay_ms: u64 = 1,
     /// ACK 频率（每 N 个包确认一次），取值 1..=255
     ack_frequency: u32 = 4,
+    /// native 引擎 send pacing 开关（ngtcp2 恒定开启）
+    enable_pacing: bool = true,
+    /// pacing 门控打开后单轮允许连续发送的数据报数（>=1）；默认 4 放宽小响应突发
+    pacing_burst_packets: u16 = 4,
     /// 初始路径 MTU（RFC 9000 首包最小 1200）
     initial_ptu: u16 = 1472, // allow-hardcoded: QUIC 默认参数单一事实源
     /// 本端愿意接收的最大 UDP 载荷，必须 >= initial_ptu 且 <= 65527

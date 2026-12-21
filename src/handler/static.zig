@@ -360,7 +360,7 @@ pub const StaticHandler = struct {
     /// 构造并写出静态响应（含条件请求 304 与单段 Range 206/416）。
     fn sendResponse(ctx: *ctx_mod.RequestContext, path: []const u8, data: []const u8, size: usize, mtime: i128, content_encoding: []const u8) void {
         var date_buf: [29]u8 = undefined;
-        const date = static_meta.formatHttpDate(nowSecs(), &date_buf);
+        const date = static_meta.formatHttpDateCached(nowSecs(), &date_buf);
         const mtime_secs: i64 = @intCast(@divFloor(mtime, std.time.ns_per_s));
         var lm_buf: [29]u8 = undefined;
         const last_modified = static_meta.formatHttpDate(mtime_secs, &lm_buf);
@@ -504,7 +504,7 @@ pub const StaticHandler = struct {
     /// OPTIONS：返回 Allow（GET/HEAD/OPTIONS）。
     pub fn sendAllowOptions(ctx: *ctx_mod.RequestContext) void {
         var date_buf: [29]u8 = undefined;
-        const date = static_meta.formatHttpDate(nowSecs(), &date_buf);
+        const date = static_meta.formatHttpDateCached(nowSecs(), &date_buf);
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "HTTP/1.1 204 No Content\r\n" ++
             "Date: {s}\r\nServer: zlwebserver\r\nAllow: {s}\r\n" ++
@@ -523,7 +523,7 @@ pub const StaticHandler = struct {
     /// 静态资源非 GET/HEAD/OPTIONS：405 + Allow。
     fn sendMethodNotAllowed(ctx: *ctx_mod.RequestContext) void {
         var date_buf: [29]u8 = undefined;
-        const date = static_meta.formatHttpDate(nowSecs(), &date_buf);
+        const date = static_meta.formatHttpDateCached(nowSecs(), &date_buf);
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "HTTP/1.1 405 Method Not Allowed\r\n" ++
             "Date: {s}\r\nServer: zlwebserver\r\nAllow: {s}\r\n" ++

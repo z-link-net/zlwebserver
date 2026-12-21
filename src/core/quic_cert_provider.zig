@@ -34,6 +34,19 @@ pub const SwappableProvider = struct {
     client_ca_len: usize = 0,
     /// QUIC 会话票据缓存（PSK 恢复/0-RTT）；默认与站点 provider 共享。
     session_cache: ?*QuicSessionCache = null,
+    /// QUIC TLS 首选密码套件：默认后量子混合 0xCCA8。
+    cipher_suite: zlcore.impl.tls_handshake.CipherSuite = .mlkem768_x25519_sha256,
+
+    fn applyCipherSuite(self: *const SwappableProvider, p: *QuicTlsHandshakeProvider) void {
+        p.setCipherSuite(self.cipher_suite);
+    }
+
+    /// 配置 QUIC 首选密码套件并应用到当前默认/站点 provider。
+    pub fn setCipherSuite(self: *SwappableProvider, suite: zlcore.impl.tls_handshake.CipherSuite) void {
+        self.cipher_suite = suite;
+        if (self.inner) |p| self.applyCipherSuite(p);
+        for (self.sites[0..self.site_count]) |site| self.applyCipherSuite(site.provider);
+    }
 
     fn applyClientAuth(self: *const SwappableProvider, p: *QuicTlsHandshakeProvider) !void {
         if (!self.client_auth_required) return;
@@ -100,6 +113,7 @@ pub const SwappableProvider = struct {
         const owned_ocsp = try self.allocator.dupe(u8, ocsp_path);
         errdefer self.allocator.free(owned_ocsp);
         try self.applyClientAuth(next);
+        self.applyCipherSuite(next);
         self.applySessionCache(next);
         self.sites[self.site_count] = .{
             .host = owned_host,
@@ -128,6 +142,7 @@ pub const SwappableProvider = struct {
                 for (rebuilt[0..rebuilt_count]) |p| p.destroy();
                 return;
             };
+            self.applyCipherSuite(next);
             self.applySessionCache(next);
             rebuilt[rebuilt_count] = next;
             rebuilt_count += 1;
@@ -146,6 +161,7 @@ pub const SwappableProvider = struct {
             next.destroy();
             return;
         };
+        self.applyCipherSuite(next);
         self.applySessionCache(next);
         const previous = self.inner;
         self.inner = next;

@@ -6,7 +6,7 @@
 
 ## 1. 总体声明
 
-本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 server push（`Link: rel=preload` 触发，尊重对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，每响应 ≤2 条、仅非延迟 200 且正文 ≤64 KiB）与 priority 依赖树调度已实现，h2c Upgrade 已支持（请求/响应 trailers 已支持）；HTTP/3 只做适配，但 native QUIC 引擎侧已支持 H3 server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）、RFC 9218 `PRIORITY_UPDATE` 与 0-RTT；TLS 1.3 已支持 TCP/TLS 与 HTTP/3 下游服务端会话恢复与可选 0-RTT（stateful 票据缓存，`[tls].enable_0rtt`），客户端认证（mTLS）已支持 TCP/TLS 与 HTTP/3/QUIC。选型时请按 §6 汇总表评估。
+本仓库**不声称任何协议的完整合规**。实测结论：HTTP/1.1 与 HTTP/2 的核心帧/报文路径已实现且带回归测试；HTTP/2 server push（`Link: rel=preload` 触发，尊重对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，每响应 ≤2 条、仅非延迟 200 且正文 ≤64 KiB）与 priority 依赖树调度已实现，h2c Upgrade 已支持（请求/响应 trailers 已支持）；HTTP/3 只做适配，但 native QUIC 引擎侧已支持 H3 server push（`MAX_PUSH_ID` + `PUSH_PROMISE`）、RFC 9218 `PRIORITY_UPDATE` 与 0-RTT；TLS 1.3 已支持 TCP/TLS 与 HTTP/3 下游服务端会话恢复与默认开启的 0-RTT（stateful 票据缓存，`[tls].enable_0rtt` 可关闭），客户端认证（mTLS）已支持 TCP/TLS 与 HTTP/3/QUIC。选型时请按 §6 汇总表评估。
 
 ## 2. HTTP/1.1（RFC 9110 / 9112）
 
@@ -136,7 +136,7 @@
 | WebSocket 代理隧道（RFC 8441 / RFC 9220） | 已实现（H1/H2/H3 下游，回源 H1 / TLS H1 / H2 / H2C / `h3://`） | H2 通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`（H3 控制流同样由 native 引擎通告），扩展 CONNECT 校验 `:scheme`/`:path` 与 `:protocol` 约束，未知 `:protocol` 与传统 CONNECT 回 501；H2 下游 101→200、H3 下游 101→200（RFC 9220 `:status 200`）、DATA↔字节流双向隧道与 END_STREAM/RST 关闭语义；H2/H2C 上游经 `client_session` 扩展 CONNECT 客户端回源（可复用会话池）；`h3://` 上游经 zlquic `upstream_client.Session` 扩展 CONNECT 隧道（HEADERS 不置 END_STREAM，双向 DATA 受流控/帧上限，2xx 后清除请求超时；上游 2xx 响应合成 H1 101 并按下游 key 重算 `Sec-WebSocket-Accept`），H1/H2/H3 下游通用；H1 下游 `Upgrade: websocket` 回源 H2/H2C 上游由单流客户端 `client.zig` 的 tunnel 模式支持 |
 | 套件 | 已实现（5 个） | 见下表 |
 | 会话恢复 / PSK | **已实现（TCP/TLS + HTTP/3 native 服务端）** | 握手完成后以应用流量密钥发送加密 `NewSessionTicket`（TCP/TLS）或经 1-RTT CRYPTO 流发送（QUIC）；zlwebserver `TlsEngine` 与 QUIC `SessionCache`（默认/站点 provider 共享，256 槽/24h，每 worker 独立）按身份查找票据；ClientHello 的 `pre_shared_key` 经 `psk_key_exchange_modes=psk_dhe_ke` + binder 校验（HKDF `res binder`）命中后走 PSK+ECDHE 恢复握手（ServerHello `pre_shared_key`，PSK 下省略 Certificate/CertificateVerify）；**票据单次消费**：binder 校验通过后由 `accept_fn` 原子核销（清零 PSK 并置失效），重放或并发第二连接回落完整握手；mTLS 下禁用 PSK 回落完整握手；`sw_engine` 门面自身仍未接缓存；QUIC 票据跨 worker 不共享；`h3://` 上游客户端（QuicClientTls）已接 NewSessionTicket 解析/PSK+ECDHE 恢复，worker 维护 16 条按 ip/port/host 隔离的票据缓存供新会话复用 |
-| 0-RTT | **已实现（可选，默认关闭；TCP/TLS 与 HTTP/3 native 服务端）** | `[tls].enable_0rtt=true` 时 TCP/TLS 票据携带 `early_data` 扩展（上限 `[tls].max_early_data`，钳制 ≤65535），QUIC NewSessionTicket 的 `early_data` 扩展按 RFC 9001 固定 `0xffffffff`（由流控限制量）；ClientHello 带 `early_data` 且票据命中并单次核销成功时接受早期数据：TCP 侧派生 `c e traffic` 密钥解密 early 记录（`EndOfEarlyData` 兼容），明文缓存至握手完成后交 HTTP 管线；HTTP/3 侧 `QuicTlsHandshakeProvider` 派生 0-RTT 接收密钥，native 引擎解密 0-RTT 长头报文并以应用 PN 空间处理早期 STREAM/控制流（`CONTROL`/SETTINGS、QPACK、请求流），握手完成前即可派发请求、待 1-RTT 密钥后发出响应；**严格单次票据防重放**：同一票据再次携带 early_data 被拒绝 PSK 并回落完整握手（客户端随后以 1-RTT 重发请求），无 early_data 的重放回落完整握手正常服务；票据缓存为进程内存、按 worker 独立，重启即全失效；公网仍建议仅对幂等请求开启。客户端侧：`h3://` 上游 `QuicClientTls` 支持 ClientHello `early_data`、`c e traffic`/QUIC early tx 密钥派生与 EE 接受校验；native 引擎客户端在 handshaking 阶段以 0-RTT 长头发送 STREAM/控制流/请求，服务端拒绝时把已发 0-RTT 应用包标记丢失并在 1-RTT 重放；`upstream_client` 在票据允许时自动开启并提前启动 H3 控制流与请求流；本机双实例 loopback 已验证服务端 `psk=true/early_accepted=true` 且请求 200 |
+| 0-RTT | **已实现（默认开启；TCP/TLS 与 HTTP/3 native 服务端）** | 默认 `[tls].enable_0rtt=true`（可设 false 关闭）；开启时 TCP/TLS 票据携带 `early_data` 扩展（上限 `[tls].max_early_data`，钳制 ≤65535），QUIC NewSessionTicket 的 `early_data` 扩展按 RFC 9001 固定 `0xffffffff`（由流控限制量）；ClientHello 带 `early_data` 且票据命中并单次核销成功时接受早期数据：TCP 侧派生 `c e traffic` 密钥解密 early 记录（`EndOfEarlyData` 兼容），明文缓存至握手完成后交 HTTP 管线；HTTP/3 侧 `QuicTlsHandshakeProvider` 派生 0-RTT 接收密钥，native 引擎解密 0-RTT 长头报文并以应用 PN 空间处理早期 STREAM/控制流（`CONTROL`/SETTINGS、QPACK、请求流），握手完成前即可派发请求、待 1-RTT 密钥后发出响应；**严格单次票据防重放**：同一票据再次携带 early_data 被拒绝 PSK 并回落完整握手（客户端随后以 1-RTT 重发请求），无 early_data 的重放回落完整握手正常服务；票据缓存为进程内存、按 worker 独立，重启即全失效；公网仍建议仅对幂等请求开启。客户端侧：`h3://` 上游 `QuicClientTls` 支持 ClientHello `early_data`、`c e traffic`/QUIC early tx 密钥派生与 EE 接受校验；native 引擎客户端在 handshaking 阶段以 0-RTT 长头发送 STREAM/控制流/请求，服务端拒绝时把已发 0-RTT 应用包标记丢失并在 1-RTT 重放；`upstream_client` 在票据允许时自动开启并提前启动 H3 控制流与请求流；本机双实例 loopback 已验证服务端 `psk=true/early_accepted=true` 且请求 200 |
 | 客户端认证（mTLS） | **已实现（需配置）** | TCP/TLS 与 HTTP/3/QUIC 均支持 `[tls].client_auth = "require"` + `client_ca_file`：服务端发送 CertificateRequest 并校验客户端 Certificate/CertificateVerify/Finished（QUIC 侧在 EE 后追加 CertificateRequest，`zlquic` 累积多消息客户端握手飞行并交由 `QuicTlsHandshakeProvider` 校验；握手失败连接收敛，不下发 HTTP/3 响应）；支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65 客户端证书（ML-DSA 需 CA 文件提供锚点）；回源 mTLS 通过 `[proxy].upstream_client_cert_file/key_file` 支持（TLS/H2 与 `h3://` QUIC 上游） |
 | 服务端证书 | **由配置提供** | `[tls].cert_file/key_file` 经 `quic_credentials.create` 加载并在握手使用；未配置时 `validate()` 阻断（[20](20-security-hardening.md) §3） |
 | `min_version` | **已移除** | [config.zig](../../src/core/config.zig) 不再解析；旧配置按未知键告警，实际恒为 TLS 1.3 |
@@ -147,7 +147,8 @@
 
 | 配置名 | 套件 | code point |
 |--------|------|-----------|
-| `aes_128_gcm`（默认） | TLS_AES_128_GCM_SHA256 | 0x1301 |
+| `mlkem768_x25519`（默认） | TLS_MLKEM768_X25519_SHA256（后量子混合） | 0xCCA8 |
+| `aes_128_gcm`（可选） | TLS_AES_128_GCM_SHA256 | 0x1301 |
 | `aes_256_gcm` | TLS_AES_256_GCM_SHA384 | 0x1302 |
 | `chacha20_poly1305` | TLS_CHACHA20_POLY1305_SHA256 | 0x1303 |
 | `sm4_gcm` | TLCP/TLS1.3 SM4-GCM-SM3 | 0x00C6 |

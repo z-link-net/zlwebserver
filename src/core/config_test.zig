@@ -115,7 +115,7 @@ test "config: load config path works" {
     try std.testing.expectEqual(@as(u32, 16384), cfg.max_concurrent_streams);
     try std.testing.expectEqual(true, cfg.tls.enabled);
     try std.testing.expectEqual(@as(u16, 8443), cfg.tls.port);
-    try std.testing.expectEqualStrings("aes_128_gcm", cfg.tls.cipher_suite);
+    try std.testing.expectEqualStrings("mlkem768_x25519", cfg.tls.cipher_suite);
 }
 
 test "config: [guard] section parses with fail-safe defaults and max_body_bytes override" {

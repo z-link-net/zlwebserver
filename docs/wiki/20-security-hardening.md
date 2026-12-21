@@ -32,15 +32,15 @@
 | 项 | 事实 | 位置 |
 |----|------|------|
 | 协议版本 | **仅 TLS 1.3**；`min_version` 已移除（旧键按未知键告警，写 1.2 也无效） | [tls_engine.zig](../../src/protocol/tls/tls_engine.zig)、[15](15-limitations-roadmap.md) §2 |
-| 可选套件 | `aes_128_gcm`（默认）/`aes_256_gcm`/`chacha20_poly1305`/`sm4_gcm`/`mlkem768_x25519` | [tls_engine.zig](../../src/protocol/tls/tls_engine.zig) `parseCipherSuite` |
-| **套件名拼错** | **静默回落 `aes_128_gcm_sha256`**，不报错 | 同上 `parseCipherSuite` 的 `else` 分支 |
+| 可选套件 | `mlkem768_x25519`（默认，后量子混合）/`aes_128_gcm`/`aes_256_gcm`/`chacha20_poly1305`/`sm4_gcm`（经典与国密仅显式可选） | [tls_engine.zig](../../src/protocol/tls/tls_engine.zig) `parseCipherSuite` |
+| **套件名拼错** | **静默回落后量子默认 `mlkem768_x25519_sha256`**，不报错 | 同上 `parseCipherSuite` 的 `else` 分支 |
 | 记录层 | 入向记录超 RFC 上限 fail-closed 断连；出向按 16KiB 分片 | tls_engine 的 `MAX_RECORD_WIRE` 校验、[06](06-protocols.md) §4.2 |
 | **实际出示的证书** | 由 `[tls].cert_file` 经 `quic_credentials.create` 加载，握手 `buildServerHelloResponseWithChain` 使用该证书链；仓库样例为 `certs/server.crt`（ECDSA P-256，CN=`TEST-ONLY-INSECURE-localhost`） | [tls_engine.zig](../../src/protocol/tls/tls_engine.zig) `setup`、[quic_credentials.zig](../../src/core/quic_credentials.zig) |
 | `[tls].cert_file` / `key_file` / `ocsp_file` | **参与握手**：`setup` 校验并加载证书链/私钥（EC 链 ≤7600B，ML-DSA 叶+CA/中间 CA 链 ≤12000B；EC 私钥走 OpenSSL 链校验，ML-DSA 由 zlcore 纯 Zig 加载；支持 OCSP `ocsp_file` staple；不支持真实/公共 CA 生态），握手使用加载的 `cert_entries`/`ocsp_response` 或单证书 `cert_der` | [tls_engine.zig](../../src/protocol/tls/tls_engine.zig) `setup`、[quic_credentials.zig](../../src/core/quic_credentials.zig) |
 | 仓库 `certs/` | 自签 **ECDSA P-256**、CN=`TEST-ONLY-INSECURE-localhost`、明文注明 TEST-ONLY-INSECURE；作为 `[tls].cert_file/key_file` 时直接生效，仅供测试/mock 夹具 | [certs/](../../certs/)、`openssl x509 -in certs/server.crt -noout -subject -dates` |
 | 私钥权限 | `server.key` 为 **0600** | `ls -l certs/` 实测 |
 | 证书过期行为 | EC/OpenSSL 路径由 `quic_credentials.create` 对 notBefore/notAfter 严格校验；ML-DSA 单证书路径校验自签签名、公私钥匹配与 notBefore/notAfter，过期或未生效均拒绝；zlcore 内置证书仅用于未注入凭据的测试/回退路径 | `quic_credentials.zig`、`tls_cert.zig` |
-| mTLS / 会话恢复 / 0-RTT / OCSP | mTLS 已实现（TCP/TLS 与 HTTP/3/QUIC，含实验性 ML-DSA-65 客户端证书）；会话恢复已实现（256 槽内存票据缓存/24h）；0-RTT 默认关闭，开启后票据单次消费（binder 校验后原子核销，重放/并发回落完整握手）；OCSP staple 支持（需 `[tls].ocsp_file`） | [14](14-protocol-compliance.md) §4 |
+| mTLS / 会话恢复 / 0-RTT / OCSP | mTLS 已实现（TCP/TLS 与 HTTP/3/QUIC，含实验性 ML-DSA-65 客户端证书）；会话恢复已实现（256 槽内存票据缓存/24h）；0-RTT 默认开启，票据单次消费（binder 校验后原子核销，重放/并发回落完整握手）；OCSP staple 支持（需 `[tls].ocsp_file`） | [14](14-protocol-compliance.md) §4 |
 
 **实测对照**（posix 构建）：
 
@@ -56,7 +56,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 1. **mTLS（可选）**：`[tls].client_auth = "require"` + `client_ca_file` 强制客户端证书，服务端校验客户端证书链与 CertificateVerify；支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65（ML-DSA 需 `client_ca_file` 提供 ML-DSA 锚点）；同时覆盖 TCP/TLS 与 HTTP/3/QUIC。
 2. **换证可替换 `[tls].cert_file` / `key_file` 后发送 SIGHUP 热加载（TCP/TLS）**：新握手立即使用新凭据，存量连接按引用计数继续完成；HTTP/3 各 Worker 在下一轮事件循环重建 QUIC provider，引擎与连接状态不变。文件需存在且可读、EC 链 ≤7600B、ML-DSA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链）；`ocsp_file` 可随叶证书下发 OCSP staple；zlcore 内置证书仅用于未注入凭据的测试/回退路径。
 3. 用 **`openssl s_client` 看实际出示的证书与协商套件**，不要看启动日志：`TLS 引擎初始化成功…` 是 `std.log.info`（默认 `.warn` 下不可见），且打印的是配置名而非实际出示证书。
-4. 若要求国密/后量子，分别设 `sm4_gcm` / `mlkem768_x25519` 并用目标客户端实测握手。
+4. 默认即后量子混合 `mlkem768_x25519`；国密/经典套件（`sm4_gcm` / `aes_128_gcm` 等）仅作为可选显式配置并用目标客户端实测握手。
 5. 明文 8080 若不对外，用主机防火墙只放行 8443/9443。
 
 ## 4. 访问控制（IP 维度）
@@ -113,11 +113,11 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 | 无法限制监听地址 | 无 bind 配置，`listenOnAllShards` | 主机防火墙 / netns / LB |
 | 未知来源策略 | 默认 `unknown_peer="reject"`；新 daemon 的 zlstack IPv4/IPv6 已知对端正常匹配，仅旧 daemon 为 `peer_known=false` | 需明确未知来源是拒绝还是放行；旧 daemon 按 IP 防护用 posix 后端/上游 ACL |
 | **证书链上限（TCP 单记录）** | EC 链 >7600B 或 ML-DSA 链 >12000B → `TlsCertificateChainTooLarge` | 裁剪中间证书、改用单证书，或前置网关终止 TLS |
-| 套件名静默回落 | `parseCipherSuite` 的 `else` → `aes_128_gcm_sha256` | 用 `openssl s_client` 核对实际协商套件 |
+| 套件名静默回落 | `parseCipherSuite` 的 `else` → `mlkem768_x25519_sha256` | 用支持混合 KEX 的客户端核对实际协商套件 |
 | 访问日志默认关闭且字段少 | `[access_log].enabled=false` | 前置网关审计 |
 | 无安全响应头（nosniff/CSP/HSTS） | 全仓 grep 无命中 | 前置层 `add_header` |
 | 代理上游为明文 TCP | 桥只做字节转发，不校验上游 TLS | 上游同机/内网；或前置 TLS 终止 |
-| 0-RTT 票据重放防护为单次核销（默认关闭） | [14](14-protocol-compliance.md) §4 | 保持 `enable_0rtt=false`，或仅对幂等请求启用；票据按 worker 独立，跨 worker 未知票据直接回落完整握手 |
+| 0-RTT 票据重放防护依赖单次核销（默认开启） | [14](14-protocol-compliance.md) §4 | 票据按 worker 独立，跨 worker 未知票据直接回落完整握手；对非幂等端点或强合规场景显式设 `enable_0rtt=false`，或置于仅幂等请求的入口之后 |
 | 精确路由不按方法分派（静态已实现 405/OPTIONS，`HEAD` 三协议只回头部） | [16](16-http-api-reference.md) §5 | 不依赖精确路由的方法做鉴权判断 |
 
 ## 9. 生产硬化清单（按顺序执行）
@@ -130,7 +130,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 **配置**
 - [ ] **确认证书来源**：`[tls].cert_file/key_file` 指向预期证书，且 `openssl s_client` 出示的 CN 与之一致。
 - [ ] **确认证书未过期**：`quic_credentials.create` 启动时校验 notBefore/notAfter，过期会拒绝加载。
-- [ ] `[tls].cipher_suite` 显式设置，并用 `openssl s_client` 确认实际协商套件（拼错会静默回落 `aes_128_gcm`）。
+- [ ] `[tls].cipher_suite` 默认 `mlkem768_x25519`；仅兼容旧客户端时显式设为 `aes_128_gcm`（拼错会静默回落后量子默认）。
 - [ ] `[guard]` 开启全局 `rate` + `per_ip_rate`（需 posix 后端才有真实 IP）。
 - [ ] `[firewall]` 填黑名单并 `kill -HUP` 热更（`max_entries` 上限，默认 1024 条）。
 - [ ] `static_root` 指向只读目录，内容来源可信。

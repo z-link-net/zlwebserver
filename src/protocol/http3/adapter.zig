@@ -292,16 +292,21 @@ pub const Http3Adapter = struct {
         h3_resp.body = if (method == .HEAD) &.{} else unified_resp.body;
         h3_resp.body_stable = method != .HEAD and unified_resp.body_stable;
         if (unified_resp.headers.len == 0) {
+            // HTTP/3 响应已走 H3，不需要再通过 Alt-Svc 通告 h3；保持最小响应头，
+            // 形状与 zlquic PortTemplates 的无 Alt-Svc 预编码模板一致以保留快路径。
             g_default_resp_headers[0] = .{ .name = "content-type", .value = "text/plain" };
-            g_default_resp_headers[1] = .{ .name = "alt-svc", .value = server_ctx.alt_svc.h3Value() };
-            h3_resp.headers = g_default_resp_headers[0..2];
+            h3_resp.headers = g_default_resp_headers[0..1];
         } else {
-            const copy_len = @min(unified_resp.headers.len, g_custom_resp_headers.len, server_ctx.h3_response_header_limit);
-            for (unified_resp.headers[0..copy_len], 0..) |hd, i| {
+            const max_copy = @min(unified_resp.headers.len, g_custom_resp_headers.len, server_ctx.h3_response_header_limit);
+            var copy_len: usize = 0;
+            for (unified_resp.headers[0..max_copy]) |hd| {
+                // H3 响应无需 Alt-Svc（客户端已在 H3 上），剔除以减少 QPACK 编码与线开销。
+                if (std.ascii.eqlIgnoreCase(hd.name, "alt-svc")) continue;
                 // RFC 9114 §4.2 / RFC 9113：HTTP/3 头字段名必须小写。
-                const name_len = @min(hd.name.len, g_custom_resp_name_slots[i].len);
-                for (hd.name[0..name_len], 0..) |ch, j| g_custom_resp_name_slots[i][j] = std.ascii.toLower(ch);
-                g_custom_resp_headers[i] = .{ .name = g_custom_resp_name_slots[i][0..name_len], .value = hd.value };
+                const name_len = @min(hd.name.len, g_custom_resp_name_slots[copy_len].len);
+                for (hd.name[0..name_len], 0..) |ch, j| g_custom_resp_name_slots[copy_len][j] = std.ascii.toLower(ch);
+                g_custom_resp_headers[copy_len] = .{ .name = g_custom_resp_name_slots[copy_len][0..name_len], .value = hd.value };
+                copy_len += 1;
             }
             h3_resp.headers = g_custom_resp_headers[0..copy_len];
         }
@@ -378,7 +383,8 @@ test "adapter: Http3Adapter static file response carries entity headers" {
             try std.testing.expectEqualStrings("text/css", hd.value);
         }
     }
-    try std.testing.expect(saw_etag and saw_ct and saw_alt_svc);
+    try std.testing.expect(saw_etag and saw_ct);
+    try std.testing.expect(!saw_alt_svc);
 }
 
 test "adapter: Http3Adapter request headers passed through to unified view" {
@@ -417,9 +423,9 @@ test "adapter: Http3Adapter alt-svc port is configurable" {
     var h3_req = http3_server.Request{ .method = "GET", .path = "/" };
     var h3_resp = http3_server.Response{};
     try Http3Adapter.dispatch(null, &h3_req, &h3_resp, std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 2), h3_resp.headers.len);
-    try std.testing.expectEqualStrings("alt-svc", h3_resp.headers[1].name);
-    try std.testing.expectEqualStrings("h3=\":9443\"; ma=86400; persist=1", h3_resp.headers[1].value);
+    try std.testing.expectEqual(@as(usize, 1), h3_resp.headers.len);
+    try std.testing.expectEqualStrings("content-type", h3_resp.headers[0].name);
+    try std.testing.expectEqualStrings("text/plain", h3_resp.headers[0].value);
 }
 
 test "adapter: Http3Adapter end-to-end full frame pipeline with QPACK" {

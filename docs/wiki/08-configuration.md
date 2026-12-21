@@ -49,7 +49,9 @@
 | `idle_timeout_ms` | u64 | 10000 | 本端通告的 `max_idle_timeout`；0 = 不宣告空闲超时 |
 | `initial_rtt_ms` | u64 | 2 | RFC 9002 初始 RTT 猜测，必须 > 0 |
 | `max_ack_delay_ms` | u64 | 1 | RFC 9000 `max_ack_delay`，必须 < 2^21 |
-| `ack_frequency` | u32 | 4 | 每 N 个包确认一次，取值 1..=255 |
+| `ack_frequency` | u32 | 4 | 每 N 个包确认一次，取值 1..=255（native 与 ngtcp2 均已接线） |
+| `enable_pacing` | bool | true | native 引擎 send pacing 开关；压测 H3 小响应可显式关闭（ngtcp2 内部恒定开启） |
+| `pacing_burst_packets` | u16 | 4 | pacing 门控打开后单轮允许连续发送的数据报数（≥1），放宽小响应突发 |
 | `initial_ptu` | u16 | 1472 | 初始路径 MTU，取值范围 `[1200, 1536]`（不得超过 worker 出站槽位上限） |
 | `max_ptu` | u16 | 1472 | 本端可接收的最大 UDP 载荷，必须 ≥ `initial_ptu` 且 ≤ 65527 |
 
@@ -78,11 +80,11 @@
 | `port` | 8443 | 8443 | HTTPS 监听端口 |
 | `cert_file` / `key_file` | `""` | `certs/server.*` | PEM 路径；启动与 SIGHUP 热更阶段执行物理文件存在性与读权限严格校验 |
 | `min_version` | — | — | **已移除**：引擎恒为 TLS 1.3；旧配置出现时按未知键告警 |
-| `cipher_suite` | `"aes_128_gcm"` | 同 | 5 选 1：`aes_128_gcm` / `aes_256_gcm` / `chacha20_poly1305` / `sm4_gcm` / `mlkem768_x25519`（套件表见 [06-协议栈](06-protocols.md) §4.3） |
+| `cipher_suite` | `"mlkem768_x25519"` | 同 | 默认后量子混合 `mlkem768_x25519`；经典/国密 `aes_128_gcm` / `aes_256_gcm` / `chacha20_poly1305` / `sm4_gcm` 仅作显式可选项（套件表见 [06-协议栈](06-protocols.md) §4.3） |
 | `prefer_hardware_offload` | — | — | **已移除**：加密卸载未接线；旧配置出现时按未知键告警 |
 | `client_auth` | `"off"` | — | `off` / `none` / `require`；`require` 时服务端发送 CertificateRequest 并强制客户端证书 |
 | `client_ca_file` | `""` | — | 客户端证书 CA（PEM，可含多张）；`client_auth=require` 时必填且须可读 |
-| `enable_0rtt` | bool | false | —（关闭） | TLS 1.3 0-RTT 早期数据开关（TCP/TLS 与 HTTP/3 下游 native QUIC 服务端）：开启后票据携带 `early_data` 扩展，命中票据且 ClientHello 请求时接受早期数据；票据单次消费（binder 校验后原子核销，重放/并发回落完整握手），仍建议仅对幂等请求启用；QUIC 票据 `early_data` 按 RFC 9001 固定 `0xffffffff`、实际由 QUIC 流控限制 |
+| `enable_0rtt` | bool | true | —（开启） | TLS 1.3 0-RTT 早期数据开关（TCP/TLS 与 HTTP/3 下游 native QUIC 服务端）：默认开启，票据携带 `early_data` 扩展，命中票据且 ClientHello 请求时接受早期数据；票据单次消费（binder 校验后原子核销，重放/并发回落完整握手），仍建议仅对幂等请求启用；QUIC 票据 `early_data` 按 RFC 9001 固定 `0xffffffff`、实际由 QUIC 流控限制；可设 `false` 关闭 |
 | `max_early_data` | u32 | 16384 | —（同默认） | TCP/TLS 单张票据允许的 0-RTT 早期数据上限（字节），运行时钳制 ≤65535；HTTP/3 由 QUIC 流控限制 |
 
 mTLS 同时覆盖 TCP/TLS 与 HTTP/3/QUIC（`client_auth=require` 可与 `enable_http3=true` 同时开启；QUIC 侧在 EE 后发送 CertificateRequest，校验客户端 Certificate/CertificateVerify/Finished）。客户端证书支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65（ML-DSA 走 `client_ca_file` 锚点路径）；CertificateRequest 不携带 CA 名称提示。CA 在启动期预加载为信任库，握手只做内存校验；mTLS 模式/CA 变更需重启（QUIC 站点证书热加载会保留 mTLS 配置）。
@@ -347,7 +349,7 @@ allow_unknown_peer = false
 | `ZLWEBSERVER_ALT_SVC_MAX_AGE_SECS` / `ZLWEBSERVER_ALT_SVC_PERSIST` | Alt-Svc `ma` / `persist` | 86400 / true |
 | `ZLWEBSERVER_DNS_TIMEOUT_MS` | 上游域名解析超时（同 `[proxy].dns_timeout_ms`） | 5000 |
 | `ZLWEBSERVER_TCP_CLEANUP_INTERVAL_MS` / `ZLWEBSERVER_QUIC_CLEANUP_INTERVAL_MS` | TCP/QUIC 清理节拍（同 `[tuning]`） | 10 / 1 |
-| `ZLWEBSERVER_QUIC_IDLE_TIMEOUT_MS` / `ZLWEBSERVER_QUIC_INITIAL_RTT_MS` / `ZLWEBSERVER_QUIC_MAX_ACK_DELAY_MS` / `ZLWEBSERVER_QUIC_ACK_FREQUENCY` / `ZLWEBSERVER_QUIC_INITIAL_PTU` / `ZLWEBSERVER_QUIC_MAX_PTU` | `[quic]` 传输参数 | 同 `[quic]` 表 |
+| `ZLWEBSERVER_QUIC_IDLE_TIMEOUT_MS` / `ZLWEBSERVER_QUIC_INITIAL_RTT_MS` / `ZLWEBSERVER_QUIC_MAX_ACK_DELAY_MS` / `ZLWEBSERVER_QUIC_ACK_FREQUENCY` / `ZLWEBSERVER_QUIC_ENABLE_PACING` / `ZLWEBSERVER_QUIC_PACING_BURST_PACKETS` / `ZLWEBSERVER_QUIC_INITIAL_PTU` / `ZLWEBSERVER_QUIC_MAX_PTU` | `[quic]` 传输参数 | 同 `[quic]` 表 |
 | `ZLWEBSERVER_PROXY_MAX_UPSTREAMS` / `ZLWEBSERVER_PROXY_UNHEALTHY_AFTER` | 上游表上限 / 不健康阈值 | 64 / 3 |
 | `ZLWEBSERVER_PROXY_DNS_POLL_INTERVAL_US` / `ZLWEBSERVER_PROXY_DNS_RETRY_INTERVAL_US` | 用户态 DNS 轮询/重试间隔 | 1000 / 500 |
 | `ZLWEBSERVER_GUARD_PER_IP_SLOTS` / `ZLWEBSERVER_GUARD_PER_IP_PROBE` | per-IP 桶槽数 / 探测上限 | 4096 / 16 |

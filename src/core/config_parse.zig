@@ -261,6 +261,8 @@ fn parseQuicSection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"initial_rtt_ms"}, .field = "initial_rtt_ms", .kind = .u64 },
         .{ .names = &.{"max_ack_delay_ms"}, .field = "max_ack_delay_ms", .kind = .u64 },
         .{ .names = &.{"ack_frequency"}, .field = "ack_frequency", .kind = .u32 },
+        .{ .names = &.{"enable_pacing"}, .field = "enable_pacing", .kind = .boolean },
+        .{ .names = &.{"pacing_burst_packets"}, .field = "pacing_burst_packets", .kind = .u16 },
         .{ .names = &.{"initial_ptu"}, .field = "initial_ptu", .kind = .u16 },
         .{ .names = &.{"max_ptu"}, .field = "max_ptu", .kind = .u16 },
     };

@@ -35,7 +35,7 @@ pub const SessionTicket = struct {
     id: [32]u8 = [_]u8{0} ** 32,
     psk: [48]u8 = [_]u8{0} ** 48,
     psk_len: u8 = 0,
-    cipher: CipherSuite = .aes_128_gcm_sha256,
+    cipher: CipherSuite = .mlkem768_x25519_sha256,
     expires_ns: u64 = 0,
     max_early_data: u32 = 0,
     age_add: u32 = 0,
@@ -93,7 +93,7 @@ pub const TlsEngine = struct {
     allocator: std.mem.Allocator,
     enabled: bool = false,
     port: u16 = config_types.default_https_port,
-    cipher_suite: CipherSuite = .aes_128_gcm_sha256,
+    cipher_suite: CipherSuite = .mlkem768_x25519_sha256,
     client_auth_required: bool = false,
     client_ca_buf: [std.fs.max_path_bytes]u8 = undefined,
     client_ca_len: usize = 0,
@@ -115,7 +115,13 @@ pub const TlsEngine = struct {
     site_cred_count: usize = 0,
 
     pub fn parseCipherSuite(name: []const u8) CipherSuite {
-        if (std.ascii.eqlIgnoreCase(name, "aes_256_gcm") or
+        if (std.ascii.eqlIgnoreCase(name, "aes_128_gcm") or
+            std.ascii.eqlIgnoreCase(name, "aes128") or
+            std.ascii.eqlIgnoreCase(name, "TLS_AES_128_GCM_SHA256") or
+            std.ascii.eqlIgnoreCase(name, "aes_128_gcm_sha256"))
+        {
+            return .aes_128_gcm_sha256;
+        } else if (std.ascii.eqlIgnoreCase(name, "aes_256_gcm") or
             std.ascii.eqlIgnoreCase(name, "aes256") or
             std.ascii.eqlIgnoreCase(name, "TLS_AES_256_GCM_SHA384") or
             std.ascii.eqlIgnoreCase(name, "aes_256_gcm_sha384"))
@@ -142,7 +148,8 @@ pub const TlsEngine = struct {
         {
             return .mlkem768_x25519_sha256;
         } else {
-            return .aes_128_gcm_sha256;
+            // 未知/空名称默认走后量子混合套件，经典套件仅显式配置启用。
+            return .mlkem768_x25519_sha256;
         }
     }
 
@@ -151,7 +158,7 @@ pub const TlsEngine = struct {
             .allocator = allocator,
             .enabled = false,
             .port = config_types.default_https_port,
-            .cipher_suite = .aes_128_gcm_sha256,
+            .cipher_suite = .mlkem768_x25519_sha256,
         };
         for (&engine.shards) |*shard| {
             shard.* = .{

@@ -76,11 +76,11 @@ HEAD 请求三协议均只回头部：H1 由 pipeline 的 `trimBodyForHead` 裁�
 
 | 配置名（toml） | 套件 | Code Point |
 |----------------|------|-----------|
-| `aes_128_gcm`（默认） | TLS_AES_128_GCM_SHA256 | 0x1301 |
+| `mlkem768_x25519`（默认） | TLS_MLKEM768_X25519_SHA256（后量子混合） | 0xCCA8 |
+| `aes_128_gcm`（可选） | TLS_AES_128_GCM_SHA256 | 0x1301 |
 | `aes_256_gcm` | TLS_AES_256_GCM_SHA384 | 0x1302 |
 | `chacha20_poly1305` | TLS_CHACHA20_POLY1305_SHA256 | 0x1303 |
 | `sm4_gcm` | TLCP/TLS1.3 SM4-GCM-SM3（国密，GB/T 38636-2020） | 0x00C6 |
-| `mlkem768_x25519` | TLS_MLKEM768_X25519_SHA256（NIST 后量子混合） | 0xCCA8 |
 
 `parseCipherSuite` 接受多种别名写法（大小写不敏感，如 `mlkem768`/`x25519_mlkem768`/全称，见 `parseCipherSuite`）。国密原语 `Sm3 / Sm4Gcm` 与后量子 `MlKem768` 及 SM3-HKDF 系列由 zlcore sm_crypto 提供；记录层 nonce 按 RFC 8446 §5.3（IV XOR seq_num）。服务端证书签名支持 ECDSA P-256 与实验性 ML-DSA-65（单张自签），可与后量子 KEX 独立组合。
 

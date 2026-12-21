@@ -283,7 +283,7 @@ test "tls_engine: TlsEngine init and conn lifecycle" {
 
 test "tls_engine: TlsEngine parseCipherSuite" {
     try std.testing.expectEqual(CipherSuite.aes_128_gcm_sha256, TlsEngine.parseCipherSuite("aes_128_gcm"));
-    try std.testing.expectEqual(CipherSuite.aes_128_gcm_sha256, TlsEngine.parseCipherSuite("unknown_fallback"));
+    try std.testing.expectEqual(CipherSuite.mlkem768_x25519_sha256, TlsEngine.parseCipherSuite("unknown_fallback"));
     try std.testing.expectEqual(CipherSuite.aes_256_gcm_sha384, TlsEngine.parseCipherSuite("aes_256_gcm"));
     try std.testing.expectEqual(CipherSuite.aes_256_gcm_sha384, TlsEngine.parseCipherSuite("TLS_AES_256_GCM_SHA384"));
     try std.testing.expectEqual(CipherSuite.chacha20_poly1305_sha256, TlsEngine.parseCipherSuite("chacha20_poly1305"));

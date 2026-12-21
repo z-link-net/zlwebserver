@@ -13,6 +13,12 @@ const zlcore = @import("zlcore");
 const socket = zlcore.impl.socket;
 const metrics = @import("metrics.zig");
 
+/// 高频诊断日志开关：默认关闭，仅在显式设置 ZLWEBSERVER_PATH_DIAG 时输出。
+/// 仅在每秒报告点调用，直接查询环境变量，不新增模块级缓存状态。
+fn pathDiagEnabled() bool {
+    return std.c.getenv("ZLWEBSERVER_PATH_DIAG") != null;
+}
+
 var prev_created: u64 = 0;
 var prev_destroyed: u64 = 0;
 var prev_rx_packets: u64 = 0;
@@ -53,7 +59,7 @@ pub fn logReport() void {
 
     logDiagnosticMetrics(stats.active, conn, agg, task_queue_enqueue_fail, backend);
     logLifecycleMetrics(lifecycle);
-    logWorkerPathDiag(shared.global_state.workers);
+    if (pathDiagEnabled()) logWorkerPathDiag(shared.global_state.workers);
 }
 
 /// 距上次报告的时间窗口（秒）；首次调用固定按 1s 计算。

@@ -518,6 +518,7 @@ pub const Config = struct {
         if (self.quic.ack_frequency == 0 or self.quic.ack_frequency > 255) {
             return error.InvalidQuicAckFrequency;
         }
+        if (self.quic.pacing_burst_packets == 0) return error.InvalidQuicPacingBurst;
         if (self.quic.initial_ptu < 1200 or
             self.quic.max_ptu < self.quic.initial_ptu or
             self.quic.max_ptu > 65527)

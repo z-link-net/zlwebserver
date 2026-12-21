@@ -714,7 +714,7 @@ fn fillStaticHeaders(
     content_encoding: []const u8,
 ) void {
     var n: usize = 0;
-    const date = static_meta.formatHttpDate(nowSecsRouter(), &g_static_date);
+    const date = static_meta.formatHttpDateCached(nowSecsRouter(), &g_static_date);
     const mtime_secs: i64 = @intCast(@divFloor(meta.mtime, std.time.ns_per_s));
     const lm = static_meta.formatHttpDate(mtime_secs, &g_static_lm);
     const etag = static_meta.makeEtag(meta.mtime, meta.size, &g_static_etag);

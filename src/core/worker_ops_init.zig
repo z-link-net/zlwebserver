@@ -241,6 +241,7 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                     return err;
                 };
                 wrapper.* = cert_provider_mod.SwappableProvider.init(allocator, hs_provider);
+                wrapper.setCipherSuite(@import("../protocol/tls/tls_engine.zig").TlsEngine.parseCipherSuite(cfg.tls.cipher_suite));
                 self.quic_cert_provider = wrapper;
                 errdefer {
                     wrapper.deinit();
@@ -279,6 +280,8 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                     .initial_rtt_ms = quic_params.initial_rtt_ms,
                     .max_ack_delay_ms = quic_params.max_ack_delay_ms,
                     .ack_frequency = @intCast(quic_params.ack_frequency),
+                    .enable_pacing = quic_params.enable_pacing,
+                    .pacing_burst_packets = quic_params.pacing_burst_packets,
                     .initial_ptu = quic_params.initial_ptu,
                     .max_ptu = quic_params.max_ptu,
                     .max_connection_id_length = quic_cid_len,
