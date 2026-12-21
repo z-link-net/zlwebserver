@@ -111,7 +111,7 @@ openssl s_client -connect 127.0.0.1:8443 -brief
 |------|------|------|
 | 无认证/鉴权 | 全仓无 Authorization 处理；plugins 未接线 | 前置网关 / 自研 Handler |
 | 无法限制监听地址 | 无 bind 配置，`listenOnAllShards` | 主机防火墙 / netns / LB |
-| firewall 默认放行未知来源 | zlstack 后端 `peer_known=false`；`unknown_peer="allow"` 为默认 | 需明确选择 `unknown_peer="reject"` 的整体拒绝语义，或用 posix 后端/上游 ACL |
+| 未知来源策略 | 默认 `unknown_peer="reject"`；新 daemon 的 zlstack IPv4/IPv6 已知对端正常匹配，仅旧 daemon 为 `peer_known=false` | 需明确未知来源是拒绝还是放行；旧 daemon 按 IP 防护用 posix 后端/上游 ACL |
 | **证书链上限（TCP 单记录）** | EC 链 >7600B 或 ML-DSA 链 >12000B → `TlsCertificateChainTooLarge` | 裁剪中间证书、改用单证书，或前置网关终止 TLS |
 | 套件名静默回落 | `parseCipherSuite` 的 `else` → `aes_128_gcm_sha256` | 用 `openssl s_client` 核对实际协商套件 |
 | 访问日志默认关闭且字段少 | `[access_log].enabled=false` | 前置网关审计 |

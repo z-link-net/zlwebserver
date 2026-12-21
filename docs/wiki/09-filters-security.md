@@ -21,7 +21,7 @@ rate_limit 令牌桶的**接线层**（P1 修复：TokenBucketFilter 此前造�
 ## 3. Firewall L3/L4（[filter/firewall.zig](../../src/filter/firewall.zig)）
 
 - 对端 **IPv4 黑名单**（一期仅 IPv4），上限 `max_blacklist = 1024`，`parseIp4` 点分解析。
-- 判定接口：`allowCtx(ctx)`（H1/H2）、`allowPeer(ip4, peer_known)`（H3）；身份未知（`peer_known=false`）默认放行，`[firewall] unknown_peer="reject"` 且 `enabled=true` 时拒绝。zlstack 后端一期对端地址不可得，拒绝策略可能覆盖全部请求；无法表示为 IPv4 的来源亦同。
+- 判定接口：`allowCtx(ctx)`（H1/H2）、`allowPeer(ip4, peer_known)`（H3）；`[firewall] enabled=false`（默认）时全部放行；`enabled=true` 时身份未知（`peer_known=false`）按 `unknown_peer` 处理（默认 `"reject"`，显式 `"allow"` 才放行）。zlstack 后端在 daemon peer passthrough v2 下 IPv4/IPv6 对端可用；仅旧 daemon 连接为身份未知（blacklist 不生效，默认 `unknown_peer=reject`/非空 `allowlist` 会拒绝并打印 `[WARN]`）；无法表示为 IPv4/IPv6 的来源亦同。
 - 拒绝响应：H1 明文 `403 Forbidden` + close；H2/H3 帧内/结构化 403。
 - 默认 `enabled=false` 空表 → 恒允许。
 

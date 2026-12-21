@@ -163,7 +163,7 @@
 | [zlwebserver.toml](../../zlwebserver.toml) | 8 worker / TLS 启用 / tuning 深调的生产形态样例 |
 | [www/](../../www/) | 默认静态根（index.html、style.css） |
 | [certs/](../../certs/) | 自签测试证书（CN=TEST-ONLY-INSECURE-localhost） |
-| `start_webserver.sh` / `run_bench.sh` / `bench_af_xdp.sh` / `bench_tap_vs_xdp.sh` / `scripts/proxy_e2e_check.sh` | 启停与验证脚本（[10](10-observability-operations.md) §7） |
+| `start_webserver.sh` / `run_bench.sh` / `bench_af_xdp.sh` / `bench_tap_vs_xdp.sh` / `scripts/proxy_e2e_check.sh` | 启停与验证脚本（[10](10-observability-operations.md) §7）；`bench_af_xdp.sh` 为参数化安全版（隔离 pin 目录、管理网卡护栏，语法/护栏自检见 `scripts/check_bench_scripts.sh`） |
 | [docs/](../) | 本 wiki 之前的主题文档（guide/architecture/config/operations/tuning/proxy 设计/接口对齐/数据流，中英双份） |
 
 ## 3. 术语表

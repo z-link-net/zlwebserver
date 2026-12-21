@@ -69,7 +69,7 @@ ZLWEBSERVER_WATCHDOG|streak={d}|active={d}|total={d}|rx={d}|tx={d}
 | 生产启动（zlstack/AF_XDP） | `bash start_webserver.sh`（内嵌绝对路径；启停细节亦见 `zlstack/scripts/ops/start_af_xdp.sh`） |
 | 本地快速起测 | `bash run_bench.sh`（设大页 + 单实例） |
 | 代理端到端自检 | `bash scripts/proxy_e2e_check.sh`（回源/精确路由不劫持/502/健康检查自愈/WS 透传/netem RTT/c=50 并发/多上游容灾，8 项） |
-| 模块基准 | `bash bench_af_xdp.sh` / `bash bench_tap_vs_xdp.sh` |
+| 模块基准 | `bash bench_af_xdp.sh --interface <data-iface> --target-ip <sut-ip>`（隔离 pin 目录；默认路由网卡默认拒绝）/ `bash bench_tap_vs_xdp.sh` |
 | 阶梯压测（全链路） | `../zlstack/scripts/bench/http/run_stepped_bench.sh` |
 
 ## 8. 故障排查速查

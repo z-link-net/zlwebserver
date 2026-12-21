@@ -2,7 +2,8 @@
 // ============================================================================
 // 接线现状：
 // - 对端地址经 zlcore socket trait peerAddr(conn_id) → RequestContext.peer_*；
-//   posix 后端支持 IPv4 与原生 IPv6，zlstack（AF_XDP）一期间隙返回 null → 身份未知。
+//   posix 后端支持 IPv4 与原生 IPv6；zlstack 经 daemon peer passthrough v2 提供 IPv4
+//   （旧 daemon 或 IPv6 连接仍返回 null → 身份未知）。
 // - pipeline / H2 / H3 统一走 filter/preflight.zig 的前置判定。
 // - 规则语义：deny 命中即拒绝；allowlist 非空时仅允许命中项（未知身份一律拒绝）；
 //   allowlist 为空时未知身份按 unknown_peer 策略处理。

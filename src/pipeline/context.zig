@@ -205,7 +205,7 @@ pub const RequestContext = struct {
     peer_is_v6: bool = false,
     /// 对端端口（网络序）。
     peer_port: u16 = 0,
-    /// 是否已获取对端地址：posix 后端 true；zlstack（AF_XDP）一期 peerAddr 返回
+    /// 是否已获取对端地址：posix 后端 true；zlstack（AF_XDP）需 daemon peer passthrough v2；旧 daemon/IPv6 时
     /// null → false（身份未知 → firewall/guard per-IP 一律放行，不误杀）。
     peer_known: bool = false,
     /// 当前流水线状态

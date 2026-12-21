@@ -102,6 +102,26 @@ pub fn wireStaticServing(server_ctx: *server_context.ServerContext, allocator: s
     std.log.info("static: FileCache ready, prewarmed {d} files", .{static_preloaded});
 }
 
+/// 启动/热加载组合校验：zlstack 后端需要 daemon 支持 peer passthrough v2
+/// 才有对端身份；旧 daemon / IPv6 连接下 peer_known=false，blacklist 不生效，
+/// unknown_peer=reject 或非空 allowlist 会拒绝这些请求。
+pub fn warnFirewallPeerIdentityGap(cfg: *const config.Config) void {
+    if (!cfg.firewall.enabled) return;
+    if (comptime !build_options.enable_zlstack) return;
+    const has_blacklist = cfg.firewall.blacklist.len > 0;
+    const has_allowlist = cfg.firewall.allowlist.len > 0;
+    switch (cfg.firewall.unknown_peer) {
+        .reject => std.log.warn(
+            "[WARN] firewall: backend=zlstack requires daemon peer passthrough v2; when unavailable (old daemon/IPv6) peer_known=false, blacklist is ineffective, and unknown_peer=reject/allowlist={} rejects those TCP requests",
+            .{has_allowlist},
+        ),
+        .allow => std.log.warn(
+            "[WARN] firewall: backend=zlstack requires daemon peer passthrough v2; when unavailable (old daemon/IPv6) peer_known=false, blacklist is ineffective (blacklist_configured={}), allowlist={} rejects unknown peers, unknown_peer=allow passes them",
+            .{ has_blacklist, has_allowlist },
+        ),
+    }
+}
+
 /// 限流与防火墙接线（默认关闭 → 零影响）。
 pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
     const guard = guard_mod.forContext(server_ctx);
@@ -119,11 +139,7 @@ pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config
     // WAF L3/L4：未知对端默认拒绝；确需放行时显式配置 [firewall].unknown_peer = "allow"。
     firewall.setMaxEntries(cfg.firewall.max_entries);
     firewall.configureRules(cfg.firewall.enabled, cfg.firewall.blacklist, cfg.firewall.allowlist, cfg.firewall.unknown_peer);
-    if (cfg.firewall.enabled and cfg.firewall.unknown_peer == .allow) {
-        std.log.warn("firewall: unknown peer identities are explicitly allowed to bypass the blacklist", .{});
-    } else if (cfg.firewall.enabled and cfg.firewall.unknown_peer == .reject) {
-        std.log.warn("firewall: rejecting peers without peer identity; zlstack paths must provide peer metadata or explicitly set unknown_peer=allow", .{});
-    }
+    warnFirewallPeerIdentityGap(cfg);
 }
 
 /// 静态重定向接线（[[redirects]]）：规则快照进 ServerContext 静态池（重启生效）。

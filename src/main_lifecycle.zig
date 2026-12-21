@@ -242,8 +242,7 @@ fn applyHotReload(server_ctx: *server_context.ServerContext) void {
             guard_mod.global.configurePerIp(nc.guard.per_ip_rate, nc.guard.per_ip_burst);
             firewall_mod.global.setMaxEntries(nc.firewall.max_entries);
             firewall_mod.global.configureRules(nc.firewall.enabled, nc.firewall.blacklist, nc.firewall.allowlist, nc.firewall.unknown_peer);
-            if (nc.firewall.enabled and nc.firewall.unknown_peer == .allow) std.log.warn("firewall: unknown peer identities are explicitly allowed to bypass the blacklist", .{});
-            if (nc.firewall.enabled and nc.firewall.unknown_peer == .reject) std.log.warn("firewall: rejecting peers without peer identity; zlstack paths must provide peer metadata or explicitly set unknown_peer=allow", .{});
+            boot.warnFirewallPeerIdentityGap(nc);
             if (nc.guard.per_ip_rate > 0) std.log.warn("guard: per-IP limiting applies a shared bucket to requests with unknown peer identity", .{});
             runtime_tuning.apply(server_ctx, nc);
             server_ctx.lifecycle_drain_timeout_secs = env.parseDrainTimeoutSecs(nc.tuning.drain_timeout_secs);

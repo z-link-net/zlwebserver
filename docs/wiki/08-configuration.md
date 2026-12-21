@@ -290,7 +290,7 @@ leeway_secs = 5                        # 可选：exp/nbf 时钟偏差容忍（0
 
 ## 8. `[firewall]`（L3/L4 CIDR 黑白名单，默认关）
 
-`enabled`(false)、`blacklist`（逗号分隔 IPv4/IPv6 CIDR 拒绝名单，如 `"192.0.2.10, 10.0.0.0/8, 2001:db8::/32"`；裸地址视为 /32 或 /128）、`allowlist`（逗号分隔 IPv4/IPv6 CIDR 允许名单，可选）、`unknown_peer`（`"allow"`，可选 `"reject"`）、`max_entries`（1024，两个名单各自运行时上限 `[1,1024]`）。判定：`deny` 命中即拒绝；`allowlist` 非空时仅允许命中项且未知对端（`peer_known=false`）一律拒绝；`allowlist` 为空时未知对端按 `unknown_peer` 处理。posix 后端支持 IPv4 与原生 IPv6 对端身份（H1/H2）；H3 对端地址由 QUIC 引擎透传 IPv4 + 原生 IPv6（native/hybrid），zlstack 后端仍无对端身份；per-IP 令牌桶支持 IPv6 键。`enabled=false` 时策略不生效；非法 CIDR 条目告警跳过。示例：
+`enabled`(false)、`blacklist`（逗号分隔 IPv4/IPv6 CIDR 拒绝名单，如 `"192.0.2.10, 10.0.0.0/8, 2001:db8::/32"`；裸地址视为 /32 或 /128）、`allowlist`（逗号分隔 IPv4/IPv6 CIDR 允许名单，可选）、`unknown_peer`（`"reject"` 默认，可选 `"allow"`）、`max_entries`（1024，两个名单各自运行时上限 `[1,1024]`）。判定：`deny` 命中即拒绝；`allowlist` 非空时仅允许命中项且未知对端（`peer_known=false`）一律拒绝；`allowlist` 为空时未知对端按 `unknown_peer` 处理。posix 后端支持 IPv4 与原生 IPv6 对端身份（H1/H2）；H3 对端地址由 QUIC 引擎透传 IPv4 + 原生 IPv6（native/hybrid），zlstack 后端在 daemon peer passthrough v2 下 IPv4/IPv6 可用，仅旧 daemon 仍无对端身份（`enabled=true` 时启动/热加载打印 `[WARN]`：对未知来源 blacklist 不生效，`unknown_peer=reject` 或非空 `allowlist` 将拒绝这些请求）；per-IP 令牌桶支持 IPv6 键。`enabled=false` 时策略不生效；非法 CIDR 条目告警跳过。示例：
 
 ```toml
 [firewall]

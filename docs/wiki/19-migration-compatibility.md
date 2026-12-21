@@ -43,7 +43,7 @@
 | 能力 | posix（`kernel`/`posix`） | zlstack 直连（`user-direct`） | 解耦适配器（`user`） |
 |------|---------------------------|-------------------------------|------------------------|
 | `connectAsync`（**反向代理必需**） | ✅ [posix/socket.zig](../../../zlcore/src/impl/posix/socket.zig) `connectAsync` | ❌ 仅 `connect` | ✅ [decouple_adapter.zig](../../src/core/decouple_adapter.zig) `connectAsync` |
-| `peerAddr`（防火墙/按 IP 限流） | ✅ 真实对端 IP | ⚠️ 方法存在但一期返回 null → 一律放行 | ❌ 无该方法 |
+| `peerAddr`（防火墙/按 IP 限流） | ✅ 真实对端 IP | ✅ 协商 peer passthrough v2 后返回 IPv4/IPv6；旧 daemon 返回 null | ❌ 无该方法 |
 | `handoffTakeover`（滚动接管） | ❌ | ✅ | ✅ |
 | `setZeroCopyTx`（UMEM 零拷贝发） | ❌ | ✅ | ❌ |
 | `getWorkersCount`（拓扑对齐） | ✅ | ✅ | ❌（按 `workers` 配置） |
@@ -51,7 +51,7 @@
 
 **选型结论**：
 - 要**反向代理** → 只能 `user` 或 `posix`；`user-direct` 下所有代理请求 fail-closed 502（日志 `Proxy: 后端缺少 connectAsync`）。
-- 要**IP 封禁/按 IP 限流** → 必须 `posix`（zlstack 后端 `peer_known=false`）。
+- 要**IP 封禁/按 IP 限流** → `posix` 或新 daemon 的 zlstack（peer passthrough v2，IPv4/IPv6 均支持）；仅旧 daemon 需 `posix`。
 - 要**零拷贝发送** → 只有 `user-direct`。
 
 ## 5. 客户端/上层可观察的契约变化

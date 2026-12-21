@@ -106,7 +106,7 @@ decouple.zig (门面 re-export)
 | `waitOn` / `reapOn` / `reapOnBatch` | 委托 SocketApiAdapter（事件收割走 shard 侧 epoll/eventfd） |
 | `wakeWorker` / `pushIncomingEvent` | 跨 Worker 事件推送 + eventfd 唤醒 |
 | `handoffTakeover` | 滚动升级连接接管（委托 SocketApiAdapter） |
-| `peerAddr` | **不支持**（无该方法）→ firewall 对未知身份默认放行、可配置拒绝；guard per-IP 放行 |
+| `peerAddr` | 透传 `SocketApiAdapter.peerAddr`（IPv4/IPv6 v2）；旧 daemon 返回 null → 按 `unknown_peer` 决策 |
 
 ## 3. 数据流转路径
 

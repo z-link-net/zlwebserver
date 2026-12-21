@@ -108,8 +108,12 @@ cipher_suite = "aes_128_gcm"
 # [firewall]
 # enabled = true
 # blacklist = "192.0.2.10"
-# unknown_peer = "reject" # 默认 allow；reject 会拒绝无法提供 IPv4 身份的来源
+# allowlist = "" # 非空时仅允许命中项；未知身份一律拒绝
+# unknown_peer = "reject" # 默认 reject；allow 显式放行未知身份；enabled=false 时全部放行
 # max_entries = 1024 # 黑名单运行时容量上限（编译期容量 1024）
+# 注意：zlstack 后端 TCP accept 路径无对端身份（peer_known=false），
+#       blacklist 不生效；enabled=true 且 unknown_peer=reject（默认）或 allowlist 非空
+#       会拒绝全部请求，启动/热加载时会打印 [WARN] 提示。posix 后端按真实对端生效。
 
 # [guard]
 # enabled = true

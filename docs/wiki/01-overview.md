@@ -69,7 +69,7 @@ node = "127.0.0.1:9000"
 ## 5. 性能与压测
 
 - 性能口径与权威数据统一在 [../../../zlstack/docs/dual-host-benchmark.md](../../../zlstack/docs/dual-host-benchmark.md)；本页不复述具体数值，避免与联调口径混淆。
-- 本机模块级基准：[../../bench_af_xdp.sh](../../bench_af_xdp.sh)、[../../bench_tap_vs_xdp.sh](../../bench_tap_vs_xdp.sh)；极简拉起 [../../run_bench.sh](../../run_bench.sh)。
+- 本机模块级基准：[../../bench_af_xdp.sh](../../bench_af_xdp.sh)（需显式 `--interface <数据网卡> --target-ip <SUT_IP>`；默认路由/管理网卡默认拒绝，pin 目录隔离）、[../../bench_tap_vs_xdp.sh](../../bench_tap_vs_xdp.sh)；极简拉起 [../../run_bench.sh](../../run_bench.sh)。
 - 阶梯压测工具：[../../../zlstack/scripts/bench/http/run_stepped_bench.sh](../../../zlstack/scripts/bench/http/run_stepped_bench.sh)。
 - 每 Worker 内存开销、连接上限、代理容量放大与调参决策树：[18-性能与容量规划](18-performance-capacity.md)。
 

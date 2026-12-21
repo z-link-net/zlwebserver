@@ -174,7 +174,7 @@
 | 资源耗尽 | fail-closed | 拒绝/丢弃/502，不降低保证 |
 | TLS 记录超限 | fail-closed | 断连 |
 | TLS 证书过期（Release） | fail-closed | 拒绝握手 |
-| firewall 身份未知 | 默认放行 | `peer_known=false` → 默认放行；启用 `unknown_peer="reject"` 后回 403 |
+| firewall 身份未知 | 默认拒绝（`unknown_peer=reject`） | `peer_known=false`（旧 daemon）按 `unknown_peer` 决策；显式 `allow` 才放行 |
 | guard per-IP 探测耗尽 | fail-open | 放行（不误杀） |
 | 代理外联超限 | fail-closed | 502 |
 | 配置解析失败 | fail-safe | 保留旧配置，不退出 |
