@@ -139,22 +139,18 @@ pub fn Worker(comptime Net: type) type {
         pub const HotState = struct {
             /// 活跃 TCP 连接计数（置于首部 offset 0，消除循环中高频跨行探测）
             active_tcp_conns: usize = 0,
-            /// 专属 SHM UDP 子环计数 (8B)
-            assigned_udp_sub_rings_count: usize = 0,
             /// 上次采样的 QUIC 单调时钟 (8B, ns)
             last_quic_mono_ns: u64 = 0,
-            /// 缓存当前 Worker 关联的专属 SHM UDP 子环指针（最多 4 个，32B）
-            assigned_udp_sub_rings: [zlcore.zabi.shm_pool.MAX_SHM_SHARDS]?*const zlcore.zabi.shm_pool.ShmSubRing = [_]?*const zlcore.zabi.shm_pool.ShmSubRing{null} ** zlcore.zabi.shm_pool.MAX_SHM_SHARDS,
             /// UDP 快速检查周期计数器 (4B)（P2-3）
             udp_check_tick: u32 = 0,
             /// 缓存活跃 QUIC 连接存在 deadline 标志，避免空闲自旋时每轮穿透虚函数 (1B)
             cached_quic_has_deadline: bool = true,
             /// Worker 运行标志（设为 false 时退出主循环） (1B)
             running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
-            /// UDP 报文待处理指示（避免 HTTP/1.1 或空闲时无谓轮询 16 个 SHM sub-ring） (1B)（P2-3）
+            /// UDP 报文待处理指示（避免 HTTP/1.1 或空闲时无谓轮询 SHM sub-ring） (1B)（P2-3）
             udp_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-            /// 1B 填充对齐 64 字节
-            _pad: u8 = 0,
+            /// 填充对齐 64 字节（子环查询走 zlcore 动态映射，不再在热行内缓存固定数组）
+            _pad: [41]u8 = [_]u8{0} ** 41,
         };
 
         /// L1 Cache Line 0 绝对驻留
@@ -443,9 +439,11 @@ pub fn Worker(comptime Net: type) type {
                 if (comptime build_options.http1 or build_options.http2) {
                     if (self.hasActiveTcpConns() and self.send_queue.count() > 0) {
                         self.flushSendQueue();
+                        if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
+                            Net.flushPendingTxNotify();
+                        }
                     }
-                }
-                if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
+                } else if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
                     Net.flushPendingTxNotify();
                 }
 
@@ -508,19 +506,6 @@ pub fn Worker(comptime Net: type) type {
                     };
                 } else {
                     Net.initRuntime();
-                }
-            }
-
-            // 预缓存 Worker 专属 SHM UDP 子环直接指针
-            if (comptime @hasDecl(Net, "getUdpSubRing")) {
-                const w_step: usize = if (self.worker_count > 0) @min(@as(usize, self.worker_count), zlcore.zabi.shm_pool.MAX_SHM_SHARDS) else zlcore.zabi.shm_pool.MAX_SHM_SHARDS;
-                var s = @as(usize, self.cpu_id);
-                self.hot.assigned_udp_sub_rings_count = 0;
-                while (s < zlcore.zabi.shm_pool.MAX_SHM_SHARDS) : (s += w_step) {
-                    if (Net.getUdpSubRing(s)) |sr| {
-                        self.hot.assigned_udp_sub_rings[self.hot.assigned_udp_sub_rings_count] = sr;
-                        self.hot.assigned_udp_sub_rings_count += 1;
-                    }
                 }
             }
 

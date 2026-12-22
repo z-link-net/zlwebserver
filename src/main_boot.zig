@@ -413,7 +413,8 @@ pub fn resolveWorkerCount(comptime Net: type, allocator: std.mem.Allocator, cfg:
                 count, cfg.workers,
             });
             decouple_mod.applyTuning(cfg.tuning);
-            @import("pipeline/pipeline.zig").profile_sample_rate = cfg.tuning.profile_sample_rate;
+            // profile_sample_rate 已改由 runtime_tuning.apply 统一应用（全驱动 + SIGHUP），
+            // 不再在此按驱动分支写入，避免 user_direct / kernel 下被静默忽略。
             std.log.info("applied tuning: reap={} accept={} outgoing={} busy_poll={} profile_sample={}", .{
                 cfg.tuning.control_reap_budget,
                 cfg.tuning.control_accept_budget,

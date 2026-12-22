@@ -174,7 +174,6 @@ fn initRuntimeDefaults(comptime Net: type, self: anytype, cpu_id: usize, capacit
     self.hot.udp_pending = std.atomic.Value(bool).init(false);
     self.hot.udp_check_tick = 0;
     self.hot.last_quic_mono_ns = 0;
-    self.hot.assigned_udp_sub_rings_count = 0;
     self.last_cleanup = 0;
     self.last_quic_cleanup = 0;
     self.udp_transport = null;

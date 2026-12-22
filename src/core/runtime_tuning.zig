@@ -18,6 +18,7 @@ const proxy_retry = @import("../handler/proxy_retry.zig");
 const runtime_compress = @import("../handler/runtime_compress.zig");
 const worker_wait = @import("worker_wait.zig");
 const log_level = @import("log_level.zig");
+const pipeline = @import("../pipeline/pipeline.zig");
 
 /// 写入运行期参数；调用方保证 cfg 已通过 validate()。
 pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
@@ -29,6 +30,14 @@ pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Confi
     // H1 请求头/体上限：pipeline 每个请求读取。
     parser_gen.max_header_bytes = cfg.max_header_bytes;
     parser_gen.max_body_bytes = cfg.max_body_bytes;
+
+    // Pipeline 阶段 profiling 采样率。此前该键只在 main_boot.resolveWorkerCount 的
+    // decoupled(.user) 分支写入，导致 user_direct / kernel 两个驱动下
+    // [tuning].profile_sample_rate 被静默忽略、恒用编译期默认 128：
+    // 压测里写 profile_sample_rate = 0 并不能真正关闭阶段打点，
+    // 且 app_stage 的阶段均值会被 1/128 采样窗口的抢占污染。
+    // 与 max_header_bytes 一样在此统一应用（启动 + SIGHUP 热更均生效）。
+    pipeline.profile_sample_rate = cfg.tuning.profile_sample_rate;
 
     // Alt-Svc 端口与缓存策略：静态模板在下次渲染时生效。
     const quic_alt_port: u16 = if (cfg.enable_http3) cfg.quic_port else 0;
@@ -110,4 +119,25 @@ test "runtime_tuning: applies limits, static age and proxy params" {
     try std.testing.expectEqual(@as(u32, 7), proxy_mod.paramsFor(&server_ctx).unhealthy_after);
     try std.testing.expectEqual(@as(i128, 1500) * std.time.ns_per_ms, proxy_mod.paramsFor(&server_ctx).connect_timeout_ns);
     try std.testing.expect(server_ctx.h2_max_streams > 0);
+}
+
+test "runtime_tuning: applies profile_sample_rate for every driver" {
+    // 回归护栏：该键曾只在 main_boot.resolveWorkerCount 的 decoupled(.user) 分支写入，
+    // 导致 user_direct / kernel 驱动下 [tuning].profile_sample_rate 被静默忽略、
+    // 恒用编译期默认 128（压测里写 0 也关不掉阶段打点）。
+    const saved = pipeline.profile_sample_rate;
+    defer pipeline.profile_sample_rate = saved;
+
+    var server_ctx = server_context.ServerContext{};
+    var cfg = config.Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    defer proxy_mod.configureDnsPacing(1000, 500); // allow-hardcoded: 恢复默认轮询节拍
+
+    cfg.tuning.profile_sample_rate = 0; // 0 = 关闭阶段打点
+    apply(&server_ctx, &cfg);
+    try std.testing.expectEqual(@as(u32, 0), pipeline.profile_sample_rate);
+
+    cfg.tuning.profile_sample_rate = 4096;
+    apply(&server_ctx, &cfg);
+    try std.testing.expectEqual(@as(u32, 4096), pipeline.profile_sample_rate);
 }

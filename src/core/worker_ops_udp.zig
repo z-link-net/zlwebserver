@@ -88,27 +88,9 @@ pub inline fn drainUdpPackets(comptime Net: type, self: anytype, loop_iter: usiz
     // P1-opt: udp_pending 位于 L1 Cache Line 0。仅在被置位（跨核转发或套接字通知）时才穿透访问堆上 udp_peer_ring
     const peer_has = self.hot.udp_pending.load(.monotonic) and (if (self.udp_peer_ring) |pr| pr.count() > 0 else false);
     var shm_has = false;
-    const rings_cnt = self.hot.assigned_udp_sub_rings_count;
-    if (rings_cnt == 2) {
-        const sr0 = self.hot.assigned_udp_sub_rings[0].?;
-        shm_has = (sr0.read_index.load(.monotonic) != sr0.write_index.load(.monotonic));
-        if (!shm_has) {
-            const sr1 = self.hot.assigned_udp_sub_rings[1].?;
-            shm_has = (sr1.read_index.load(.monotonic) != sr1.write_index.load(.monotonic));
-        }
-    } else if (rings_cnt == 1) {
-        const sr0 = self.hot.assigned_udp_sub_rings[0].?;
-        shm_has = (sr0.read_index.load(.monotonic) != sr0.write_index.load(.monotonic));
-    } else if (rings_cnt > 0) {
-        for (self.hot.assigned_udp_sub_rings[0..rings_cnt]) |maybe_sr| {
-            if (maybe_sr) |sr| {
-                if (sr.read_index.load(.monotonic) != sr.write_index.load(.monotonic)) {
-                    shm_has = true;
-                    break;
-                }
-            }
-        }
-    } else if (@hasDecl(Net, "udpWorkerSubRingHasPending")) {
+    if (@hasDecl(Net, "udpWorkerSubRingHasPending")) {
+        // 动态 sub-ring 映射由 zlcore 按 header.shard_count 与 worker_count 计算；
+        // worker 专属队列数量不再固定为 4。
         shm_has = Net.udpWorkerSubRingHasPending(@intCast(self.cpu_id));
     } else {
         // 无 SHM 子环、也无查询接口（posix 内核 UDP）：收包由 epoll 事件驱动，
