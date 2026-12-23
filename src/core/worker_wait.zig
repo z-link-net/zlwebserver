@@ -16,11 +16,19 @@ const QUIC_ACTIVE_IDLE_LIMIT: usize = 8192; // allow-hardcoded: 调度节拍
 const IDLE_SLEEP_5US_THRESHOLD: usize = 2048; // allow-hardcoded: 调度节拍
 const IDLE_SLEEP_20US_THRESHOLD: usize = 8192; // allow-hardcoded: 调度节拍
 const IDLE_SLEEP_100US_THRESHOLD: usize = 16384; // allow-hardcoded: 调度节拍
+/// 活跃 TCP 连接下陷入内核睡眠前的自旋轮次（[tuning].active_spin_count 可覆盖）。
+const ACTIVE_SPIN_COUNT: usize = 32; // allow-hardcoded: 调度节拍
 
 /// 运行期退避阈值（[tuning].idle_sleep_*）；原子读写供热加载修改。
 var g_idle_sleep_5us = std.atomic.Value(usize).init(IDLE_SLEEP_5US_THRESHOLD);
 var g_idle_sleep_20us = std.atomic.Value(usize).init(IDLE_SLEEP_20US_THRESHOLD);
 var g_idle_sleep_100us = std.atomic.Value(usize).init(IDLE_SLEEP_100US_THRESHOLD);
+var g_active_spin_count = std.atomic.Value(usize).init(ACTIVE_SPIN_COUNT);
+
+/// 设置活跃 TCP 连接下的自旋轮次上限（下限 1）。
+pub fn setActiveSpinCount(v: usize) void {
+    g_active_spin_count.store(@max(v, 1), .monotonic);
+}
 
 /// 设置退避阈值；强制 5us<20us<100us 严格递增，避免非法配置导致退避错乱。
 pub fn setIdleThresholds(t5: usize, t20: usize, t100: usize) void {
@@ -82,11 +90,11 @@ pub fn waitForEvents(comptime Net: type, self: anytype, has_event: bool, idle_co
     return .fallthrough;
 }
 
-/// 自适应纯用户态自旋：活跃连接期间维持原有 512 轮以吸收突发间隔；
-/// 无活跃连接时缩短到 64 轮，尽快进入内核睡眠，避免多 worker 空转烧 CPU。
+/// 自适应纯用户态自旋：活跃连接期间按 active_spin_count（默认 32 轮）吸收突发间隔；
+/// 无活跃连接时 64 轮，尽快进入内核睡眠，避免多 worker 空转烧 CPU。
 fn spinBeforeSleep(comptime Net: type, self: anytype, idle_count: *usize) IdleDecision {
     _ = Net;
-    const max_spins: usize = if (self.hasActiveTcpConns()) 512 else 64;
+    const max_spins: usize = if (self.hasActiveTcpConns()) g_active_spin_count.load(.monotonic) else 64;
     if (idle_count.* <= max_spins) {
         std.atomic.spinLoopHint();
         std.atomic.spinLoopHint();

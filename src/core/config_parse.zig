@@ -250,6 +250,7 @@ fn parseTuningSection(self: *Config, key: []const u8, val: []const u8) !void {
         .{ .names = &.{"idle_sleep_5us_threshold"}, .field = "idle_sleep_5us_threshold", .kind = .usize },
         .{ .names = &.{"idle_sleep_20us_threshold"}, .field = "idle_sleep_20us_threshold", .kind = .usize },
         .{ .names = &.{"idle_sleep_100us_threshold"}, .field = "idle_sleep_100us_threshold", .kind = .usize },
+        .{ .names = &.{"active_spin_count"}, .field = "active_spin_count", .kind = .usize },
     };
     if (!try applyKey(self, "tuning", &self.tuning, specs, key, val)) warnUnknownKey("tuning", key);
 }

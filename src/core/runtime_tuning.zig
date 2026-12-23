@@ -69,6 +69,7 @@ pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Confi
 
     // 空闲退避阈值：worker wait 热路径经原子读取，SIGHUP 即时生效。
     worker_wait.setIdleThresholds(cfg.tuning.idle_sleep_5us_threshold, cfg.tuning.idle_sleep_20us_threshold, cfg.tuning.idle_sleep_100us_threshold);
+    worker_wait.setActiveSpinCount(cfg.tuning.active_spin_count);
     server_ctx.lifecycle_drain_poll_ms = cfg.tuning.drain_poll_interval_ms;
     server_ctx.lifecycle_drain_timeout_secs = cfg.tuning.drain_timeout_secs;
 

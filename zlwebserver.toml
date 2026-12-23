@@ -71,6 +71,8 @@ shm_magazine_batch_refill = 256
 # metrics_interval_ms = 1000
 # 每 N 个指标周期执行一次 malloc_trim（默认 5）
 # malloc_trim_every_ticks = 5
+# 活跃 TCP 连接下 worker 陷入内核睡眠前的自旋轮次（默认 32）
+# active_spin_count = 32
 # 排空阶段日志窗口/轮询粒度（毫秒，默认 100）
 # drain_poll_interval_ms = 100
 # 排空超时（秒，默认 5；env ZLWEBSERVER_DRAIN_TIMEOUT_SECS 优先）

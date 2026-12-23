@@ -439,6 +439,8 @@ pub const TuningConfig = struct {
     idle_sleep_5us_threshold: usize = 2048, // allow-hardcoded: 调优默认值单一事实源
     idle_sleep_20us_threshold: usize = 8192, // allow-hardcoded: 调优默认值单一事实源
     idle_sleep_100us_threshold: usize = 16384, // allow-hardcoded: 调优默认值单一事实源
+    /// 活跃 TCP 连接下 worker 陷入内核睡眠前的自旋轮次上限（默认 32）。
+    active_spin_count: usize = 32, // allow-hardcoded: 调优默认值单一事实源
 };
 
 /// QUIC 传输参数（[quic] 段）：此前硬编码在 worker 初始化处，现由配置驱动。
