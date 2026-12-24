@@ -14,7 +14,7 @@ pub var max_header_bytes: usize = default_max_header_bytes;
 pub var max_body_bytes: usize = port_defaults.default_max_body_bytes;
 
 fn parseContentLength(value: []const u8) !usize {
-    const trimmed = std.mem.trim(u8, value, " \t");
+    const trimmed = trimOws(value);
     if (trimmed.len == 0) return error.InvalidContentLength;
     for (trimmed) |c| {
         if (!std.ascii.isDigit(c)) return error.InvalidContentLength;
@@ -23,20 +23,20 @@ fn parseContentLength(value: []const u8) !usize {
 }
 
 fn isChunkedToken(value: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "chunked");
+    return std.ascii.eqlIgnoreCase(trimOws(value), "chunked");
 }
 
 fn hasToken(value: []const u8, token: []const u8) bool {
     var it = std.mem.tokenizeScalar(u8, value, ',');
     while (it.next()) |part| {
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, part, " \t"), token)) return true;
+        if (std.ascii.eqlIgnoreCase(trimOws(part), token)) return true;
     }
     return false;
 }
 
 fn parseChunkSize(line: []const u8) !usize {
-    const hex_end = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
-    const hex = std.mem.trim(u8, line[0..hex_end], " \t");
+    const hex_end = findByte(line, ';') orelse line.len;
+    const hex = trimOws(line[0..hex_end]);
     if (hex.len == 0 or hex.len > 16) return error.InvalidChunkSize;
     var value: usize = 0;
     for (hex) |c| {
@@ -103,13 +103,13 @@ fn decodeChunked(ctx: *ctx_mod.RequestContext, data: []const u8, header_len: usi
                 trailer_bytes += trailer_line_len + 2;
                 if (trailer_bytes > max_header_bytes) return error.RequestTooLarge;
                 if (trailer_line_len > 0) {
-                    const colon = std.mem.indexOfScalar(u8, trailer_line, ':') orelse return error.InvalidRequest;
+                    const colon = findByte(trailer_line, ':') orelse return error.InvalidRequest;
                     const name = trailer_line[0..colon];
                     if (name.len == 0) return error.InvalidRequest;
                     for (name) |c| {
                         if (!isTchar(c)) return error.InvalidRequest;
                     }
-                    const value = std.mem.trim(u8, trailer_line[colon + 1 ..], " \t");
+                    const value = trimOws(trailer_line[colon + 1 ..]);
                     for (value) |c| {
                         if (c < 0x20 or c == 0x7f) return error.InvalidRequest;
                     }
@@ -165,25 +165,88 @@ fn copyChunkedBody(data: []const u8, header_len: usize, raw_end: usize, out: []u
 /// 会伪造出假日志行（log forging）。fast/slow 两条解析路径均汇聚于 setRequestFraming，故在此单点校验。
 fn validRequestTarget(s: []const u8) bool {
     for (s) |c| {
-        if (c < 0x20 or c == 0x7F) return false;
+        if (!visible_table[c]) return false;
     }
     return true;
 }
 
 /// RFC 9110 tchar：field-name 只允许可见 token 字符（禁止空格/冒号），
 /// 防止 `Content-Length : 5` 一类跨中间件解析差异。
-fn isTchar(c: u8) bool {
-    return switch (c) {
-        '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
-        else => std.ascii.isAlphanumeric(c),
-    };
+/// 查表 + inline：原先逐字符 switch+isAlphanumeric 在 profile 中占 ~1.5%。
+const tchar_table: [256]bool = blk: {
+    var t = [_]bool{false} ** 256;
+    for ("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") |c| t[c] = true;
+    break :blk t;
+};
+
+/// 可见 ASCII（0x20..0x7e）：请求行/请求目标控制字符校验查表。
+const visible_table: [256]bool = blk: {
+    var t = [_]bool{false} ** 256;
+    for (0x20..0x7f) |c| t[c] = true;
+    break :blk t;
+};
+
+/// 合法 header value 字节：可见 ASCII + HTAB（0x09）；拒绝其它控制字符与 0x7f。
+const header_value_table: [256]bool = blk: {
+    var t = [_]bool{false} ** 256;
+    for (0x20..0x7f) |c| t[c] = true;
+    t['\t'] = true;
+    break :blk t;
+};
+
+/// 内联 trim(space/tab)：短 header 值上比 std.mem.trim 的多次 indexOfScalarPos 更快。
+inline fn trimOws(s: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len and (s[start] == ' ' or s[start] == '\t')) start += 1;
+    var end = s.len;
+    while (end > start and (s[end - 1] == ' ' or s[end - 1] == '\t')) end -= 1;
+    return s[start..end];
+}
+
+/// 内联短串单字节查找（header 名/行内 ':' 等短串，避免 findScalarPos 调用开销）。
+inline fn findByte(s: []const u8, ch: u8) ?usize {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == ch) return i;
+    }
+    return null;
+}
+
+inline fn isTchar(c: u8) bool {
+    return tchar_table[c];
+}
+
+/// 在 data[start..end) 内查找 "\r\n" 的 '\r' 下标。16B 向量找 '\r' 候选，
+/// 再验下一字节 '\n'；比逐字节双比较/ findPosLinear 快，且语义与
+/// std.mem.SplitIterator("\r\n") 一致。
+inline fn findCrlf(data: []const u8, start: usize, end: usize) ?usize {
+    var i = start;
+    while (i + 1 < end) {
+        if (i + 16 <= end) {
+            const chunk: @Vector(16, u8) = data[i..][0..16].*;
+            const cr: @Vector(16, bool) = chunk == @as(@Vector(16, u8), @splat('\r'));
+            const cmp_u8 = @select(u8, cr, @as(@Vector(16, u8), @splat(1)), @as(@Vector(16, u8), @splat(0)));
+            const mask: u128 = @bitCast(cmp_u8);
+            if (mask != 0) {
+                const bit: usize = @ctz(mask) / 8;
+                const pos = i + bit;
+                if (pos + 1 < end and data[pos + 1] == '\n') return pos;
+                i = pos + 1;
+                continue;
+            }
+            i += 16;
+        } else {
+            if (data[i] == '\r' and data[i + 1] == '\n') return i;
+            i += 1;
+        }
+    }
+    return null;
 }
 
 /// 头字段值：拒绝 NUL/CR/LF 及除 HTAB 外的控制字符，防止裸 LF/CR 解析差分走私。
 fn validHeaderValue(value: []const u8) bool {
     for (value) |c| {
-        if (c == 0x7f) return false;
-        if (c < 0x20 and c != '\t') return false;
+        if (!header_value_table[c]) return false;
     }
     return true;
 }
@@ -191,13 +254,24 @@ fn validHeaderValue(value: []const u8) bool {
 /// 请求行必须严格为 `METHOD SP request-target SP HTTP/1.x`，禁止裸控制字符
 /// 与多余 token（版本区不再被静默忽略）。
 fn validateRequestLine(line: []const u8, method: []const u8, path: []const u8) bool {
-    for (line) |c| {
-        if (c < 0x20 or c == 0x7f) return false;
+    // 单遍：可见字符校验与恰好两个空格定位合并（原实现 1 次全行扫描 + 3 次
+    // indexOfScalar 空格搜索）。第三个空格按原语义立即拒绝。
+    var sp1: usize = 0;
+    var sp2: usize = 0;
+    var spaces: u8 = 0;
+    for (line, 0..) |c, idx| {
+        if (!visible_table[c]) return false;
+        if (c == ' ') {
+            spaces += 1;
+            if (spaces == 1) {
+                sp1 = idx;
+            } else if (spaces == 2) {
+                sp2 = idx;
+            } else return false;
+        }
     }
-    const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return false;
+    if (spaces != 2) return false;
     const after1 = sp1 + 1;
-    const sp2 = std.mem.indexOfScalarPos(u8, line, after1, ' ') orelse return false;
-    if (std.mem.indexOfScalarPos(u8, line, sp2 + 1, ' ') != null) return false;
     if (!std.mem.eql(u8, line[0..sp1], method)) return false;
     if (!std.mem.eql(u8, line[after1..sp2], path)) return false;
     const version = line[sp2 + 1 ..];
@@ -208,7 +282,7 @@ fn validateRequestLine(line: []const u8, method: []const u8, path: []const u8) b
 fn hasForbiddenConnectionToken(value: []const u8) bool {
     var it = std.mem.tokenizeScalar(u8, value, ',');
     while (it.next()) |part| {
-        const tok = std.mem.trim(u8, part, " \t");
+        const tok = trimOws(part);
         if (std.ascii.eqlIgnoreCase(tok, "content-length") or
             std.ascii.eqlIgnoreCase(tok, "transfer-encoding") or
             std.ascii.eqlIgnoreCase(tok, "host")) return true;
@@ -220,10 +294,11 @@ fn hasForbiddenConnectionToken(value: []const u8) bool {
 /// 而不是让其编码字节被解释为另一个请求。
 fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end: usize) !bool {
     ctx.req_trailers = &.{};
+    ctx.keep_alive = true;
     if (!validRequestTarget(ctx.method) or !validRequestTarget(ctx.path)) return error.InvalidRequest;
     if (ctx.path.len == 0) return error.InvalidRequest;
     const asterisk_ok = ctx.path.len == 1 and ctx.path[0] == '*' and std.mem.eql(u8, ctx.method, "OPTIONS");
-    const connect_authority_ok = std.mem.eql(u8, ctx.method, "CONNECT") and std.mem.indexOfScalar(u8, ctx.path, ':') != null;
+    const connect_authority_ok = std.mem.eql(u8, ctx.method, "CONNECT") and findByte(ctx.path, ':') != null;
     if (ctx.path[0] != '/' and !asterisk_ok and !connect_authority_ok) return error.InvalidRequest;
     const header_len = std.math.add(usize, header_end, 4) catch return error.InvalidRequest;
     if (header_len > max_header_bytes) return error.RequestTooLarge;
@@ -235,14 +310,23 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
     var upgrade_h2c_seen = false;
     var connection_upgrade = false;
     var http2_settings_seen = false;
-    var lines = std.mem.splitSequence(u8, data[0..header_end], "\r\n");
-    const request_line = lines.next() orelse return error.InvalidRequest;
+    const first_cr = findCrlf(data, 0, header_end);
+    const request_line = if (first_cr) |cr| data[0..cr] else data[0..header_end];
     if (!validateRequestLine(request_line, ctx.method, ctx.path)) return error.InvalidRequest;
-    while (lines.next()) |line| {
+    var line_pos: usize = if (first_cr) |cr| cr + 2 else header_end;
+    while (line_pos < header_end) {
+        var line_end: usize = header_end;
+        var next_line_pos: usize = header_end;
+        if (findCrlf(data, line_pos, header_end)) |cr| {
+            line_end = cr;
+            next_line_pos = cr + 2;
+        }
+        const line = data[line_pos..line_end];
+        line_pos = next_line_pos;
         if (line.len == 0) continue;
         // 过时的折叠字段可能向中间层隐藏分帧头部。
         if (line[0] == ' ' or line[0] == '\t') return error.InvalidRequest;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidRequest;
+        const colon = findByte(line, ':') orelse return error.InvalidRequest;
         const name = line[0..colon];
         if (name.len == 0) return error.InvalidRequest;
         for (name) |c| {
@@ -250,44 +334,63 @@ fn setRequestFraming(ctx: *ctx_mod.RequestContext, data: []const u8, header_end:
         }
         const value = line[colon + 1 ..];
         if (!validHeaderValue(value)) return error.InvalidRequest;
-        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            if (has_transfer_encoding or !isChunkedToken(value)) return error.UnsupportedTransferEncoding;
-            has_transfer_encoding = true;
-            chunked = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            const parsed = try parseContentLength(value);
-            if (content_length) |previous| {
-                if (previous != parsed) return error.ConflictingContentLength;
-            } else {
-                content_length = parsed;
-            }
-        } else if (std.ascii.eqlIgnoreCase(name, "if-none-match")) {
-            ctx.if_none_match = std.mem.trim(u8, value, " \t");
-        } else if (std.ascii.eqlIgnoreCase(name, "if-modified-since")) {
-            ctx.if_modified_since = std.mem.trim(u8, value, " \t");
-        } else if (std.ascii.eqlIgnoreCase(name, "range")) {
-            ctx.range = std.mem.trim(u8, value, " \t");
-        } else if (std.ascii.eqlIgnoreCase(name, "accept-encoding")) {
-            ctx.accept_encoding = std.mem.trim(u8, value, " \t");
-        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
-            if (host_seen) return error.DuplicateHost;
-            host_seen = true;
-            const host = std.mem.trim(u8, value, " \t");
-            if (host.len == 0) return error.InvalidHost;
-            for (host) |c| {
-                if (c <= 0x20 or c == 0x7f) return error.InvalidHost;
-            }
-            ctx.host = host;
-        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
-            if (hasToken(value, "h2c")) upgrade_h2c_seen = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
-            if (hasForbiddenConnectionToken(value)) return error.InvalidRequest;
-            if (hasToken(value, "upgrade")) connection_upgrade = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "http2-settings")) {
-            if (std.mem.trim(u8, value, " \t").len > 0) http2_settings_seen = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
-            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "100-continue")) return error.UnsupportedExpectation;
-            ctx.expect_continue = true;
+        // 按名字长度分派：每行只做 1-2 次 eqlIgnoreCase（原先最多 11 次链式比较）。
+        switch (name.len) {
+            4 => if (std.ascii.eqlIgnoreCase(name, "host")) {
+                if (host_seen) return error.DuplicateHost;
+                host_seen = true;
+                const host = trimOws(value);
+                if (host.len == 0) return error.InvalidHost;
+                for (host) |c| {
+                    if (c <= 0x20 or c == 0x7f) return error.InvalidHost;
+                }
+                ctx.host = host;
+            },
+            5 => if (std.ascii.eqlIgnoreCase(name, "range")) {
+                ctx.range = trimOws(value);
+            },
+            6 => if (std.ascii.eqlIgnoreCase(name, "expect")) {
+                if (!std.ascii.eqlIgnoreCase(trimOws(value), "100-continue")) return error.UnsupportedExpectation;
+                ctx.expect_continue = true;
+            },
+            7 => if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+                if (hasToken(value, "h2c")) upgrade_h2c_seen = true;
+            },
+            10 => if (std.ascii.eqlIgnoreCase(name, "connection")) {
+                if (hasForbiddenConnectionToken(value)) return error.InvalidRequest;
+                if (hasToken(value, "upgrade")) connection_upgrade = true;
+                // 与 applyConnectionHeader 一致的 close-wins 语义（trim 前后对
+                // "close"/"Close" 子串判定等价，子串不含空白）。
+                if (std.mem.indexOf(u8, value, "close") != null or std.mem.indexOf(u8, value, "Close") != null) ctx.keep_alive = false;
+            },
+            13 => if (std.ascii.eqlIgnoreCase(name, "if-none-match")) {
+                ctx.if_none_match = trimOws(value);
+            },
+            14 => {
+                if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                    const parsed = try parseContentLength(value);
+                    if (content_length) |previous| {
+                        if (previous != parsed) return error.ConflictingContentLength;
+                    } else {
+                        content_length = parsed;
+                    }
+                } else if (std.ascii.eqlIgnoreCase(name, "http2-settings")) {
+                    if (trimOws(value).len > 0) http2_settings_seen = true;
+                }
+            },
+            15 => if (std.ascii.eqlIgnoreCase(name, "accept-encoding")) {
+                ctx.accept_encoding = trimOws(value);
+            },
+            17 => {
+                if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                    if (has_transfer_encoding or !isChunkedToken(value)) return error.UnsupportedTransferEncoding;
+                    has_transfer_encoding = true;
+                    chunked = true;
+                } else if (std.ascii.eqlIgnoreCase(name, "if-modified-since")) {
+                    ctx.if_modified_since = trimOws(value);
+                }
+            },
+            else => {},
         }
     }
     if (upgrade_h2c_seen) {
@@ -338,10 +441,10 @@ fn slowParse(ctx: *ctx_mod.RequestContext, data: []const u8) !bool {
 /// 单次解析一行 Connection 头并更新 keep_alive（大小写不敏感，close-wins）。
 /// 由 fast path 与 slowParse 共用，保证两条解析路径语义一致。
 fn applyConnectionHeader(line: []const u8, keep_alive: *bool) void {
-    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return;
-    const name = std.mem.trim(u8, line[0..colon], " \t");
+    const colon = findByte(line, ':') orelse return;
+    const name = trimOws(line[0..colon]);
     if (!std.ascii.eqlIgnoreCase(name, "connection")) return;
-    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    const val = trimOws(line[colon + 1 ..]);
     if (std.mem.indexOf(u8, val, "close") != null or std.mem.indexOf(u8, val, "Close") != null) {
         keep_alive.* = false;
     }
@@ -372,7 +475,8 @@ pub fn parse(ctx: *ctx_mod.RequestContext) !bool {
     const final_path_end = findPathEnd(data, path_start, header_end) orelse return slowParse(ctx, data);
     ctx.path = data[path_start..final_path_end];
 
-    if (!applyConnectionHeaders(ctx, data, final_path_end, header_end)) return slowParse(ctx, data);
+    // 保留原 applyConnectionHeaders 的失败回退条件（首行 CRLF 未完全落在 header_end 内）。
+    if (findCrlf(data, final_path_end, header_end) == null) return slowParse(ctx, data);
 
     return try setRequestFraming(ctx, data, header_end);
 }
@@ -427,22 +531,6 @@ fn findPathEnd(data: []const u8, path_start: usize, limit: usize) ?usize {
         i += 1;
     }
     return null;
-}
-
-/// 单次线性扫描 headers，仅处理 Connection 头（大小写不敏感，close-wins）。
-/// 需要落到 slowParse 时返回 false。
-fn applyConnectionHeaders(ctx: *ctx_mod.RequestContext, data: []const u8, final_path_end: usize, header_end: usize) bool {
-    const first_line_end = std.mem.indexOfPos(u8, data, final_path_end, "\r\n") orelse return false;
-    if (first_line_end + 2 > header_end) return false;
-    const headers_part = data[first_line_end + 2 .. header_end];
-
-    ctx.keep_alive = true;
-    var h_it = std.mem.splitSequence(u8, headers_part, "\r\n");
-    while (h_it.next()) |line| {
-        if (line.len == 0) break;
-        applyConnectionHeader(line, &ctx.keep_alive);
-    }
-    return true;
 }
 
 test "parser_gen: parser reads request line from zero-copy request view" {

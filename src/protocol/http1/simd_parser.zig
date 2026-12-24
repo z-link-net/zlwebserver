@@ -11,7 +11,26 @@ pub const SimdParser = struct {
     /// 使用标准库向量加速模式匹配，消除逐行单字符 \r 伪命中的标量循环回退
     pub fn findHeaderDelim(data: []const u8) ?usize {
         if (data.len < 4) return null;
-        return std.mem.indexOf(u8, data, "\r\n\r\n");
+        // std.mem.indexOf 对 needle.len<=4 走逐字节 compare(findPosLinear)。
+        // 16B 向量找 '\r' 候选后单次 u32 校验 "\r\n\r\n"，避免每字节 4 次比较。
+        const needle: u32 = @bitCast(@as([4]u8, .{ '\r', '\n', '\r', '\n' }));
+        var i: usize = 0;
+        while (i + 16 <= data.len) : (i += 16) {
+            const chunk: @Vector(16, u8) = data[i..][0..16].*;
+            const cr: @Vector(16, bool) = chunk == @as(@Vector(16, u8), @splat('\r'));
+            const cmp_u8 = @select(u8, cr, @as(@Vector(16, u8), @splat(1)), @as(@Vector(16, u8), @splat(0)));
+            var mask: u128 = @bitCast(cmp_u8);
+            while (mask != 0) {
+                const bit: usize = @ctz(mask) / 8;
+                const pos = i + bit;
+                if (pos + 4 <= data.len and std.mem.readInt(u32, data[pos..][0..4], .little) == needle) return pos;
+                mask &= mask - 1;
+            }
+        }
+        while (i + 4 <= data.len) : (i += 1) {
+            if (std.mem.readInt(u32, data[i..][0..4], .little) == needle) return i;
+        }
+        return null;
     }
 
     /// 使用 SIMD 向量化搜索查找 HTTP 头部结束位置 (\r\n\r\n)

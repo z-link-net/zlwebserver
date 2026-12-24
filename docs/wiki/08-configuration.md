@@ -62,9 +62,9 @@
 | `idle_timeout_secs` | 10 | 60 | 连接空闲超时 |
 | `max_requests` | 0 | 0 | 单连接最大请求数，0=不限（旧死配置 `max_requests_per_conn` 已删除） |
 
-## 4. `[tuning]`（24 项，默认值 → toml 覆盖）
+## 4. `[tuning]`（25 项，默认值 → toml 覆盖）
 
-`control_reap_budget`(4096→8192)、`control_accept_budget`(2048→32768)、`control_outgoing_budget`(2048→8192)、`control_busy_poll_interval`(8→4)、`profile_sample_rate`(128→0)、`zero_copy_tx`(false→按 toml)、`reap_batch_size`(256→1024)、`adaptive_spin_count`(64→64)、`shm_magazine_capacity`(512)、`shm_magazine_batch_refill`(256)、`h2_max_streams`(0→沿用编译期容量)、`tcp_cleanup_interval_ms`(10)、`quic_cleanup_interval_ms`(1)、`h2_max_headers`(128，范围 `[16,128]`)、`h2_max_header_block_bytes`(65536，范围 `[4096,1048576]`)、`h3_max_request_headers`(64，范围 `[8,64]`)、`h3_max_response_headers`(32，范围 `[4,32]`)、`metrics_interval_ms`(1000，范围 `[100,60000]`)、`malloc_trim_every_ticks`(5，范围 `[1,1000]`)、`drain_poll_interval_ms`(100，范围 `[10,1000]`)、`drain_timeout_secs`(5，范围 `[0,3600]`；env 优先)、`idle_sleep_5us_threshold`(2048)、`idle_sleep_20us_threshold`(8192)、`idle_sleep_100us_threshold`(16384)（三者须递增，用于 Worker 空闲退避；默认不变，调整需在目标硬件复测）。逐项语义见 [04-线程模型与调度](04-threading-scheduling.md) §9；调优方法论见 [18-性能与容量规划](18-performance-capacity.md) §5。
+`control_reap_budget`(4096→8192)、`control_accept_budget`(2048→32768)、`control_outgoing_budget`(2048→8192)、`control_busy_poll_interval`(8→4)、`profile_sample_rate`(128→0)、`zero_copy_tx`(false→按 toml)、`reap_batch_size`(256→1024)、`adaptive_spin_count`(64→64)、`shm_magazine_capacity`(512)、`shm_magazine_batch_refill`(256)、`h2_max_streams`(0→沿用编译期容量)、`tcp_cleanup_interval_ms`(10)、`quic_cleanup_interval_ms`(1)、`h2_max_headers`(128，范围 `[16,128]`)、`h2_max_header_block_bytes`(65536，范围 `[4096,1048576]`)、`h3_max_request_headers`(64，范围 `[8,64]`)、`h3_max_response_headers`(32，范围 `[4,32]`)、`metrics_interval_ms`(1000，范围 `[100,60000]`)、`malloc_trim_every_ticks`(5，范围 `[1,1000]`)、`drain_poll_interval_ms`(100，范围 `[10,1000]`)、`drain_timeout_secs`(5，范围 `[0,3600]`；env 优先)、`idle_sleep_5us_threshold`(2048)、`idle_sleep_20us_threshold`(8192)、`idle_sleep_100us_threshold`(16384)（三者须递增，用于 Worker 空闲退避；默认不变，调整需在目标硬件复测）、`active_spin_count`(32；活跃 TCP 连接下 worker 陷入内核睡眠前的自旋轮次上限，无活跃连接仍固定 64；热加载生效)。逐项语义见 [04-线程模型与调度](04-threading-scheduling.md) §9；调优方法论见 [18-性能与容量规划](18-performance-capacity.md) §5。
 
 - `zero_copy_tx`：默认 **false**；仅 AF_XDP/DPDK 类后端可开启，其他后端必须保持关闭（后端无该方法时静默忽略）。
 - `h2_max_streams`：默认 0 = 沿用编译期容量（`-Dh2-max-streams`，上限 128）；非 0 时被钳制到 `[1, 编译期容量]`，同时决定 HTTP/2 SETTINGS 通告值与每连接流槽位数。
@@ -382,7 +382,7 @@ allow_unknown_peer = false
 | `[[auth_policies]]` | ✅ | 同上（策略与凭据拷贝进快照静态池） |
 | `[[redirects]]` / `[[headers]]` / `[[rewrites]]` / `[[sites]]` | ✅ | 同上（站点根目录/代理前缀随快照生效；证书轮换仍走既有 TLS 重载路径） |
 | `[quic]` 传输参数 | ❌ 需重启 | Worker 初始化时注入 QUIC 引擎 |
-| `[tuning]` 的 metrics/trim/drain 节拍、`drain_timeout_secs`、`idle_sleep_*` 退避阈值 | ✅ | 维护线程每轮读取原子字段；drain 节拍/超时读取 `ServerContext`；退避阈值经 `worker_wait` 原子热更新 |
+| `[tuning]` 的 metrics/trim/drain 节拍、`drain_timeout_secs`、`idle_sleep_*` 退避阈值、`active_spin_count` | ✅ | 维护线程每轮读取原子字段；drain 节拍/超时读取 `ServerContext`；退避阈值与 `active_spin_count` 经 `worker_wait` 原子热更新 |
 | `[access_log]` | ✅ | `access_log.configureFor` 关闭并重开文件（支持轮转） |
 | `[tls]` 的 `cert_file` / `key_file` / `ocsp_file` | ✅（TCP/TLS 与 HTTP/3） | `applyHotReload` 调用 `TlsEngine.reloadCredentials`（TCP 新握手立即生效，存量连接按引用计数继续用旧凭据），并发布证书代际；各 Worker 在下一轮事件循环重建 QUIC provider（不重建引擎、不丢连接状态） |
 | `[tls].client_auth` / `client_ca_file` | ❌ 需重启 | 启动期快照进 TlsEngine；未纳入 SIGHUP 重放 |

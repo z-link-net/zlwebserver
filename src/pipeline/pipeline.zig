@@ -53,6 +53,42 @@ const recordParseTiming = stats.recordParseTiming;
 const tls_flow = @import("pipeline_tls.zig");
 const http2_flow = @import("pipeline_http2.zig");
 
+/// 线程本地 stage 计数批量提交：避免每个请求对 zlcore `globalStageStats()`
+/// 的同一 cache line 做多次全局原子 RMW（4 worker 争用）。随 `step()` 每 64
+/// 轮与 `pipeline_steps` 同节拍 flush；指标允许最多滞后 63 个请求/worker。
+const StageBatch = struct {
+    parse_ok: u64 = 0,
+    send_attempts: u64 = 0,
+    send_wouldblock: u64 = 0,
+    recv_calls: u64 = 0,
+    recv_ns: u64 = 0,
+};
+threadlocal var stage_batch: StageBatch = .{};
+
+inline fn flushStageBatch(comptime Net: type) void {
+    if (comptime @hasDecl(Net, "globalStageStats")) {
+        const ss = Net.globalStageStats();
+        if (stage_batch.parse_ok != 0) {
+            _ = ss.app_parse_ok.fetchAdd(stage_batch.parse_ok, .monotonic);
+            stage_batch.parse_ok = 0;
+        }
+        if (stage_batch.send_attempts != 0) {
+            _ = ss.app_send_attempts.fetchAdd(stage_batch.send_attempts, .monotonic);
+            stage_batch.send_attempts = 0;
+        }
+        if (stage_batch.send_wouldblock != 0) {
+            _ = ss.app_send_wouldblock.fetchAdd(stage_batch.send_wouldblock, .monotonic);
+            stage_batch.send_wouldblock = 0;
+        }
+        if (stage_batch.recv_calls != 0) {
+            _ = ss.app_recv_calls.fetchAdd(stage_batch.recv_calls, .monotonic);
+            _ = ss.app_recv_ns.fetchAdd(stage_batch.recv_ns, .monotonic);
+            stage_batch.recv_calls = 0;
+            stage_batch.recv_ns = 0;
+        }
+    }
+}
+
 /// Pipeline 主入口：状态机驱动的迭代式流转
 /// 使用 while(true) 循环代替递归调用，避免栈溢出和不必要的函数调用开销
 /// 状态机单次流转结果：.loop = 原 while(true) 中的 continue（进入下一状态流转），
@@ -73,6 +109,7 @@ pub fn step(comptime Net: type, ctx: *ctx_mod.RequestContext) anyerror!void {
     if ((StepStats.counter & 63) == 0) {
         hot.pipelineSteps(64);
         if (comptime has_stats) {
+            flushStageBatch(Net);
             _ = Net.globalStageStats().app_pipeline_steps.fetchAdd(64, .monotonic);
         }
     }
@@ -308,8 +345,8 @@ fn receivePlain(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.Requ
             ctx.req_t0_ns = t0;
         }
         if (comptime has_stats) {
-            _ = Net.globalStageStats().app_recv_calls.fetchAdd(1, .monotonic);
-            _ = Net.globalStageStats().app_recv_ns.fetchAdd(dt, .monotonic);
+            stage_batch.recv_calls += 1;
+            stage_batch.recv_ns +%= dt;
         }
         if (n == 0) {
             std.log.debug("Net.recv returned 0 (EOF) for conn={}", .{ctx.id});
@@ -476,14 +513,14 @@ inline fn parseAndAdvance(comptime Net: type, comptime has_stats: bool, do_profi
     const t0 = if (do_profile) stageNowNs() else 0;
     const parsed = parser.parse(ctx) catch |err| return pipeline_parse_error.reject(ctx, err);
     if (do_profile) recordParseTiming(Net, has_stats, stageNowNs() - t0);
-    if (parsed) return onRequestParsed(Net, has_stats, ctx);
+    if (parsed) return onRequestParsed(has_stats, ctx);
     return onRequestIncomplete(ctx);
 }
 
 /// 解析成功：捕获代理原始字节、脱离零拷贝元数据，进入路由匹配。
-fn onRequestParsed(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
+fn onRequestParsed(comptime has_stats: bool, ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
     if (comptime has_stats) {
-        _ = Net.globalStageStats().app_parse_ok.fetchAdd(1, .monotonic);
+        stage_batch.parse_ok += 1;
     }
     // 捕获本次请求所用运行时表代际：热加载后在途请求继续读旧快照。
     ctx.table_gen = ctx.server_ctx.tablesGeneration();
@@ -656,7 +693,7 @@ fn sendHeaderChunk(comptime Net: type, comptime has_stats: bool, do_profile: boo
     if (ctx.tx_off >= ctx.tx_len) return null;
     hot.sendAttempt();
     if (comptime has_stats) {
-        _ = Net.globalStageStats().app_send_attempts.fetchAdd(1, .monotonic);
+        stage_batch.send_attempts += 1;
     }
     const prep_t0 = if (do_profile) stageNowNs() else 0;
     const tx_chunk = ctx.tx_buffer[ctx.tx_off..ctx.tx_len];
@@ -673,7 +710,7 @@ fn sendHeaderChunk(comptime Net: type, comptime has_stats: bool, do_profile: boo
             trace.emit(.send_wouldblock, ctx.id, 1);
             hot.sendWouldBlock();
             if (comptime has_stats) {
-                _ = Net.globalStageStats().app_send_wouldblock.fetchAdd(1, .monotonic);
+                stage_batch.send_wouldblock += 1;
             }
             return .stop;
         },
@@ -707,7 +744,7 @@ fn sendFileChunk(comptime Net: type, comptime has_stats: bool, do_profile: bool,
     if (!(ctx.tx_file_data.len > 0 and ctx.tx_file_off < ctx.tx_file_data.len) or ctx.isHead()) return null;
     hot.sendAttempt();
     if (comptime has_stats) {
-        _ = Net.globalStageStats().app_send_attempts.fetchAdd(1, .monotonic);
+        stage_batch.send_attempts += 1;
     }
     const prep_t0 = if (do_profile) stageNowNs() else 0;
     const tx_file_chunk = ctx.tx_file_data[ctx.tx_file_off..];
@@ -723,7 +760,7 @@ fn sendFileChunk(comptime Net: type, comptime has_stats: bool, do_profile: bool,
             trace.emit(.send_wouldblock, ctx.id, 1);
             hot.sendWouldBlock();
             if (comptime has_stats) {
-                _ = Net.globalStageStats().app_send_wouldblock.fetchAdd(1, .monotonic);
+                stage_batch.send_wouldblock += 1;
             }
             return .stop;
         },

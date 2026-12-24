@@ -714,15 +714,17 @@ pub const RequestContext = struct {
         self.upgrade_h2c = false;
         self.trace_begin_emitted = false;
         self.header_end_pos = null;
-        for (&self.h2_streams) |*s| {
-            if (!s.active) {
-                s.body.clearRetainingCapacity();
-                s.pend_tx.clearRetainingCapacity();
-                s.pend_off = 0;
-                s.pend_fin = false;
-            }
-        }
         if (self.is_http2) {
+            // H1 连接从未使用 h2_streams，跳过逐流清理（H1 每请求省去
+            // h2_max_streams 槽遍历/分支，profile 中 resetForNextRequest 占 ~2.9%）。
+            for (&self.h2_streams) |*s| {
+                if (!s.active) {
+                    s.body.clearRetainingCapacity();
+                    s.pend_tx.clearRetainingCapacity();
+                    s.pend_off = 0;
+                    s.pend_fin = false;
+                }
+            }
             // 在 HTTP/2 多路复用场景下，如果有活跃流仍在处理中，不能提前重置连接级 arena
             if (!self.hasActiveH2Streams()) {
                 _ = self.arena.reset(.retain_capacity);
