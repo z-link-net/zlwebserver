@@ -37,7 +37,7 @@ pub fn apply(server_ctx: *server_context.ServerContext, cfg: *const config.Confi
     // 压测里写 profile_sample_rate = 0 并不能真正关闭阶段打点，
     // 且 app_stage 的阶段均值会被 1/128 采样窗口的抢占污染。
     // 与 max_header_bytes 一样在此统一应用（启动 + SIGHUP 热更均生效）。
-    pipeline.profile_sample_rate = cfg.tuning.profile_sample_rate;
+    pipeline.setProfileSampleRate(cfg.tuning.profile_sample_rate);
 
     // Alt-Svc 端口与缓存策略：静态模板在下次渲染时生效。
     const quic_alt_port: u16 = if (cfg.enable_http3) cfg.quic_port else 0;
@@ -126,8 +126,8 @@ test "runtime_tuning: applies profile_sample_rate for every driver" {
     // 回归护栏：该键曾只在 main_boot.resolveWorkerCount 的 decoupled(.user) 分支写入，
     // 导致 user_direct / kernel 驱动下 [tuning].profile_sample_rate 被静默忽略、
     // 恒用编译期默认 128（压测里写 0 也关不掉阶段打点）。
-    const saved = pipeline.profile_sample_rate;
-    defer pipeline.profile_sample_rate = saved;
+    const saved = pipeline.profileSampleRate();
+    defer pipeline.setProfileSampleRate(saved);
 
     var server_ctx = server_context.ServerContext{};
     var cfg = config.Config.init(std.testing.allocator);
@@ -136,9 +136,9 @@ test "runtime_tuning: applies profile_sample_rate for every driver" {
 
     cfg.tuning.profile_sample_rate = 0; // 0 = 关闭阶段打点
     apply(&server_ctx, &cfg);
-    try std.testing.expectEqual(@as(u32, 0), pipeline.profile_sample_rate);
+    try std.testing.expectEqual(@as(u32, 0), pipeline.profileSampleRate());
 
     cfg.tuning.profile_sample_rate = 4096;
     apply(&server_ctx, &cfg);
-    try std.testing.expectEqual(@as(u32, 4096), pipeline.profile_sample_rate);
+    try std.testing.expectEqual(@as(u32, 4096), pipeline.profileSampleRate());
 }

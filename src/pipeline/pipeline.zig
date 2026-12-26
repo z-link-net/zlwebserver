@@ -43,7 +43,14 @@ const firewall_mod = @import("../filter/firewall.zig");
 const swallowed = @import("../core/swallowed.zig");
 const hot = @import("../core/hot_counters.zig");
 
-pub var profile_sample_rate: u32 = 128;
+/// 设置 profile 采样率（0=关闭阶段打点）；由 runtime_tuning 热更。
+pub fn setProfileSampleRate(rate: u32) void {
+    stats.setProfileSampleRate(rate);
+}
+
+pub fn profileSampleRate() u32 {
+    return stats.profileSampleRate();
+}
 
 // 冷辅助外提（2026-12-05）：采样门控/阶段时钟/解析耗时记录见 pipeline_stats.zig。
 // 以文件级别名保持热路径调用点与内联语义不变。
@@ -99,7 +106,7 @@ inline fn flushStageBatch(comptime Net: type) void {
 pub const StateFlow = enum { loop, stop };
 
 pub fn step(comptime Net: type, ctx: *ctx_mod.RequestContext) anyerror!void {
-    const do_profile = stats.shouldSampleProfile(profile_sample_rate);
+    const do_profile = stats.shouldSampleProfile(stats.profileSampleRate());
     const has_stats = @hasDecl(Net, "globalStageStats");
 
     const StepStats = struct {
