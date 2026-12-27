@@ -19,6 +19,19 @@ pub fn writeTlsResponse(comptime Net: type, ctx: *ctx_mod.RequestContext) ?State
     const engine = tls_engine_mod.engineFor(ctx.server_ctx) orelse return null;
     if (!engine.isTls(ctx.id)) return null;
 
+    // 上一轮 WouldBlock 可能只把密文留在 TLS 连接内、明文已全部消费；
+    // 此时必须在完成响应前先把滞留密文冲刷干净，状态保持 WriteTxBuffer。
+    if (ctx.tls_tx_pending and ctx.tx_off >= ctx.tx_len and ctx.tx_file_data.len == 0) {
+        const pending = engine.flushPendingTx(ctx.id, Net) catch |err| {
+            std.log.err("TLS flush pending error conn={}: {any}", .{ ctx.id, err });
+            ctx.close_reason = .pipeline_error;
+            ctx.state = .Close;
+            return .loop;
+        };
+        if (pending) return .stop;
+        ctx.tls_tx_pending = false;
+    }
+
     // H2/TLS：tx_buffer 排空后继续冲刷窗口允许的滞留 DATA。否则大响应会停在
     // “等 WINDOW_UPDATE”与“等 buffer 排空”之间（10MB 初始窗口下尤其明显）。
     while (true) {
@@ -40,18 +53,32 @@ pub fn writeContinue(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlo
     const engine = tls_engine_mod.engineFor(ctx.server_ctx) orelse return null;
     if (!engine.isTls(ctx.id)) return null;
     if (ctx.tx_off >= ctx.tx_len) {
+        if (ctx.tls_tx_pending) {
+            const pending = engine.flushPendingTx(ctx.id, Net) catch |err| {
+                std.log.err("TLS 100-continue flush error conn={}: {any}", .{ ctx.id, err });
+                ctx.close_reason = .pipeline_error;
+                ctx.state = .Close;
+                return .loop;
+            };
+            if (pending) return .stop;
+            ctx.tls_tx_pending = false;
+        }
         ctx.tx_len = 0;
         ctx.tx_off = 0;
         ctx.state = .ReadRxBuffer;
         return .loop;
     }
     const tx_chunk = ctx.tx_buffer[ctx.tx_off..ctx.tx_len];
-    engine.encryptAndSend(ctx.id, tx_chunk, Net) catch |err| {
+    const outcome = engine.encryptAndSend(ctx.id, tx_chunk, Net) catch |err| {
         std.log.err("TLS 100-continue encryptAndSend error conn={}: {any}", .{ ctx.id, err });
         ctx.close_reason = .pipeline_error;
         ctx.state = .Close;
         return .loop;
     };
+    ctx.tx_off += outcome.consumed;
+    ctx.tls_tx_pending = outcome.pending;
+    if (outcome.pending) return .stop;
+    if (ctx.tx_off < ctx.tx_len) return .stop;
     ctx.tx_len = 0;
     ctx.tx_off = 0;
     ctx.state = .ReadRxBuffer;
@@ -66,12 +93,16 @@ fn sendTlsBuffered(comptime Net: type, engine: *tls_engine_mod.TlsEngine, ctx: *
     if (ctx.tx_off >= ctx.tx_len) return null;
     const tx_chunk = ctx.tx_buffer[ctx.tx_off..ctx.tx_len];
     std.log.debug("[H2_DBG] 发送 TLS 响应 conn={} len={}", .{ ctx.id, tx_chunk.len });
-    engine.encryptAndSend(ctx.id, tx_chunk, Net) catch |err| {
+    const outcome = engine.encryptAndSend(ctx.id, tx_chunk, Net) catch |err| {
         std.log.err("TLS encryptAndSend error conn={}: {any}", .{ ctx.id, err });
         ctx.close_reason = .pipeline_error;
         ctx.state = .Close;
         return .loop;
     };
+    ctx.tx_off += outcome.consumed;
+    ctx.tls_tx_pending = outcome.pending;
+    if (outcome.pending) return .stop;
+    if (ctx.tx_off < ctx.tx_len) return .stop;
     ctx.tx_off = ctx.tx_len;
     if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
         Net.flushPendingTxNotify();
@@ -83,12 +114,16 @@ fn sendTlsBuffered(comptime Net: type, engine: *tls_engine_mod.TlsEngine, ctx: *
 fn sendTlsFile(comptime Net: type, engine: *tls_engine_mod.TlsEngine, ctx: *ctx_mod.RequestContext) ?StateFlow {
     if (!(ctx.tx_file_data.len > 0 and ctx.tx_file_off < ctx.tx_file_data.len)) return null;
     const tx_file_chunk = ctx.tx_file_data[ctx.tx_file_off..];
-    engine.encryptAndSend(ctx.id, tx_file_chunk, Net) catch |err| {
+    const outcome = engine.encryptAndSend(ctx.id, tx_file_chunk, Net) catch |err| {
         std.log.err("TLS encryptAndSend file error conn={}: {any}", .{ ctx.id, err });
         ctx.close_reason = .pipeline_error;
         ctx.state = .Close;
         return .loop;
     };
+    ctx.tx_file_off += outcome.consumed;
+    ctx.tls_tx_pending = outcome.pending;
+    if (outcome.pending) return .stop;
+    if (ctx.tx_file_off < ctx.tx_file_data.len) return .stop;
     ctx.tx_file_off = ctx.tx_file_data.len;
     return null;
 }

@@ -123,7 +123,7 @@ test "tls_engine: KeyUpdate response uses old TX then new epoch and request0 nev
         try std.testing.expectEqual(@as(u8, 0x16), response.content_type);
         try std.testing.expectEqualSlices(u8, &.{ 0x18, 0, 0, 1, 0 }, response.plaintext);
         try std.testing.expectError(error.DecryptFailed, record.decryptTls13Record(suite, &next.app_tx_key, &next.app_tx_iv, 0, KeyUpdateTestNet.wire[0..response_len], &out));
-        try engine.encryptAndSend(7, "server", KeyUpdateTestNet);
+        _ = try engine.encryptAndSend(7, "server", KeyUpdateTestNet);
         const app = try record.decryptTls13Record(suite, &next.app_tx_key, &next.app_tx_iv, 0, KeyUpdateTestNet.wire[response_len..KeyUpdateTestNet.len], &out);
         try std.testing.expectEqualStrings("server", app.plaintext);
         try std.testing.expectError(error.DecryptFailed, record.decryptTls13Record(suite, &old.app_tx_key, &old.app_tx_iv, 0, KeyUpdateTestNet.wire[response_len..KeyUpdateTestNet.len], &out));
@@ -255,6 +255,43 @@ test "tls_engine: KeyUpdate zero WouldBlock and send errors forbid later applica
             try std.testing.expectEqual(calls, KeyUpdateTestNet.calls);
         }
     }
+}
+
+test "tls_engine: encryptAndSend buffers partial record across WouldBlock" {
+    var engine = TlsEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    const conn = try keyUpdateTestConn(&engine, .aes_128_gcm_sha256);
+    const old = conn.keys;
+    KeyUpdateTestNet.reset();
+    KeyUpdateTestNet.limit = 7;
+    KeyUpdateTestNet.fail_after = 14;
+    KeyUpdateTestNet.failure = .would_block;
+
+    const first = try engine.encryptAndSend(7, "hello", KeyUpdateTestNet);
+    try std.testing.expect(first.pending);
+    try std.testing.expectEqual(@as(usize, 5), first.consumed);
+    try std.testing.expect(KeyUpdateTestNet.len > 0);
+
+    // 滞留密文未冲刷前，新明文不得抢跑加密或消费。
+    const blocked = try engine.encryptAndSend(7, "again", KeyUpdateTestNet);
+    try std.testing.expect(blocked.pending);
+    try std.testing.expectEqual(@as(usize, 0), blocked.consumed);
+    try std.testing.expectEqual(old.tx_seq + 1, conn.keys.tx_seq);
+
+    KeyUpdateTestNet.fail_after = 1024;
+    try std.testing.expect(!(try engine.flushPendingTx(7, KeyUpdateTestNet)));
+    const total_len = KeyUpdateTestNet.len;
+    var out: [128]u8 = undefined;
+    const decrypted = try record.decryptTls13Record(
+        old.cipher_suite,
+        &old.app_tx_key,
+        &old.app_tx_iv,
+        old.tx_seq,
+        KeyUpdateTestNet.wire[0..total_len],
+        &out,
+    );
+    try std.testing.expectEqual(@as(u8, 0x17), decrypted.content_type);
+    try std.testing.expectEqualStrings("hello", decrypted.plaintext);
 }
 
 test "tls_engine: TlsEngine init and conn lifecycle" {

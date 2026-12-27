@@ -56,6 +56,9 @@ pub const TlsConn = struct {
     /// 0-RTT 早期数据：已解出的明文（握手完成后交给 HTTP 解析）与早期记录序号。
     early_plain: std.ArrayListUnmanaged(u8) = .empty,
     early_rx_seq: u64 = 0,
+    /// 已加密但底层 WouldBlock 未写完的密文（最多一个 record）。
+    /// 下一轮发送先冲刷它，保证 TLS record 顺序与序号不回退。
+    tx_pending: std.ArrayListUnmanaged(u8) = .empty,
 };
 
 pub const NUM_SHARDS = 64;
@@ -178,6 +181,7 @@ pub const TlsEngine = struct {
             while (it.next()) |entry| {
                 entry.value_ptr.rx_buffer.deinit(self.allocator);
                 entry.value_ptr.early_plain.deinit(self.allocator);
+                entry.value_ptr.tx_pending.deinit(self.allocator);
             }
             shard.conns.deinit();
         }
@@ -233,7 +237,12 @@ pub const TlsEngine = struct {
     }
 
     pub inline fn getShard(self: *TlsEngine, conn_id: u64) *TlsShard {
-        const h = conn_id ^ (conn_id >> 16);
+        // conn_id（opaque token）低位是对象槽位；先做 64 位混合，避免连续
+        // 连接或固定步长的槽位全部落到同一 TLS shard 锁。
+        var h = conn_id;
+        h ^= h >> 33;
+        h *%= 0xff51afd7ed558ccd;
+        h ^= h >> 33;
         return &self.shards[h & (NUM_SHARDS - 1)];
     }
 
@@ -447,9 +456,15 @@ pub const TlsEngine = struct {
         return tls_io.decrypt(self, conn_id, raw_input, plaintext_out, Net);
     }
 
-    /// 加密 HTTP 响应并发送
-    pub fn encryptAndSend(self: *TlsEngine, conn_id: u64, plaintext: []const u8, Net: anytype) !void {
+    /// 加密 HTTP 响应并发送；返回已消费的明文长度与是否仍有密文滞留。
+    /// pending=true 时调用方保留发送状态，待 send_ready 续发；不得关闭连接。
+    pub fn encryptAndSend(self: *TlsEngine, conn_id: u64, plaintext: []const u8, Net: anytype) !tls_io.SendOutcome {
         return tls_io.encryptAndSend(self, conn_id, plaintext, Net);
+    }
+
+    /// 冲刷上一轮 WouldBlock 滞留的 TLS 密文；返回 true 表示仍有滞留。
+    pub fn flushPendingTx(self: *TlsEngine, conn_id: u64, Net: anytype) !bool {
+        return tls_io.flushPendingTx(self, conn_id, Net);
     }
 
     /// 清理连接
@@ -462,6 +477,7 @@ pub const TlsEngine = struct {
             var conn = kv.value;
             conn.rx_buffer.deinit(self.allocator);
             conn.early_plain.deinit(self.allocator);
+            conn.tx_pending.deinit(self.allocator);
         }
     }
 };
@@ -483,6 +499,25 @@ pub fn currentEngine() ?*TlsEngine {
 
 pub fn setEngine(engine: ?*TlsEngine) void {
     setEngineFor(&server_context.global, engine);
+}
+
+test "tls_engine: connection shard hash spreads fixed low-bit opaque tokens" {
+    var engine = TlsEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    var hits = [_]bool{false} ** NUM_SHARDS;
+    for (0..256) |i| {
+        const token: u64 = @as(u64, 0xFFFF_0000_0000_0000) |
+            (@as(u64, 1) << 17) |
+            (@as(u64, i) * 64);
+        const shard = engine.getShard(token);
+        const offset = @intFromPtr(shard) - @intFromPtr(&engine.shards);
+        hits[offset / @sizeOf(TlsShard)] = true;
+    }
+    var distinct: usize = 0;
+    for (hits) |hit| {
+        if (hit) distinct += 1;
+    }
+    try std.testing.expect(distinct >= 48);
 }
 
 test "tls_engine: reloadCredentials swaps provider and keeps old on failure" {

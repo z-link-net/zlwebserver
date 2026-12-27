@@ -1489,12 +1489,23 @@ pub fn flushH2Downstream(comptime Net: type, self: anytype, dctx: *ctx_mod.Reque
     if (isTlsDownstream(dctx)) {
         const engine = tls_engine_mod.engineFor(dctx.server_ctx) orelse return;
         const chunk = dctx.tx_buffer[dctx.tx_off..dctx.tx_len];
-        engine.encryptAndSend(dctx.id, chunk, Net) catch |err| {
+        const outcome = engine.encryptAndSend(dctx.id, chunk, Net) catch |err| {
             std.log.err("TLS H2 代理响应发送失败 conn={}: {any}", .{ dctx.id, err });
             dctx.close_reason = .bridge_error;
             self.closeConnection(dctx.id);
             return;
         };
+        dctx.tx_off += outcome.consumed;
+        dctx.tls_tx_pending = outcome.pending;
+        if (outcome.pending) {
+            if (dctx.tx_off >= dctx.tx_len) {
+                dctx.tx_len = 0;
+                dctx.tx_off = 0;
+            }
+            dctx.state = .ReadRxBuffer;
+            if (comptime @hasDecl(Net, "flushPendingTxNotify")) Net.flushPendingTxNotify();
+            return;
+        }
         dctx.tx_len = 0;
         dctx.tx_off = 0;
         dctx.state = .ReadRxBuffer;

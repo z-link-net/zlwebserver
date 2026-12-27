@@ -8,6 +8,7 @@
 const std = @import("std");
 const engine_mod = @import("tls_engine.zig");
 const TlsEngine = engine_mod.TlsEngine;
+const TlsConn = engine_mod.TlsConn;
 const MAX_RECORD_WIRE = engine_mod.MAX_RECORD_WIRE;
 
 const record = @import("tls_record.zig");
@@ -123,8 +124,66 @@ pub fn decrypt(engine: *TlsEngine, conn_id: u64, raw_input: []const u8, plaintex
     return total_read;
 }
 
-/// 加密 HTTP 响应并发送
-pub fn encryptAndSend(engine: *TlsEngine, conn_id: u64, plaintext: []const u8, Net: anytype) !void {
+/// 加密 HTTP 响应并发送；返回已消费明文长度与是否仍有密文滞留。
+///
+/// 底层 Net.send 是部分写/WouldBlock 契约：单条 TLS record 可能只写出前缀，
+/// 剩余密文必须暂存到连接内，待 send_ready 先冲刷，绝不能在 WouldBlock 时
+/// 丢弃 record 或关闭连接。
+pub const SendOutcome = struct {
+    consumed: usize = 0,
+    pending: bool = false,
+};
+
+fn flushPendingCiphertextLocked(
+    engine: *TlsEngine,
+    conn: *TlsConn,
+    conn_id: u64,
+    Net: anytype,
+) !bool {
+    if (conn.tx_pending.items.len == 0) return false;
+    var sent: usize = 0;
+    while (sent < conn.tx_pending.items.len) {
+        const n = Net.send(conn_id, conn.tx_pending.items[sent..]) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+        if (n == 0) return error.TlsSendStalled;
+        if (n > conn.tx_pending.items.len - sent) return error.InvalidSendLength;
+        sent += n;
+    }
+    if (sent > 0) {
+        const remaining = conn.tx_pending.items.len - sent;
+        if (remaining > 0) {
+            std.mem.copyForwards(u8, conn.tx_pending.items[0..remaining], conn.tx_pending.items[sent..]);
+        }
+        conn.tx_pending.shrinkRetainingCapacity(remaining);
+    }
+    _ = engine;
+    return conn.tx_pending.items.len != 0;
+}
+
+fn flushNotify(comptime Net: type) void {
+    if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
+        Net.flushPendingTxNotify();
+    }
+}
+
+/// send_ready 重入：只冲刷滞留密文，不生成新 record。
+pub fn flushPendingTx(engine: *TlsEngine, conn_id: u64, Net: anytype) !bool {
+    const shard = engine.getShard(conn_id);
+    shard.lock.lock();
+    defer shard.lock.unlock();
+
+    const conn = shard.conns.getPtr(conn_id) orelse return error.NotTlsConn;
+    if (conn.peer_closed or conn.state == .closed) return error.ConnectionClosed;
+    errdefer tls_handshake.failConn(conn);
+
+    const still_pending = try flushPendingCiphertextLocked(engine, conn, conn_id, Net);
+    if (!still_pending) flushNotify(Net);
+    return still_pending;
+}
+
+pub fn encryptAndSend(engine: *TlsEngine, conn_id: u64, plaintext: []const u8, Net: anytype) !SendOutcome {
     const shard = engine.getShard(conn_id);
     shard.lock.lock();
     defer shard.lock.unlock();
@@ -134,13 +193,21 @@ pub fn encryptAndSend(engine: *TlsEngine, conn_id: u64, plaintext: []const u8, N
     if (!conn.established) return error.NotConnected;
     errdefer tls_handshake.failConn(conn);
 
-    if (plaintext.len == 0) return;
+    if (try flushPendingCiphertextLocked(engine, conn, conn_id, Net)) {
+        flushNotify(Net);
+        return .{ .pending = true };
+    }
+    if (plaintext.len == 0) {
+        flushNotify(Net);
+        return .{};
+    }
 
     // 加密: 按 TLS 记录上限(16384B)分片，逐条 record 加密并发送。
     // P1-fix: 原实现把整段 plaintext 一次性交给固定 record_buf，明文 >16384B 时
     // encryptRecord 因超出单记录容量返回错误，导致大 HTTPS 响应被截断、连接中断。
     const MAX_RECORD_PLAIN: usize = 16384;
     var record_buf: [16384 + 256]u8 = undefined;
+    var consumed: usize = 0;
     var pos: usize = 0;
     while (pos < plaintext.len) {
         const chunk = plaintext[pos..@min(pos + MAX_RECORD_PLAIN, plaintext.len)];
@@ -162,18 +229,26 @@ pub fn encryptAndSend(engine: *TlsEngine, conn_id: u64, plaintext: []const u8, N
         std.mem.writeInt(u16, record_buf[3..5], @intCast(ciphertext_len), .big);
 
         const total_len = 5 + ciphertext_len;
-
-        // 通过底层网络发送
         var sent: usize = 0;
         while (sent < total_len) {
-            const n = try Net.send(conn_id, record_buf[sent..total_len]);
+            const n = Net.send(conn_id, record_buf[sent..total_len]) catch |err| switch (err) {
+                error.WouldBlock => {
+                    try conn.tx_pending.appendSlice(engine.allocator, record_buf[sent..total_len]);
+                    consumed += chunk.len;
+                    pos += chunk.len;
+                    flushNotify(Net);
+                    return .{ .consumed = consumed, .pending = true };
+                },
+                else => return err,
+            };
             // P2-fix: 底层返回 0 字节（异常/半关闭）时立即报错，避免死循环自旋并持锁空转
             if (n == 0) return error.TlsSendStalled;
+            if (n > total_len - sent) return error.InvalidSendLength;
             sent += n;
         }
+        consumed += chunk.len;
         pos += chunk.len;
     }
-    if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
-        Net.flushPendingTxNotify();
-    }
+    flushNotify(Net);
+    return .{ .consumed = consumed, .pending = false };
 }

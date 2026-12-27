@@ -255,6 +255,8 @@ pub const RequestContext = struct {
     tx_len: usize = 0,
     /// 已发送的字节偏移量（用于部分发送后跟踪进度）
     tx_off: usize = 0,
+    /// TLS 连接仍有 WouldBlock 滞留密文等待 send_ready 冲刷
+    tls_tx_pending: bool = false,
     /// 当前攒批响应数（0=未攒批）
     pipe_batch: u8 = 0,
     /// 已提前完成计数的响应数

@@ -379,9 +379,9 @@ pub fn handleSendReadyEvent(comptime Net: type, self: anytype, id: u64, ctx: *ct
         @import("worker_ops_proxy_h2.zig").maybeCloseH1(Net, self, id, ctx);
         return;
     }
-    if (ctx.state == .WriteTxBuffer) {
-        if (tls_engine_mod.engineFor(ctx.server_ctx)) |engine| {
-            if (engine.isTls(id)) {
+    if (tls_engine_mod.engineFor(ctx.server_ctx)) |engine| {
+        if (engine.isTls(id)) {
+            if (ctx.state == .WriteTxBuffer or ctx.state == .WriteContinue) {
                 pl.step(Net, ctx) catch |err| {
                     _ = self.path_diag.pipeline_errors.fetchAdd(1, .monotonic);
                     std.log.err("handleSendReadyEvent TLS Write error conn={}: {any}", .{ id, err });
@@ -397,7 +397,24 @@ pub fn handleSendReadyEvent(comptime Net: type, self: anytype, id: u64, ctx: *ct
                 }
                 return;
             }
+            // H2 代理等原始 TLS 输出：先排空滞留密文，再续发未消费的明文。
+            if (ctx.tls_tx_pending) {
+                const pending = engine.flushPendingTx(id, Net) catch |err| {
+                    std.log.err("handleSendReadyEvent TLS flush error conn={}: {any}", .{ id, err });
+                    ctx.close_reason = .pipeline_error;
+                    self.closeConnection(id);
+                    return;
+                };
+                if (pending) return;
+                ctx.tls_tx_pending = false;
+            }
+            if (ctx.tx_len > ctx.tx_off) {
+                @import("worker_ops_proxy_h2.zig").flushH2Downstream(Net, self, ctx);
+            }
+            return;
         }
+    }
+    if (ctx.state == .WriteTxBuffer) {
         self.enqueueSend(id);
     }
 }
