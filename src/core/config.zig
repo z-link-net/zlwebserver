@@ -98,6 +98,18 @@ pub const Config = struct {
     static_root: []const u8 = "www",
     /// 上游反向代理节点列表
     upstreams: std.ArrayListUnmanaged(UpstreamConfig),
+    /// 上游组（[[upstream_groups]]）：组级 LB 与健康阈值。
+    upstream_groups: std.ArrayListUnmanaged(types.UpstreamGroupConfig) = .empty,
+    upstream_group_epoch: u32 = 0,
+    upstream_group_cur_epoch: u32 = 0,
+    /// 按路径的代理路由（[[locations]]）：最长前缀 → 上游组 + 位置级参数。
+    locations: std.ArrayListUnmanaged(types.LocationConfig) = .empty,
+    location_epoch: u32 = 0,
+    location_cur_epoch: u32 = 0,
+    /// 鉴权策略（[[auth_policies]]）：name 锚点 + 类型/凭据。
+    auth_policies: std.ArrayListUnmanaged(types.AuthPolicyConfig) = .empty,
+    auth_policy_epoch: u32 = 0,
+    auth_policy_cur_epoch: u32 = 0,
     /// 静态重定向规则（[[redirects]]）
     redirects: std.ArrayListUnmanaged(types.RedirectConfig) = .empty,
     /// [[redirects]] 表边界计数：from 为表头；to/status 仅作用于本表已接受的 from。
@@ -115,9 +127,13 @@ pub const Config = struct {
     rewrite_cur_epoch: u32 = 0,
     /// 多站点规则（[[sites]]）
     sites: std.ArrayListUnmanaged(types.SiteConfig) = .empty,
-    /// [[sites]] 表边界计数：host 为表头；root 仅作用于本表。
+    /// [[sites]] 表边界计数：host 为表头；root/proxy_prefix 仅作用于本表。
     site_epoch: u32 = 0,
     site_cur_epoch: u32 = 0,
+    /// 运行期动态路由（[[routes]]）
+    routes: std.ArrayListUnmanaged(types.RouteConfig) = .empty,
+    route_epoch: u32 = 0,
+    route_cur_epoch: u32 = 0,
     allocator: std.mem.Allocator,
     /// 是否启用 HTTP/3（QUIC），默认 false（需显式开启，开启时强校验 TLS 1.3）
     enable_http3: bool = false,
@@ -158,6 +174,11 @@ pub const Config = struct {
     max_header_bytes: usize = types.default_max_header_bytes,
     /// 静态文件 Cache-Control max-age（秒）；仅 H1 静态响应生效，修改需重启
     static_max_age_secs: u32 = types.default_static_max_age_secs,
+    /// 运行期静态资源 gzip 压缩：预压缩 sidecar 未命中时的兜底（默认关闭）
+    static_runtime_compress: bool = false,
+    /// 运行期压缩的实体字节区间（闭区间）
+    static_runtime_compress_min_bytes: usize = types.default_runtime_compress_min_bytes,
+    static_runtime_compress_max_bytes: usize = types.default_runtime_compress_max_bytes,
     /// Alt-Svc 的 ma（秒）与 persist 标志；HTTP/3 未启用时不下发该头
     alt_svc_max_age_secs: u32 = types.default_alt_svc_max_age_secs,
     alt_svc_persist: bool = types.default_alt_svc_persist,
@@ -186,8 +207,56 @@ pub const Config = struct {
     pub fn deinit(self: *Config) void {
         for (self.upstreams.items) |item| {
             self.allocator.free(item.host);
+            if (item.group.len > 0) self.allocator.free(item.group);
         }
         self.upstreams.deinit(self.allocator);
+        for (self.upstream_groups.items) |item| {
+            if (item.name.len > 0) self.allocator.free(item.name);
+            if (item.sticky_cookie) |sc| {
+                if (sc.len > 0) self.allocator.free(sc);
+            }
+            if (item.hash_key) |hk| {
+                if (hk.len > 0) self.allocator.free(hk);
+            }
+            if (item.health_check_path) |hp| {
+                if (hp.len > 0) self.allocator.free(hp);
+            }
+        }
+        self.upstream_groups.deinit(self.allocator);
+        for (self.locations.items) |*item| {
+            if (item.host.len > 0) self.allocator.free(item.host);
+            if (item.match.len > 0) self.allocator.free(item.match);
+            if (item.upstream_group.len > 0) self.allocator.free(item.upstream_group);
+            if (item.auth.len > 0) self.allocator.free(item.auth);
+            if (item.strip_prefix) |sp| {
+                if (sp.len > 0) self.allocator.free(sp);
+            }
+            for (item.allow.items) |rule| self.allocator.free(rule);
+            item.allow.deinit(self.allocator);
+            for (item.deny.items) |rule| self.allocator.free(rule);
+            item.deny.deinit(self.allocator);
+            for (item.req_ops.items) |op| {
+                if (op.name.len > 0) self.allocator.free(op.name);
+                if (op.value.len > 0) self.allocator.free(op.value);
+            }
+            item.req_ops.deinit(self.allocator);
+            for (item.resp_ops.items) |op| {
+                if (op.name.len > 0) self.allocator.free(op.name);
+                if (op.value.len > 0) self.allocator.free(op.value);
+            }
+            item.resp_ops.deinit(self.allocator);
+        }
+        self.locations.deinit(self.allocator);
+        for (self.auth_policies.items) |item| {
+            if (item.name.len > 0) self.allocator.free(item.name);
+            if (item.realm.len > 0) self.allocator.free(item.realm);
+            if (item.credentials.len > 0) self.allocator.free(item.credentials);
+            if (item.tokens.len > 0) self.allocator.free(item.tokens);
+            if (item.secret.len > 0) self.allocator.free(item.secret);
+            if (item.issuer.len > 0) self.allocator.free(item.issuer);
+            if (item.audience.len > 0) self.allocator.free(item.audience);
+        }
+        self.auth_policies.deinit(self.allocator);
         for (self.redirects.items) |item| {
             self.allocator.free(item.from);
             self.allocator.free(item.to);
@@ -207,8 +276,18 @@ pub const Config = struct {
         for (self.sites.items) |item| {
             self.allocator.free(item.host);
             self.allocator.free(item.root);
+            self.allocator.free(item.proxy_prefix);
+            self.allocator.free(item.cert_file);
+            self.allocator.free(item.key_file);
+            self.allocator.free(item.ocsp_file);
         }
         self.sites.deinit(self.allocator);
+        for (self.routes.items) |item| {
+            self.allocator.free(item.path);
+            self.allocator.free(item.body);
+            self.allocator.free(item.content_type);
+        }
+        self.routes.deinit(self.allocator);
         for (self.owned_strings.items) |s| self.allocator.free(s);
         self.owned_strings.deinit(self.allocator);
     }
@@ -295,7 +374,11 @@ pub const Config = struct {
             }
         }
 
+        if (self.tls.client_auth_required and !self.tls.enabled) return error.ClientAuthRequiresTls;
         if (self.tls.enabled) {
+            if (self.tls.client_auth_required and self.enable_http3) {
+                std.log.info("tls: client_auth=require 同时作用于 HTTP/3（QUIC 客户端证书认证）", .{});
+            }
             if (self.tls.cert_file.len == 0 or self.tls.key_file.len == 0) {
                 std.log.warn(
                     \\
@@ -357,7 +440,37 @@ pub const Config = struct {
                 , .{self.tls.ocsp_file});
                 return error.TlsOcspFileNotFound;
             }
+
+            if (self.tls.client_auth_required) {
+                if (self.tls.client_ca_file.len == 0) {
+                    std.log.warn("tls: client_auth=require 需要 client_ca_file", .{});
+                    return error.ClientCaFileMissing;
+                }
+                if (!checkFileReadable(self.tls.client_ca_file)) return error.ClientCaFileNotFound;
+            }
+
+            for (self.sites.items) |site| {
+                if (site.cert_file.len == 0 and site.key_file.len == 0) continue;
+                if (site.cert_file.len == 0 or site.key_file.len == 0) {
+                    std.log.warn("sites: host={s} 的 cert_file/key_file 必须同时配置", .{site.host});
+                    return error.TlsCertificateMissing;
+                }
+                if (!checkFileReadable(site.cert_file)) return error.TlsCertFileNotFound;
+                if (!checkFileReadable(site.key_file)) return error.TlsKeyFileNotFound;
+                if (site.ocsp_file.len > 0 and !checkFileReadable(site.ocsp_file)) return error.TlsOcspFileNotFound;
+            }
         }
+
+        for (self.routes.items, 0..) |route, i| {
+            if (!types.validRoutePath(route.path)) return error.InvalidRoutePath;
+            if (route.status < 100 or route.status > 599) return error.InvalidRouteStatus;
+            if (route.content_type.len == 0) return error.InvalidRouteContentType;
+            for (self.routes.items[0..i]) |previous| {
+                if (std.mem.eql(u8, previous.path, route.path)) return error.DuplicateRoutePath;
+            }
+        }
+
+        try self.validateRoutingTables();
 
         if (self.access_log.enabled) {
             const path = self.access_log.path;
@@ -388,6 +501,14 @@ pub const Config = struct {
             return error.InvalidMaxHeaderBytes;
         }
 
+        // 运行期压缩区间：上限不得小于下限（上限在运行时另行钳制到每线程输出缓冲）。
+        if (self.static_runtime_compress_max_bytes < self.static_runtime_compress_min_bytes) {
+            std.log.warn("config: static_runtime_compress_max_bytes={d} < min_bytes={d}", .{
+                self.static_runtime_compress_max_bytes, self.static_runtime_compress_min_bytes,
+            });
+            return error.InvalidRuntimeCompressRange;
+        }
+
         // QUIC 传输参数与 zlquic QuicConfig.validate 的边界保持一致。
         if (self.quic.idle_timeout_ms >= (1 << 62) / std.time.ns_per_ms) {
             return error.InvalidQuicIdleTimeout;
@@ -397,6 +518,7 @@ pub const Config = struct {
         if (self.quic.ack_frequency == 0 or self.quic.ack_frequency > 255) {
             return error.InvalidQuicAckFrequency;
         }
+        if (self.quic.pacing_burst_packets == 0) return error.InvalidQuicPacingBurst;
         if (self.quic.initial_ptu < 1200 or
             self.quic.max_ptu < self.quic.initial_ptu or
             self.quic.max_ptu > 65527)
@@ -413,12 +535,57 @@ pub const Config = struct {
             std.log.warn("config: proxy.dns_timeout_ms={d} out of range [1, 60000]", .{self.proxy.dns_timeout_ms});
             return error.InvalidDnsTimeout;
         }
+        for (self.upstreams.items) |u| {
+            if (u.tls and u.proto != .tcp) return error.InvalidUpstreamTlsProtocol;
+            if (u.tls and u.port == 0) return error.InvalidUpstreamTlsPort;
+        }
+        if (self.proxy.upstream_ca_file.len > 0 and !checkFileReadable(self.proxy.upstream_ca_file)) {
+            return error.UpstreamCaFileNotFound;
+        }
+        const has_client_cert = self.proxy.upstream_client_cert_file.len > 0;
+        const has_client_key = self.proxy.upstream_client_key_file.len > 0;
+        if (has_client_cert != has_client_key) {
+            std.log.warn("config: proxy.upstream_client_cert_file 与 upstream_client_key_file 需同时配置", .{});
+            return error.IncompleteUpstreamClientCert;
+        }
+        if (has_client_cert and !checkFileReadable(self.proxy.upstream_client_cert_file)) {
+            return error.UpstreamClientCertFileNotFound;
+        }
+        if (has_client_key and !checkFileReadable(self.proxy.upstream_client_key_file)) {
+            return error.UpstreamClientKeyFileNotFound;
+        }
         if (self.proxy.max_upstreams == 0 or self.proxy.max_upstreams > 64) {
             std.log.warn("config: proxy.max_upstreams={d} out of range [1, 64]", .{self.proxy.max_upstreams});
             return error.InvalidMaxUpstreams;
         }
         if (self.proxy.unhealthy_after == 0 or self.proxy.unhealthy_after > 100) {
             return error.InvalidUnhealthyAfter;
+        }
+        if (self.proxy.health_check_timeout_ms < 100 or self.proxy.health_check_timeout_ms > 60_000) { // allow-hardcoded: 校验边界
+            return error.InvalidHealthCheckTimeout;
+        }
+        if (self.proxy.health_check_healthy_after == 0 or self.proxy.health_check_healthy_after > 100) {
+            return error.InvalidHealthCheckHealthyAfter;
+        }
+        if (self.proxy.health_check_path.len > 0 and !types.validHealthCheckPath(self.proxy.health_check_path)) {
+            return error.InvalidHealthCheckPath;
+        }
+        if (self.proxy.sticky_cookie.len > 0 and !types.validCookieName(self.proxy.sticky_cookie)) {
+            return error.InvalidStickyCookie;
+        }
+        if (self.proxy.sticky_ttl_secs > 31_536_000) { // allow-hardcoded: 校验边界（最长一年）
+            return error.InvalidStickyTtl;
+        }
+        if (!@import("../handler/proxy_hash.zig").validHashKeySpec(self.proxy.hash_key)) {
+            std.log.warn("config: proxy.hash_key='{s}' invalid (uri|ip|header:<name>|cookie:<name>)", .{self.proxy.hash_key});
+            return error.InvalidHashKey;
+        }
+        if (@import("../handler/proxy_retry.zig").parsePolicy(self.proxy.next_upstream_status) == null) {
+            std.log.warn("config: proxy.next_upstream_status='{s}' invalid (comma separated 100..599, max 8)", .{self.proxy.next_upstream_status});
+            return error.InvalidNextUpstreamStatus;
+        }
+        if (self.proxy.slow_start_secs > 3600) { // allow-hardcoded: 校验边界（最长一小时）
+            return error.InvalidSlowStart;
         }
         if (self.proxy.dns_poll_interval_us < 50 or self.proxy.dns_poll_interval_us > 1_000_000) { // allow-hardcoded: 校验边界
             return error.InvalidDnsPollInterval;
@@ -439,6 +606,8 @@ pub const Config = struct {
         if (self.firewall.max_entries == 0 or self.firewall.max_entries > 1024) { // allow-hardcoded: 校验边界
             return error.InvalidFirewallMaxEntries;
         }
+        try validateFirewallCidrList(self.firewall.blacklist, "blacklist");
+        try validateFirewallCidrList(self.firewall.allowlist, "allowlist");
 
         if (self.tuning.metrics_interval_ms < 100 or self.tuning.metrics_interval_ms > 60_000) { // allow-hardcoded: 校验边界
             return error.InvalidMetricsInterval;
@@ -476,6 +645,231 @@ pub const Config = struct {
             self.tuning.quic_cleanup_interval_ms > 60 * std.time.ms_per_s)
         {
             return error.InvalidQuicCleanupInterval;
+        }
+    }
+
+    fn bareHost(h: []const u8) []const u8 {
+        if (h.len == 0) return h;
+        if (h[0] == '[') {
+            if (std.mem.indexOfScalar(u8, h, ']')) |rb| return h[0 .. rb + 1];
+            return h;
+        }
+        if (std.mem.lastIndexOfScalar(u8, h, ':')) |idx| {
+            if (idx > 0) {
+                var all_digits = true;
+                for (h[idx + 1 ..]) |ch| {
+                    if (!std.ascii.isDigit(ch)) {
+                        all_digits = false;
+                        break;
+                    }
+                }
+                if (all_digits) return h[0..idx];
+            }
+        }
+        return h;
+    }
+
+    fn groupExists(groups: []const types.UpstreamGroupConfig, name: []const u8) bool {
+        for (groups) |g| {
+            if (std.mem.eql(u8, g.name, name)) return true;
+        }
+        return false;
+    }
+
+    fn groupNodeCount(self: *const Config, name: []const u8) usize {
+        var count: usize = 0;
+        for (self.upstreams.items) |u| {
+            const uname = if (u.group.len == 0) "default" else u.group;
+            if (std.mem.eql(u8, uname, name)) count += 1;
+        }
+        return count;
+    }
+
+    /// [firewall] 黑白名单条目校验：非法 CIDR fail-closed（避免 allowlist 拼写错误导致静默失效）。
+    fn validateFirewallCidrList(csv: []const u8, section: []const u8) !void {
+        const ip_acl = @import("ip_acl.zig");
+        var it = std.mem.splitScalar(u8, csv, ',');
+        while (it.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " \t\r");
+            if (trimmed.len == 0) continue;
+            if (ip_acl.parseCidr(trimmed) == null) {
+                std.log.warn("config: firewall.{s} invalid CIDR '{s}'", .{ section, trimmed });
+                return error.InvalidFirewallCidr;
+            }
+        }
+    }
+
+    fn authPolicyExists(policies: []const types.AuthPolicyConfig, name: []const u8) bool {
+        for (policies) |p| {
+            if (std.mem.eql(u8, p.name, name)) return true;
+        }
+        return false;
+    }
+
+    fn validateAuthPolicies(self: *const Config) !void {
+        const auth_store = @import("auth_store.zig");
+        if (self.auth_policies.items.len > auth_store.max_auth_policies) {
+            return error.AuthPolicyCapacityExceeded;
+        }
+        for (self.auth_policies.items, 0..) |p, i| {
+            if (p.invalid_type) return error.InvalidAuthPolicyType;
+            if (!types.validAuthPolicyName(p.name)) return error.InvalidAuthPolicyName;
+            if (!types.validAuthRealm(p.realm)) return error.InvalidAuthRealm;
+            for (self.auth_policies.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, p.name)) return error.DuplicateAuthPolicy;
+            }
+            switch (p.kind) {
+                .basic => {
+                    if (p.credentials.len == 0) return error.EmptyAuthCredentials;
+                    var it = std.mem.splitScalar(u8, p.credentials, ',');
+                    var any = false;
+                    while (it.next()) |raw| {
+                        const cred = std.mem.trim(u8, raw, " \t");
+                        if (cred.len == 0) continue;
+                        const colon = std.mem.indexOfScalar(u8, cred, ':') orelse return error.InvalidAuthCredential;
+                        if (colon == 0) return error.InvalidAuthCredential;
+                        any = true;
+                    }
+                    if (!any) return error.EmptyAuthCredentials;
+                },
+                .bearer => {
+                    if (p.tokens.len == 0) return error.EmptyAuthTokens;
+                },
+                .jwt => {
+                    if (p.secret.len == 0) return error.EmptyJwtSecret;
+                    if (p.leeway_secs > 86400) return error.InvalidJwtLeeway; // allow-hardcoded: 校验边界
+                },
+            }
+        }
+    }
+
+    /// 路由表校验（[[upstream_groups]] / [[locations]] / [[auth_policies]]）：引用与格式 fail-closed。
+    fn validateRoutingTables(self: *const Config) !void {
+        try self.validateAuthPolicies();
+        const ip_acl = @import("ip_acl.zig");
+        var has_default = false;
+        for (self.upstreams.items) |u| {
+            if (u.group.len == 0 or std.mem.eql(u8, u.group, "default")) {
+                has_default = true;
+            } else if (!types.validGroupName(u.group)) {
+                std.log.warn("config: upstreams.group '{s}' invalid", .{u.group});
+                return error.InvalidUpstreamGroupName;
+            } else if (!groupExists(self.upstream_groups.items, u.group)) {
+                std.log.warn("config: upstreams.group '{s}' references undefined [[upstream_groups]]", .{u.group});
+                return error.UnknownUpstreamGroup;
+            }
+        }
+        for (self.upstream_groups.items, 0..) |g, i| {
+            if (!types.validGroupName(g.name)) return error.InvalidUpstreamGroupName;
+            if (std.mem.eql(u8, g.name, "default")) {
+                std.log.warn("config: upstream_groups.name 'default' is reserved", .{});
+                return error.ReservedUpstreamGroupName;
+            }
+            for (self.upstream_groups.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, g.name)) return error.DuplicateUpstreamGroup;
+            }
+            if (g.unhealthy_after) |ua| {
+                if (ua == 0 or ua > 100) return error.InvalidUnhealthyAfter;
+            }
+            if (g.sticky_cookie) |sc| {
+                if (sc.len > 0 and !types.validCookieName(sc)) return error.InvalidStickyCookie;
+            }
+            if (g.sticky_ttl_secs) |ttl| {
+                if (ttl > 31_536_000) return error.InvalidStickyTtl; // allow-hardcoded: 校验边界（最长一年）
+            }
+            if (g.hash_key) |hk| {
+                if (hk.len > 0 and !@import("../handler/proxy_hash.zig").validHashKeySpec(hk)) return error.InvalidHashKey;
+            }
+            if (g.health_check_path) |hp| {
+                if (hp.len > 0 and !types.validHealthCheckPath(hp)) return error.InvalidHealthCheckPath;
+            }
+            if (g.health_check_timeout_ms) |t| {
+                if (t < 100 or t > 60_000) return error.InvalidHealthCheckTimeout; // allow-hardcoded: 校验边界
+            }
+            if (g.health_check_healthy_after) |h| {
+                if (h == 0 or h > 100) return error.InvalidHealthCheckHealthyAfter;
+            }
+            if (g.slow_start_secs) |s| {
+                if (s > 3600) return error.InvalidSlowStart; // allow-hardcoded: 校验边界（最长一小时）
+            }
+        }
+        const group_total = self.upstream_groups.items.len + @as(usize, if (has_default) 1 else 0);
+        if (group_total > @import("../handler/proxy_types.zig").max_upstream_groups) {
+            return error.UpstreamGroupCapacityExceeded;
+        }
+        if (self.locations.items.len > @import("../handler/proxy_types.zig").max_locations) {
+            return error.LocationCapacityExceeded;
+        }
+        const header_ops = @import("../handler/header_ops.zig");
+        for (self.locations.items, 0..) |loc, i| {
+            if (!types.validLocationMatch(loc.match)) {
+                std.log.warn("config: locations.match '{s}' invalid", .{loc.match});
+                return error.InvalidLocationMatch;
+            }
+            if (!types.validLocationHost(loc.host)) {
+                std.log.warn("config: locations.host '{s}' invalid", .{loc.host});
+                return error.InvalidLocationHost;
+            }
+            if (loc.upstream_group.len == 0 or !types.validGroupName(loc.upstream_group)) {
+                std.log.warn("config: locations.upstream_group '{s}' invalid", .{loc.upstream_group});
+                return error.InvalidLocationUpstreamGroup;
+            }
+            if (!std.mem.eql(u8, loc.upstream_group, "default")) {
+                if (!groupExists(self.upstream_groups.items, loc.upstream_group)) {
+                    std.log.warn("config: locations.upstream_group '{s}' undefined", .{loc.upstream_group});
+                    return error.UnknownUpstreamGroup;
+                }
+            }
+            if (self.groupNodeCount(loc.upstream_group) == 0) {
+                std.log.warn("config: locations.upstream_group '{s}' has no upstreams", .{loc.upstream_group});
+                return error.EmptyUpstreamGroup;
+            }
+            if (loc.strip_prefix) |sp| {
+                if (!types.validStripPrefix(sp)) return error.InvalidLocationStripPrefix;
+            }
+            if (loc.connect_timeout_ms) |v| {
+                if (v == 0 or v > 60_000) return error.InvalidLocationTimeout; // allow-hardcoded: 校验边界
+            }
+            if (loc.bridge_idle_timeout_ms) |v| {
+                if (v == 0 or v > 3_600_000) return error.InvalidLocationBridgeTimeout; // allow-hardcoded: 校验边界
+            }
+            if (loc.max_buffered_request) |v| {
+                if (v < 256 or v > 16 * 1024 * 1024) return error.InvalidLocationBufferedRequest; // allow-hardcoded: 校验边界
+            }
+            if (loc.auth.len > 0) {
+                if (!types.validAuthPolicyName(loc.auth) or !authPolicyExists(self.auth_policies.items, loc.auth)) {
+                    std.log.warn("config: locations.auth '{s}' undefined or invalid", .{loc.auth});
+                    return error.UnknownAuthPolicy;
+                }
+            }
+            if (loc.allow.items.len > types.max_location_acl or loc.deny.items.len > types.max_location_acl) {
+                return error.LocationAclCapacityExceeded;
+            }
+            for (loc.allow.items) |rule| {
+                if (ip_acl.parseCidr(rule) == null) return error.InvalidLocationAcl;
+            }
+            for (loc.deny.items) |rule| {
+                if (ip_acl.parseCidr(rule) == null) return error.InvalidLocationAcl;
+            }
+            if (loc.cache_ttl_secs) |v| {
+                if (v > 86400) return error.InvalidLocationCacheTtl; // allow-hardcoded: 校验边界（最长 24h）
+            }
+            if (loc.req_ops.items.len > header_ops.max_ops_per_direction or
+                loc.resp_ops.items.len > header_ops.max_ops_per_direction)
+            {
+                return error.TooManyLocationHeaderOps;
+            }
+            for (loc.req_ops.items) |op| {
+                if (!header_ops.validateHeaderOp(op, true)) return error.InvalidLocationHeaderOp;
+            }
+            for (loc.resp_ops.items) |op| {
+                if (!header_ops.validateHeaderOp(op, false)) return error.InvalidLocationHeaderOp;
+            }
+            const bare = bareHost(loc.host);
+            for (self.locations.items[0..i]) |prev| {
+                if (!std.mem.eql(u8, prev.match, loc.match)) continue;
+                if (std.ascii.eqlIgnoreCase(bareHost(prev.host), bare)) return error.DuplicateLocation;
+            }
         }
     }
 };

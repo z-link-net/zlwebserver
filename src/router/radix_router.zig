@@ -16,6 +16,8 @@ pub const Router = struct {
         children: std.StringHashMap(*Node),
         is_param: bool = false,
         handler: ?*const fn (*ctx_mod.RequestContext) void = null,
+        /// 路由附加数据（动态路由表用）；同一节点可同时有 handler。
+        data: ?*anyopaque = null,
 
         /// 初始化节点，复制路径到堆上
         fn init(allocator: std.mem.Allocator, path: []const u8) !*Node {
@@ -57,6 +59,11 @@ pub const Router = struct {
     /// 按 "/" 分段逐级查找或创建节点
     /// 若段以 ":" 开头则标记为路径参数节点
     pub fn addRoute(self: *Router, path: []const u8, handler: *const fn (*ctx_mod.RequestContext) void) !void {
+        return self.addRouteWithData(path, handler, null);
+    }
+
+    /// 注册路由并附带数据；handler 仍由 `match` 执行，`matchData` 只取数据。
+    pub fn addRouteWithData(self: *Router, path: []const u8, handler: *const fn (*ctx_mod.RequestContext) void, data: ?*anyopaque) !void {
         var current = self.root;
         var it = std.mem.splitScalar(u8, path, '/');
         _ = it.next(); // 跳过第一个空字符串
@@ -75,6 +82,31 @@ pub const Router = struct {
             }
         }
         current.handler = handler;
+        current.data = data;
+    }
+
+    /// 仅匹配路径并返回附加数据，不执行 handler（H2/H3 与动态响应路由使用）。
+    pub fn matchData(self: *const Router, path: []const u8) ?*anyopaque {
+        var current = self.root;
+        var it = std.mem.splitScalar(u8, path, '/');
+        _ = it.next();
+        while (it.next()) |part| {
+            if (part.len == 0) continue;
+            if (current.children.get(part)) |child| {
+                current = child;
+                continue;
+            }
+            var matched: ?*Node = null;
+            var param_it = current.children.iterator();
+            while (param_it.next()) |kv| {
+                if (kv.value_ptr.*.is_param) {
+                    matched = kv.value_ptr.*;
+                    break;
+                }
+            }
+            current = matched orelse return null;
+        }
+        return current.data;
     }
 
     /// 匹配请求路径，返回是否匹配成功

@@ -18,7 +18,7 @@
 
 **pipelining 合批（2026-12）**：[core/worker_ops_send.zig](../../src/core/worker_ops_send.zig) 的 `appendPipelinedResponses` 在**仅明文 H1、非 H2、非 TLS、未启用代理、无 Upgrade、无 body** 时，把已完整到达的简单 GET/HEAD 响应追加到当前 `tx_buffer`，由一次 send 批量发出。合并条件保守（单批上限 8、剩余空间 ≥512 字节、请求头不含 `content-length`/`transfer-encoding`/`close`/`upgrade`），状态机不匹配时回退为单响应发送并关闭连接。
 
-HEAD 请求在 2026-12 做过优化：H2 响应路径按 `head_only` 处理（[session_frames.zig](../../src/protocol/http2/session_frames.zig)），H3 适配层把 body 置空（[adapter.zig](../../src/protocol/http3/adapter.zig)）。H1 仍按 GET 语义返回 body，该限制见 [15](15-limitations-roadmap.md) §4.1。
+HEAD 请求三协议均只回头部：H1 由 pipeline 的 `trimBodyForHead` 裁掉正文并保留 `Content-Length`（[context.zig](../../src/pipeline/context.zig)）；H2 响应路径按 `head_only` 处理（[session_frames.zig](../../src/protocol/http2/session_frames.zig)）；H3 适配层把 body 置空（[adapter.zig](../../src/protocol/http3/adapter.zig)）。
 
 ### 1.3 请求走私防护（实测 `parser_gen` 的 `setRequestFraming`）
 
@@ -27,10 +27,10 @@ HEAD 请求在 2026-12 做过优化：H2 响应路径按 `head_only` 处理（[s
 | 过时折行头部（行首空格/Tab） | `error.InvalidRequest` |
 | 重复且不一致的 Content-Length | `error.ConflictingContentLength` |
 | Transfer-Encoding + Content-Length 并存 | `error.AmbiguousRequestFraming` |
-| 任何 Transfer-Encoding | `error.UnsupportedTransferEncoding`（不解析 chunked，直接拒绝） |
+| 非 chunked / 重复 Transfer-Encoding | `error.UnsupportedTransferEncoding`（仅接受精确 `chunked`） |
 | 裸 LF/CR 混入 path | 防 access_log 落盘伪造（`parser_gen` 的 `validRequestTarget` 注释，access_log  以 `path={s}` 原样写入且行以 \n 结尾） |
 
-错误 → H1 响应码映射（[pipeline.zig](../../src/pipeline/pipeline.zig) `rejectParseError`）：`UnsupportedTransferEncoding` → **411**；`RequestTooLarge`（头部 >16 KiB / 体超 `max_body_bytes`）→ **413**；其余三种 → **400**；均 `Connection: close`。H2/TLS 路径不塞 H1 文本，直接关连接。
+错误 → H1 响应码映射（[pipeline.zig](../../src/pipeline/pipeline.zig) `rejectParseError`）：`UnsupportedTransferEncoding` → **411**；`UnsupportedExpectation` → **417**；chunked 体解码后交给 handler，原始分帧保留给代理透传；`RequestTooLarge`（头部 >16 KiB / 体超 `max_body_bytes`）→ **413**；其余三种 → **400**；均 `Connection: close`。H2/TLS 路径不塞 H1 文本，直接关连接。
 
 ## 2. HTTP/2（session.zig，1,309 行；hpack.zig 621 行；huffman.zig 470 行）
 
@@ -41,9 +41,10 @@ HEAD 请求在 2026-12 做过优化：H2 响应路径按 `head_only` 处理（[s
 - **接收窗口归还**（§6.1）：累计未归还 DATA 达 `RX_ACK_THRESHOLD = 16384`（= `MAX_FRAME_SIZE`，SETTINGS_MAX_FRAME_SIZE 默认值）才发 WINDOW_UPDATE，保证小帧不触发额外控制帧。
 - **流槽位治理**：槽位数为运行期 `server_ctx.h2_max_streams`，来源为 `[tuning].h2_max_streams`（默认 0 = 沿用编译期容量 `build_options.h2_max_streams`，该选项上限 128）；取值被钳制到 `[1, 编译期容量]`，并与 SETTINGS 通告的 MAX_CONCURRENT_STREAMS 一致；槽满新流回 `REFUSED_STREAM`(0x5)；RST_STREAM 立即回收槽位。
 - **错误码**（§7）：PROTOCOL(0x1)、FLOW_CONTROL(0x3)、REFUSED_STREAM(0x5)、FRAME_SIZE(0x6)、CANCEL(0x7)、COMPRESSION_ERROR(0x9)。
+- **扩展 CONNECT / WebSocket（RFC 8441）**：服务端 SETTINGS 通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL(0x8)=1`；`CONNECT` + `:protocol: websocket` 会校验必须同时带 `:scheme`/`:path`（缺失即 `PROTOCOL_ERROR`），其它方法带 `:protocol` 同样是 `PROTOCOL_ERROR`；未知 `:protocol` 与不带 `:protocol` 的传统 CONNECT 一律回 `501`（不做任意主机隧道）。命中代理前缀时按双向隧道处理：立即派发（不等 END_STREAM）、下游 DATA ↔ 上游字节流互转，回源支持 H1/TLS H1 与 H2/H2C（后者走扩展 CONNECT 客户端）；H1 下游 Upgrade 回源 H2/H2C 由 `client.zig` tunnel 模式支持，见 [07](07-routing-handlers.md) §4。
 - **HPACK/Huffman**：[hpack.zig](../../src/protocol/http2/hpack.zig) 编解码 + [huffman.zig](../../src/protocol/http2/huffman.zig) RFC 7541 §5.2 编码表；解压失败 = 连接级 COMPRESSION_ERROR。
 - **安全预检**：请求派发前 firewall/guard 检查，命中回**帧内 403/429**（`emitResponseHeaders` 保持分帧正确；二进制帧不可塞 H1 明文）。
-- 路由经 `router_gen.dispatchUnified`；注意统一分发中代理前缀命中仅回 `502 Bad Gateway`（不建桥，异步桥接限于 H1 路径），静态回退经 `getFileData`（见 [07](07-routing-handlers.md) §2）。
+- 路由经 `router_gen.dispatchUnified`；H2 下游命中代理前缀时改走流级异步回源（H2 请求构造为 H1 请求字节，上游响应增量解析后翻译回 H2 帧，支持 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游，H2/H2C/TLS H2 经会话池复用并参与建连合并、`h3://` 经 worker 级 QUIC 会话池复用且响应流式回源（支持 >1 MiB 与响应 trailers），见 [07](07-routing-handlers.md) §4）；H3 下游经 `Response.deferred` + 引擎 `http3Respond`（分片+`fin`）走流级异步回源（`worker_ops_proxy_h3`，响应流式写回并支持 trailers 与小定长可压缩响应压缩；**H2/H2C/TLS H2 上游同样接入回源会话池与建连合并**，H1/TLS H1 每流一条连接；RFC 9220 扩展 CONNECT WebSocket 隧道由 zlquic native 引擎 `Http3Dispatcher.tunnel` 增量交付 DATA、`h3_proxy` 以 `:status 200` + DATA 帧透传，回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` 上游（`upstream_client.Session` 扩展 CONNECT，H1/H2/H3 下游通用））；H1 下游可回源 H1/TLS H1/H2/H2C 与 `h3://` 上游（后者由非阻塞 H3 任务合成响应分块写出）；静态回退使用文件缓存 mmap `FileMeta` + `body_stable` 借用切片，H2/H3 按流控分片流式写回（不整块拷贝）。H3 下游 native 服务端支持 0-RTT、服务端推送（`MAX_PUSH_ID` + `PUSH_PROMISE`）与 RFC 9218 `PRIORITY_UPDATE`。
 
 ## 3. HTTP/3 / QUIC（adapter.zig，315 行）
 
@@ -75,11 +76,11 @@ HEAD 请求在 2026-12 做过优化：H2 响应路径按 `head_only` 处理（[s
 
 | 配置名（toml） | 套件 | Code Point |
 |----------------|------|-----------|
-| `aes_128_gcm`（默认） | TLS_AES_128_GCM_SHA256 | 0x1301 |
+| `mlkem768_x25519`（默认） | TLS_MLKEM768_X25519_SHA256（后量子混合） | 0xCCA8 |
+| `aes_128_gcm`（可选） | TLS_AES_128_GCM_SHA256 | 0x1301 |
 | `aes_256_gcm` | TLS_AES_256_GCM_SHA384 | 0x1302 |
 | `chacha20_poly1305` | TLS_CHACHA20_POLY1305_SHA256 | 0x1303 |
 | `sm4_gcm` | TLCP/TLS1.3 SM4-GCM-SM3（国密，GB/T 38636-2020） | 0x00C6 |
-| `mlkem768_x25519` | TLS_MLKEM768_X25519_SHA256（NIST 后量子混合） | 0xCCA8 |
 
 `parseCipherSuite` 接受多种别名写法（大小写不敏感，如 `mlkem768`/`x25519_mlkem768`/全称，见 `parseCipherSuite`）。国密原语 `Sm3 / Sm4Gcm` 与后量子 `MlKem768` 及 SM3-HKDF 系列由 zlcore sm_crypto 提供；记录层 nonce 按 RFC 8446 §5.3（IV XOR seq_num）。服务端证书签名支持 ECDSA P-256 与实验性 ML-DSA-65（单张自签），可与后量子 KEX 独立组合。
 

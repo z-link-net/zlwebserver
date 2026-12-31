@@ -14,15 +14,19 @@ const build_options = @import("build_options");
 const decouple_mod = @import("core/decouple.zig");
 const static_mod = @import("handler/static.zig");
 const proxy_mod = @import("handler/proxy.zig");
+const proxy_retry = @import("handler/proxy_retry.zig");
 const redirects_mod = @import("handler/redirects.zig");
 const response_headers_mod = @import("handler/response_headers.zig");
 const rewrites_mod = @import("handler/rewrites.zig");
 const sites_mod = @import("handler/sites.zig");
+const dynamic_routes_mod = @import("router/dynamic_routes.zig");
+const route_table_mod = @import("router/route_table.zig");
 const health_mod = @import("core/health_check.zig");
 const guard_mod = @import("filter/guard.zig");
 const firewall_mod = @import("filter/firewall.zig");
 const env = @import("main_env.zig");
 const server_context = @import("core/server_context.zig");
+const upstream_tls = @import("core/upstream_tls.zig");
 
 var global_opaque_workers: []const *anyopaque = &.{};
 /// Worker 运行标志视图：信号处理与关停收敛共用（只读发布，原子字段可变）。
@@ -98,6 +102,26 @@ pub fn wireStaticServing(server_ctx: *server_context.ServerContext, allocator: s
     std.log.info("static: FileCache ready, prewarmed {d} files", .{static_preloaded});
 }
 
+/// 启动/热加载组合校验：zlstack 后端需要 daemon 支持 peer passthrough v2
+/// 才有对端身份；旧 daemon / IPv6 连接下 peer_known=false，blacklist 不生效，
+/// unknown_peer=reject 或非空 allowlist 会拒绝这些请求。
+pub fn warnFirewallPeerIdentityGap(cfg: *const config.Config) void {
+    if (!cfg.firewall.enabled) return;
+    if (comptime !build_options.enable_zlstack) return;
+    const has_blacklist = cfg.firewall.blacklist.len > 0;
+    const has_allowlist = cfg.firewall.allowlist.len > 0;
+    switch (cfg.firewall.unknown_peer) {
+        .reject => std.log.warn(
+            "[WARN] firewall: backend=zlstack requires daemon peer passthrough v2; when unavailable (old daemon/IPv6) peer_known=false, blacklist is ineffective, and unknown_peer=reject/allowlist={} rejects those TCP requests",
+            .{has_allowlist},
+        ),
+        .allow => std.log.warn(
+            "[WARN] firewall: backend=zlstack requires daemon peer passthrough v2; when unavailable (old daemon/IPv6) peer_known=false, blacklist is ineffective (blacklist_configured={}), allowlist={} rejects unknown peers, unknown_peer=allow passes them",
+            .{ has_blacklist, has_allowlist },
+        ),
+    }
+}
+
 /// 限流与防火墙接线（默认关闭 → 零影响）。
 pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
     const guard = guard_mod.forContext(server_ctx);
@@ -110,16 +134,12 @@ pub fn wireFilters(server_ctx: *server_context.ServerContext, cfg: *const config
     }
     if (cfg.guard.per_ip_rate > 0) {
         std.log.info("guard: per-IP limiting enabled rate={d:.0}/s burst={d:.0}", .{ cfg.guard.per_ip_rate, cfg.guard.per_ip_burst });
-        std.log.warn("guard: per-IP limiting does not protect requests with unknown peer identity", .{});
+        std.log.warn("guard: per-IP limiting applies a shared bucket to requests with unknown peer identity", .{});
     }
-    // WAF L3/L4：未知对端默认放行，可通过 [firewall].unknown_peer 显式拒绝。
+    // WAF L3/L4：未知对端默认拒绝；确需放行时显式配置 [firewall].unknown_peer = "allow"。
     firewall.setMaxEntries(cfg.firewall.max_entries);
-    firewall.configure(cfg.firewall.enabled, cfg.firewall.blacklist, cfg.firewall.unknown_peer);
-    if (cfg.firewall.enabled and cfg.firewall.unknown_peer == .allow) {
-        std.log.warn("firewall: unknown peer identities bypass the IPv4 blacklist, including unsupported IPv6 or backend paths", .{});
-    } else if (cfg.firewall.enabled and cfg.firewall.unknown_peer == .reject) {
-        std.log.warn("firewall: rejecting peers without IPv4 identity; zlstack and unsupported IPv6 paths may all receive 403", .{});
-    }
+    firewall.configureRules(cfg.firewall.enabled, cfg.firewall.blacklist, cfg.firewall.allowlist, cfg.firewall.unknown_peer);
+    warnFirewallPeerIdentityGap(cfg);
 }
 
 /// 静态重定向接线（[[redirects]]）：规则快照进 ServerContext 静态池（重启生效）。
@@ -173,37 +193,185 @@ pub fn wireRewrites(server_ctx: *server_context.ServerContext, cfg: *const confi
 pub fn wireSites(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
     var loaded: usize = 0;
     for (cfg.sites.items) |s| {
-        if (s.root.len == 0) {
-            std.log.warn("sites: 规则缺少 root，忽略 (host={s})", .{s.host});
+        if (s.root.len == 0 and s.proxy_prefix.len == 0) {
+            std.log.warn("sites: 规则缺少 root/proxy_prefix，忽略 (host={s})", .{s.host});
             continue;
         }
-        if (sites_mod.addFor(server_ctx, s.host, s.root)) {
+        if (sites_mod.addFor(server_ctx, s.host, s.root, s.proxy_prefix)) {
             loaded += 1;
         } else {
-            std.log.warn("sites: 规则快照失败(表满/池满/非法): {s} -> {s}", .{ s.host, s.root });
+            std.log.warn("sites: 规则快照失败(表满/池满/非法): {s} -> root={s} proxy={s}", .{ s.host, s.root, s.proxy_prefix });
         }
     }
     if (loaded > 0) std.log.info("sites: 已装载 {d} 个站点", .{loaded});
 }
 
-/// 反向代理接线：路由开关/前缀与运行参数快照进 proxy 全局表。
-pub fn wireProxy(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
-    // 接线反向代理（P3，docs/08 §4）：路由开关/前缀与运行参数快照进 proxy 全局表。
-    // upstreams 与 path_prefix 均拷贝进静态池，不持有 config allocator 切片 →
-    // config reload 悬垂消除；V1 决策 upstreams 不参与热加载（变更需重启）。
-    proxy_mod.configureProxyFor(server_ctx, cfg.proxy.enabled, cfg.proxy.path_prefix);
+/// 动态路由接线（[[routes]]）：装配 radix 表；空配置零影响。
+pub fn wireDynamicRoutes(server_ctx: *server_context.ServerContext, allocator: std.mem.Allocator, cfg: *const config.Config) void {
+    if (cfg.routes.items.len == 0) return;
+    const table = dynamic_routes_mod.Table.init(allocator) catch |err| {
+        std.log.err("routes: 初始化失败: {s}", .{@errorName(err)});
+        return;
+    };
+    for (cfg.routes.items) |route| {
+        table.add(route.path, route.status, route.body, route.content_type) catch |err| {
+            std.log.warn("routes: 跳过 {s}: {s}", .{ route.path, @errorName(err) });
+        };
+    }
+    dynamic_routes_mod.setFor(server_ctx, table);
+    std.log.info("routes: 已装载 {d} 条动态路由", .{table.routes.items.len});
+}
+
+/// 鉴权策略接线（[[auth_policies]]）：装入运行时表静态池（可热加载）。
+pub fn wireAuthPolicies(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
+    const auth = &server_ctx.tablesMut().auth;
+    var loaded: usize = 0;
+    for (cfg.auth_policies.items) |*p| {
+        if (auth.addFor(p)) {
+            loaded += 1;
+        } else {
+            std.log.warn("auth: 策略快照失败(表满/重名/池满/非法): {s}", .{p.name});
+        }
+    }
+    if (loaded > 0) std.log.info("auth: 已装载 {d} 条鉴权策略", .{loaded});
+}
+
+/// 上游组/节点快照装配（不触碰 ProxyState 全局开关/证书，热加载重建复用）。
+pub fn wireProxyGroups(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
     proxy_mod.setMaxUpstreamsFor(server_ctx, cfg.proxy.max_upstreams);
     proxy_mod.setLbStrategyFor(server_ctx, cfg.proxy.lb);
-    if (cfg.proxy.enabled) {
+    proxy_mod.setParamsFor(server_ctx, .{
+        .connect_timeout_ns = @as(i128, cfg.proxy.connect_timeout_ms) * std.time.ns_per_ms,
+        .bridge_idle_ns = @as(i128, cfg.proxy.bridge_idle_timeout_ms) * std.time.ns_per_ms,
+        .max_buffered_request = cfg.proxy.max_buffered_request,
+        .unhealthy_after = cfg.proxy.unhealthy_after,
+        .health_check_timeout_ns = @as(i128, cfg.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
+        .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
+        .retry = proxy_retry.parsePolicy(cfg.proxy.next_upstream_status) orelse .{},
+    });
+    proxy_mod.configureHealthPathFor(server_ctx, cfg.proxy.health_check_path);
+    if (!cfg.proxy.enabled) return;
+    // 先按配置顺序装配显式上游组（每组节点连续存放），最后装配隐式默认组。
+    for (cfg.upstream_groups.items) |g| {
+        const strategy = g.lb orelse cfg.proxy.lb;
+        const unhealthy = g.unhealthy_after orelse cfg.proxy.unhealthy_after;
+        const sticky_name = g.sticky_cookie orelse cfg.proxy.sticky_cookie;
+        const sticky_ttl = g.sticky_ttl_secs orelse cfg.proxy.sticky_ttl_secs;
+        const hash_key = g.hash_key orelse cfg.proxy.hash_key;
+        const hc_path = g.health_check_path orelse cfg.proxy.health_check_path;
+        const hc_timeout_ms = g.health_check_timeout_ms orelse cfg.proxy.health_check_timeout_ms;
+        const hc_healthy = g.health_check_healthy_after orelse cfg.proxy.health_check_healthy_after;
+        const slow_start = g.slow_start_secs orelse cfg.proxy.slow_start_secs;
+        const gidx = proxy_mod.addGroupWithOptionsFor(server_ctx, g.name, .{
+            .strategy = strategy,
+            .unhealthy_after = unhealthy,
+            .sticky_cookie = sticky_name,
+            .sticky_ttl_secs = sticky_ttl,
+            .hash_key = hash_key,
+            .health_check_path = hc_path,
+            .health_check_timeout_ns = @as(i128, hc_timeout_ms) * std.time.ns_per_ms,
+            .health_check_healthy_after = hc_healthy,
+            .slow_start_secs = slow_start,
+        }) orelse {
+            std.log.warn("proxy: 上游组快照失败(表满/重名/池满): {s}", .{g.name});
+            continue;
+        };
         for (cfg.upstreams.items) |u| {
-            if (!proxy_mod.addUpstreamWithProtoFor(server_ctx, u.proto, u.host, u.port)) {
-                std.log.warn("proxy: 上游节点快照失败(表满/host空): proto={} {s}:{d}", .{ u.proto, u.host, u.port });
-            } else if (proxy_mod.upstreamAtFor(server_ctx, proxy_mod.upstreamCountFor(server_ctx) - 1)) |node| {
-                node.weight = @max(u.weight, 1);
+            if (!std.mem.eql(u8, u.group, g.name)) continue;
+            if (!proxy_mod.addUpstreamInGroupFor(server_ctx, gidx, u.proto, u.host, u.port, u.tls, u.h2, u.weight)) {
+                std.log.warn("proxy: 上游节点快照失败(表满/host空): group={s} proto={} {s}:{d}", .{ g.name, u.proto, u.host, u.port });
             }
         }
-        std.log.info("proxy: 已启用 prefix={s} lb={s} nodes={d}", .{ proxy_mod.pathPrefixFor(server_ctx), @tagName(cfg.proxy.lb), proxy_mod.upstreamCountFor(server_ctx) });
     }
+    var has_default = false;
+    for (cfg.upstreams.items) |u| {
+        if (u.group.len == 0 or std.mem.eql(u8, u.group, "default")) has_default = true;
+    }
+    if (has_default) {
+        if (proxy_mod.addGroupWithOptionsFor(server_ctx, "default", .{
+            .strategy = cfg.proxy.lb,
+            .unhealthy_after = cfg.proxy.unhealthy_after,
+            .sticky_cookie = cfg.proxy.sticky_cookie,
+            .sticky_ttl_secs = cfg.proxy.sticky_ttl_secs,
+            .hash_key = cfg.proxy.hash_key,
+            .health_check_path = cfg.proxy.health_check_path,
+            .health_check_timeout_ns = @as(i128, cfg.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
+            .health_check_healthy_after = cfg.proxy.health_check_healthy_after,
+            .slow_start_secs = cfg.proxy.slow_start_secs,
+        })) |dg| {
+            for (cfg.upstreams.items) |u| {
+                if (u.group.len != 0 and !std.mem.eql(u8, u.group, "default")) continue;
+                if (!proxy_mod.addUpstreamInGroupFor(server_ctx, dg, u.proto, u.host, u.port, u.tls, u.h2, u.weight)) {
+                    std.log.warn("proxy: 上游节点快照失败(表满/host空): group=default proto={} {s}:{d}", .{ u.proto, u.host, u.port });
+                }
+            }
+        } else {
+            std.log.warn("proxy: 默认上游组快照失败(表满/池满)", .{});
+        }
+    }
+    std.log.info("proxy: 已启用 prefix={s} lb={s} groups={d} nodes={d}", .{
+        proxy_mod.pathPrefixFor(server_ctx), @tagName(cfg.proxy.lb), proxy_mod.groupCountFor(server_ctx), proxy_mod.upstreamCountFor(server_ctx),
+    });
+}
+
+/// 反向代理接线：路由开关/前缀与运行参数快照进 proxy 全局表。
+pub fn wireProxy(server_ctx: *server_context.ServerContext, allocator: std.mem.Allocator, cfg: *const config.Config) !void {
+    // 接线反向代理（P3，docs/08 §4）：路由开关/前缀与运行参数快照进 proxy 全局表。
+    // upstreams 与 path_prefix 均拷贝进静态池，不持有 config allocator 切片 →
+    // config reload 悬垂消除。
+    proxy_mod.configureProxyFor(server_ctx, cfg.proxy.enabled, cfg.proxy.path_prefix);
+    proxy_mod.configureUpstreamTlsFor(server_ctx, cfg.proxy.upstream_verify_tls, cfg.proxy.upstream_ca_file);
+    var has_tls_upstream = false;
+    for (cfg.upstreams.items) |u| {
+        if (u.tls) has_tls_upstream = true;
+    }
+    if (cfg.proxy.enabled and has_tls_upstream) {
+        const peer_verify = @import("zlcore").quic.zlquic.client_peer_verify;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const trust = try allocator.create(peer_verify.TrustStore);
+        errdefer allocator.destroy(trust);
+        const ca: ?[]const u8 = if (cfg.proxy.upstream_ca_file.len > 0) cfg.proxy.upstream_ca_file else null;
+        trust.* = try peer_verify.loadTrust(io, allocator, ca);
+        server_ctx.proxy.upstream_trust = trust;
+        server_ctx.proxy.upstream_trust_deinit = deinitUpstreamTrust;
+    }
+    if (cfg.proxy.upstream_client_cert_file.len > 0) {
+        const creds = try upstream_tls.loadClientCreds(allocator, cfg.proxy.upstream_client_cert_file, cfg.proxy.upstream_client_key_file);
+        errdefer upstream_tls.deinitClientCreds(creds, allocator);
+        server_ctx.proxy.upstream_client_creds = creds;
+        server_ctx.proxy.upstream_client_deinit = upstream_tls.deinitClientCreds;
+    }
+    wireProxyGroups(server_ctx, cfg);
+}
+
+/// location 路由接线（[[locations]]）：装配进 ServerContext 静态池（重启生效）。
+pub fn wireLocations(server_ctx: *server_context.ServerContext, cfg: *const config.Config) void {
+    if (cfg.locations.items.len == 0) return;
+    if (!cfg.proxy.enabled) {
+        std.log.warn("locations: [proxy].enabled=false，已忽略 {d} 条 location 规则", .{cfg.locations.items.len});
+        return;
+    }
+    const defaults = route_table_mod.LocationDefaults{
+        .connect_timeout_ms = cfg.proxy.connect_timeout_ms,
+        .bridge_idle_timeout_ms = cfg.proxy.bridge_idle_timeout_ms,
+        .max_buffered_request = cfg.proxy.max_buffered_request,
+    };
+    var loaded: usize = 0;
+    for (cfg.locations.items) |*loc| {
+        if (route_table_mod.addLocationFor(server_ctx, loc, defaults)) {
+            loaded += 1;
+        } else {
+            std.log.warn("locations: 规则快照失败(表满/池满/组缺失/头操作超限): match={s} group={s}", .{ loc.match, loc.upstream_group });
+        }
+    }
+    if (loaded > 0) std.log.info("locations: 已装载 {d} 条路由", .{loaded});
+}
+
+fn deinitUpstreamTrust(raw: ?*anyopaque, allocator: std.mem.Allocator) void {
+    const peer_verify = @import("zlcore").quic.zlquic.client_peer_verify;
+    const trust: *peer_verify.TrustStore = @ptrCast(@alignCast(raw orelse return));
+    trust.deinit();
+    allocator.destroy(trust);
 }
 
 /// 后端相关的零拷贝 / SHM Magazine 调优。
@@ -245,7 +413,8 @@ pub fn resolveWorkerCount(comptime Net: type, allocator: std.mem.Allocator, cfg:
                 count, cfg.workers,
             });
             decouple_mod.applyTuning(cfg.tuning);
-            @import("pipeline/pipeline.zig").profile_sample_rate = cfg.tuning.profile_sample_rate;
+            // profile_sample_rate 已改由 runtime_tuning.apply 统一应用（全驱动 + SIGHUP），
+            // 不再在此按驱动分支写入，避免 user_direct / kernel 下被静默忽略。
             std.log.info("applied tuning: reap={} accept={} outgoing={} busy_poll={} profile_sample={}", .{
                 cfg.tuning.control_reap_budget,
                 cfg.tuning.control_accept_budget,
@@ -354,6 +523,22 @@ pub fn initTlsEngine(allocator: std.mem.Allocator, cfg: *const config.Config, se
         }
         const ocsp_path: ?[]const u8 = if (cfg.tls.ocsp_file.len > 0) cfg.tls.ocsp_file else null;
         try eng.setup(cfg.tls.cert_file, cfg.tls.key_file, ocsp_path, cfg.tls.port, cfg.tls.cipher_suite);
+        try eng.setClientAuth(cfg.tls.client_auth_required, cfg.tls.client_ca_file);
+        eng.setEarlyData(cfg.tls.enable_0rtt, cfg.tls.max_early_data);
+        var site_specs: [server_context.max_sites]tls_engine_mod.SiteCertSpec = undefined;
+        var site_count: usize = 0;
+        for (cfg.sites.items) |site| {
+            if (site.cert_file.len == 0 or site.key_file.len == 0) continue;
+            if (site_count >= site_specs.len) break;
+            site_specs[site_count] = .{
+                .host = site.host,
+                .cert_file = site.cert_file,
+                .key_file = site.key_file,
+                .ocsp_file = site.ocsp_file,
+            };
+            site_count += 1;
+        }
+        try eng.setSiteCredentials(site_specs[0..site_count]);
         tls_engine_mod.setEngineFor(server_ctx, eng);
     }
 }

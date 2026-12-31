@@ -27,6 +27,9 @@ const preflight = @import("../filter/preflight.zig");
 const ctx_mod = @import("context.zig");
 const http_error = @import("../core/http_error.zig");
 const parser = @import("../protocol/http1/parser_gen.zig");
+const h2_frames = @import("../protocol/http2/session_frames.zig");
+const pipeline_parse_error = @import("pipeline_parse_error.zig");
+const pipeline_continue = @import("pipeline_continue.zig");
 const simd_parser = @import("../protocol/http1/simd_parser.zig").SimdParser;
 const router = @import("../router/router_gen.zig");
 const static = @import("../handler/static.zig");
@@ -40,7 +43,14 @@ const firewall_mod = @import("../filter/firewall.zig");
 const swallowed = @import("../core/swallowed.zig");
 const hot = @import("../core/hot_counters.zig");
 
-pub var profile_sample_rate: u32 = 128;
+/// 设置 profile 采样率（0=关闭阶段打点）；由 runtime_tuning 热更。
+pub fn setProfileSampleRate(rate: u32) void {
+    stats.setProfileSampleRate(rate);
+}
+
+pub fn profileSampleRate() u32 {
+    return stats.profileSampleRate();
+}
 
 // 冷辅助外提（2026-12-05）：采样门控/阶段时钟/解析耗时记录见 pipeline_stats.zig。
 // 以文件级别名保持热路径调用点与内联语义不变。
@@ -49,6 +59,42 @@ const stageNowNs = stats.stageNowNs;
 const recordParseTiming = stats.recordParseTiming;
 const tls_flow = @import("pipeline_tls.zig");
 const http2_flow = @import("pipeline_http2.zig");
+
+/// 线程本地 stage 计数批量提交：避免每个请求对 zlcore `globalStageStats()`
+/// 的同一 cache line 做多次全局原子 RMW（4 worker 争用）。随 `step()` 每 64
+/// 轮与 `pipeline_steps` 同节拍 flush；指标允许最多滞后 63 个请求/worker。
+const StageBatch = struct {
+    parse_ok: u64 = 0,
+    send_attempts: u64 = 0,
+    send_wouldblock: u64 = 0,
+    recv_calls: u64 = 0,
+    recv_ns: u64 = 0,
+};
+threadlocal var stage_batch: StageBatch = .{};
+
+inline fn flushStageBatch(comptime Net: type) void {
+    if (comptime @hasDecl(Net, "globalStageStats")) {
+        const ss = Net.globalStageStats();
+        if (stage_batch.parse_ok != 0) {
+            _ = ss.app_parse_ok.fetchAdd(stage_batch.parse_ok, .monotonic);
+            stage_batch.parse_ok = 0;
+        }
+        if (stage_batch.send_attempts != 0) {
+            _ = ss.app_send_attempts.fetchAdd(stage_batch.send_attempts, .monotonic);
+            stage_batch.send_attempts = 0;
+        }
+        if (stage_batch.send_wouldblock != 0) {
+            _ = ss.app_send_wouldblock.fetchAdd(stage_batch.send_wouldblock, .monotonic);
+            stage_batch.send_wouldblock = 0;
+        }
+        if (stage_batch.recv_calls != 0) {
+            _ = ss.app_recv_calls.fetchAdd(stage_batch.recv_calls, .monotonic);
+            _ = ss.app_recv_ns.fetchAdd(stage_batch.recv_ns, .monotonic);
+            stage_batch.recv_calls = 0;
+            stage_batch.recv_ns = 0;
+        }
+    }
+}
 
 /// Pipeline 主入口：状态机驱动的迭代式流转
 /// 使用 while(true) 循环代替递归调用，避免栈溢出和不必要的函数调用开销
@@ -60,7 +106,7 @@ const http2_flow = @import("pipeline_http2.zig");
 pub const StateFlow = enum { loop, stop };
 
 pub fn step(comptime Net: type, ctx: *ctx_mod.RequestContext) anyerror!void {
-    const do_profile = stats.shouldSampleProfile(profile_sample_rate);
+    const do_profile = stats.shouldSampleProfile(stats.profileSampleRate());
     const has_stats = @hasDecl(Net, "globalStageStats");
 
     const StepStats = struct {
@@ -70,6 +116,7 @@ pub fn step(comptime Net: type, ctx: *ctx_mod.RequestContext) anyerror!void {
     if ((StepStats.counter & 63) == 0) {
         hot.pipelineSteps(64);
         if (comptime has_stats) {
+            flushStageBatch(Net);
             _ = Net.globalStageStats().app_pipeline_steps.fetchAdd(64, .monotonic);
         }
     }
@@ -82,6 +129,7 @@ pub fn step(comptime Net: type, ctx: *ctx_mod.RequestContext) anyerror!void {
             .ParseComptime => try stateParseComptime(Net, has_stats, do_profile, ctx),
             .RouteMatch => stateRouteMatch(ctx),
             .ProcessHandler => try stateProcessHandler(Net, has_stats, do_profile, ctx),
+            .WriteContinue => try pipeline_continue.writeState(Net, has_stats, do_profile, ctx),
             .WriteTxBuffer => try stateWriteTxBuffer(Net, has_stats, do_profile, ctx),
             .Close => stateClose(ctx),
             else => .stop,
@@ -304,8 +352,8 @@ fn receivePlain(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.Requ
             ctx.req_t0_ns = t0;
         }
         if (comptime has_stats) {
-            _ = Net.globalStageStats().app_recv_calls.fetchAdd(1, .monotonic);
-            _ = Net.globalStageStats().app_recv_ns.fetchAdd(dt, .monotonic);
+            stage_batch.recv_calls += 1;
+            stage_batch.recv_ns +%= dt;
         }
         if (n == 0) {
             std.log.debug("Net.recv returned 0 (EOF) for conn={}", .{ctx.id});
@@ -418,29 +466,6 @@ fn handleTlsPayload(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow
 }
 
 /// ParseRequest: HTTP 请求解析（用于 HTTP/2 协议检测和完整解析路径）
-/// 解析硬错误（framing/size）→ 对 H1 明文回明确 4xx 并关闭连接；H2/TLS 二进制路径仅关连接
-/// （其响应帧由 session/adapter 负责，不能把 H1 文本塞进加密/H2 流）。镜像 guard.reject 的成熟范式。
-/// 使 chunked 等被拒请求得到规范状态码，而非旧的静默 TCP 关闭（fail-open→fail-closed 的信息补全）。
-fn rejectParseError(ctx: *ctx_mod.RequestContext, err: anyerror) StateFlow {
-    if (ctx.is_http2 or ctx.is_tls) {
-        ctx.close_reason = .pipeline_error;
-        ctx.state = .Close;
-        return .loop;
-    }
-    const status: u16 = switch (err) {
-        error.UnsupportedTransferEncoding => 411,
-        error.RequestTooLarge => 413,
-        else => 400,
-    };
-    if (http_error.write(ctx, .{ .status = status, .close = true }) > 0) {
-        ctx.state = .WriteTxBuffer;
-    } else {
-        ctx.close_reason = .pipeline_error;
-        ctx.state = .Close;
-    }
-    return .loop;
-}
-
 fn stateParseRequest(
     comptime Net: type,
     comptime has_stats: bool,
@@ -456,7 +481,7 @@ fn stateParseRequest(
     }
 
     const t0 = if (do_profile) stageNowNs() else 0;
-    const parsed = parser.parse(ctx) catch |err| return rejectParseError(ctx, err);
+    const parsed = parser.parse(ctx) catch |err| return pipeline_parse_error.reject(ctx, err);
     if (do_profile) {
         const dt = stageNowNs() - t0;
         path_stage_export.recordParse(dt);
@@ -469,6 +494,7 @@ fn stateParseRequest(
         ctx.state = .RouteMatch;
         return .loop;
     }
+    if (pipeline_continue.begin(ctx)) return .loop;
     // 解析未完成，等待更多数据
     ctx.state = .ReadRxBuffer;
     return .stop;
@@ -492,17 +518,19 @@ fn stateParseComptime(
 /// HTTP/1：执行 comptime 解析器并推进状态。
 inline fn parseAndAdvance(comptime Net: type, comptime has_stats: bool, do_profile: bool, ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
     const t0 = if (do_profile) stageNowNs() else 0;
-    const parsed = parser.parse(ctx) catch |err| return rejectParseError(ctx, err);
+    const parsed = parser.parse(ctx) catch |err| return pipeline_parse_error.reject(ctx, err);
     if (do_profile) recordParseTiming(Net, has_stats, stageNowNs() - t0);
-    if (parsed) return onRequestParsed(Net, has_stats, ctx);
+    if (parsed) return onRequestParsed(has_stats, ctx);
     return onRequestIncomplete(ctx);
 }
 
 /// 解析成功：捕获代理原始字节、脱离零拷贝元数据，进入路由匹配。
-fn onRequestParsed(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
+fn onRequestParsed(comptime has_stats: bool, ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
     if (comptime has_stats) {
-        _ = Net.globalStageStats().app_parse_ok.fetchAdd(1, .monotonic);
+        stage_batch.parse_ok += 1;
     }
+    // 捕获本次请求所用运行时表代际：热加载后在途请求继续读旧快照。
+    ctx.table_gen = ctx.server_ctx.tablesGeneration();
     // P4: 零拷贝分离前捕获待代理请求的完整原始字节（关闭态零成本）。
     proxy_mod.captureRequestIfProxied(ctx) catch {
         swallowed.note(.proxy_capture);
@@ -516,6 +544,7 @@ fn onRequestParsed(comptime Net: type, comptime has_stats: bool, ctx: *ctx_mod.R
 
 /// 半包数据：提升到跨 recv 累积缓冲后回到读取态，等待下一次 recv_ready 重入。
 fn onRequestIncomplete(ctx: *ctx_mod.RequestContext) anyerror!StateFlow {
+    if (pipeline_continue.begin(ctx)) return .loop;
     try ctx.promotePendingRx(parser.max_header_bytes);
     // 头部/累积缓冲已满且仍无完整边界：按超限拒绝，避免静默关闭。
     if (ctx.rxWriteSlice().len == 0) {
@@ -578,12 +607,20 @@ fn applyRequestGates(ctx: *ctx_mod.RequestContext) ?StateFlow {
     // 与 H2/H3 共用；拒绝时 H1 明文回 403/429 + close，H2/TLS 关连接。
     switch (preflight.decideCtx(ctx)) {
         .allow => {},
-        .firewall_reject => {
+        .firewall_reject, .acl_reject => {
             firewall_mod.reject(ctx);
             return .loop;
         },
         .guard_reject => {
             guard_mod.reject(ctx);
+            return .loop;
+        },
+        .auth_reject => {
+            if (preflight.authPolicyFor(ctx.server_ctx, ctx.table_gen, ctx.location_idx)) |policy| {
+                @import("../filter/auth.zig").rejectH1(ctx, policy);
+            } else {
+                firewall_mod.reject(ctx);
+            }
             return .loop;
         },
     }
@@ -592,6 +629,17 @@ fn applyRequestGates(ctx: *ctx_mod.RequestContext) ?StateFlow {
 
 /// 路由匹配并执行处理器，同时记录 handler 阶段指标（含 threadlocal 批量上报）。
 fn dispatchToHandler(comptime Net: type, comptime has_stats: bool, do_profile: bool, ctx: *ctx_mod.RequestContext) void {
+    // H1 CONNECT 隧道尚未实现：解析期接受 authority-form，这里明确回 501（与 H3 一致）。
+    if (std.mem.eql(u8, ctx.method, "CONNECT")) {
+        _ = http_error.write(ctx, .{
+            .status = 501,
+            .body = "Not Implemented",
+            .close = true,
+            .content_type = "text/plain",
+            .allow_truncated = true,
+        });
+        return;
+    }
     const route_t0 = if (do_profile) stageNowNs() else 0;
     const handler_fn = router.matchRouteByPath(ctx.path);
     const route_dt = if (do_profile) stageNowNs() - route_t0 else 0;
@@ -652,7 +700,7 @@ fn sendHeaderChunk(comptime Net: type, comptime has_stats: bool, do_profile: boo
     if (ctx.tx_off >= ctx.tx_len) return null;
     hot.sendAttempt();
     if (comptime has_stats) {
-        _ = Net.globalStageStats().app_send_attempts.fetchAdd(1, .monotonic);
+        stage_batch.send_attempts += 1;
     }
     const prep_t0 = if (do_profile) stageNowNs() else 0;
     const tx_chunk = ctx.tx_buffer[ctx.tx_off..ctx.tx_len];
@@ -669,7 +717,7 @@ fn sendHeaderChunk(comptime Net: type, comptime has_stats: bool, do_profile: boo
             trace.emit(.send_wouldblock, ctx.id, 1);
             hot.sendWouldBlock();
             if (comptime has_stats) {
-                _ = Net.globalStageStats().app_send_wouldblock.fetchAdd(1, .monotonic);
+                stage_batch.send_wouldblock += 1;
             }
             return .stop;
         },
@@ -703,7 +751,7 @@ fn sendFileChunk(comptime Net: type, comptime has_stats: bool, do_profile: bool,
     if (!(ctx.tx_file_data.len > 0 and ctx.tx_file_off < ctx.tx_file_data.len) or ctx.isHead()) return null;
     hot.sendAttempt();
     if (comptime has_stats) {
-        _ = Net.globalStageStats().app_send_attempts.fetchAdd(1, .monotonic);
+        stage_batch.send_attempts += 1;
     }
     const prep_t0 = if (do_profile) stageNowNs() else 0;
     const tx_file_chunk = ctx.tx_file_data[ctx.tx_file_off..];
@@ -719,7 +767,7 @@ fn sendFileChunk(comptime Net: type, comptime has_stats: bool, do_profile: bool,
             trace.emit(.send_wouldblock, ctx.id, 1);
             hot.sendWouldBlock();
             if (comptime has_stats) {
-                _ = Net.globalStageStats().app_send_wouldblock.fetchAdd(1, .monotonic);
+                stage_batch.send_wouldblock += 1;
             }
             return .stop;
         },
@@ -753,6 +801,16 @@ fn finishResponse(ctx: *ctx_mod.RequestContext) StateFlow {
         return .loop;
     }
     ctx.resetForNextRequest();
+    if (ctx.is_http2) {
+        // H2：tx_buffer 排空只代表本批帧发出；把窗口允许的滞留响应体继续灌入
+        // tx_buffer 并保持 WriteTxBuffer 状态继续发送（大静态文件不再停在 4KB）。
+        h2_frames.flushAllPendingStreams(ctx);
+        if (ctx.tx_len > 0) {
+            ctx.tx_off = 0;
+            ctx.state = .WriteTxBuffer;
+            return .loop;
+        }
+    }
     if (ctx.rx_len > 0) {
         ctx.state = .ParseComptime;
         return .loop;

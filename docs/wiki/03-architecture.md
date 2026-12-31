@@ -45,7 +45,7 @@ Accept → ReadRxBuffer → ParseComptime(C) → RouteMatch(C)
 | `protocol/`（18 文件） | 4,398 行 | http1（编译期解析器+SIMD）、http2（session 入口 + constants/stream/response/frames，hpack/huffman）、http3（经 zlcore.quic 门面的适配层）、tls（engine 门面 + handshake/io/test 拆分；handshake/record/sm_crypto 的密码学在 zlcore） |
 | `handler/`（7 文件） | 1,734 行 | 静态文件（static.zig 559 行 + static_cache.zig 114 行）；反向代理：门面 proxy.zig（120 行）+ proxy_types（76）/proxy_dns（428）/proxy_upstreams（111）/proxy_test（326） |
 | `filter/`（8 文件） | 1,311 行 | preflight 统一预检、guard 接线层、rate_limit 令牌桶、firewall L3/L4、metrics 采集（+ metrics_report 报告）、access_log、plugins 示例（未接线） |
-| `router/`（2 文件） | 598 行 | 编译期 Wyhash 路由表（生产路径）、radix_tree（未接线，保留） |
+| `router/`（3 文件） | — | 编译期 Wyhash 内置路由 + radix 动态路由（`[[routes]]`） |
 | `observability/`（4 文件） | 763 行 | timeout / path_stage proc 导出（两组 seqlock 一致性校验 + O_NONBLOCK FIFO 防护 + 边界测试） |
 | `utils/`（4 文件） | 284 行 | mpsc_queue（MPSC 无锁队列）、ring_buffer（zlcore re-export）、time、cache_align |
 | 根（6 文件） | 1,102 行 | 入口层拆分：main.zig（109 行，入口/驱动选择/测试聚合）、main_env（115）、main_boot（314）、main_lifecycle（336）、main_test（119）、verify_proxy_dns（109）；原 `comptime/dummy_zlquic` 桩与未使用的 `build_options_witness` 已删除 |

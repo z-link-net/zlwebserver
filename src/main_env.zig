@@ -163,6 +163,8 @@ pub fn applyEnvOverrides(cfg: *config.Config) void {
         .{ .u64 = .{ .names = &.{"ZLWEBSERVER_QUIC_INITIAL_RTT_MS"}, .ptr = &cfg.quic.initial_rtt_ms } },
         .{ .u64 = .{ .names = &.{"ZLWEBSERVER_QUIC_MAX_ACK_DELAY_MS"}, .ptr = &cfg.quic.max_ack_delay_ms } },
         .{ .u32 = .{ .names = &.{"ZLWEBSERVER_QUIC_ACK_FREQUENCY"}, .ptr = &cfg.quic.ack_frequency } },
+        .{ .boolean = .{ .names = &.{"ZLWEBSERVER_QUIC_ENABLE_PACING"}, .ptr = &cfg.quic.enable_pacing } },
+        .{ .u16 = .{ .names = &.{"ZLWEBSERVER_QUIC_PACING_BURST_PACKETS"}, .ptr = &cfg.quic.pacing_burst_packets } },
         .{ .u16 = .{ .names = &.{"ZLWEBSERVER_QUIC_INITIAL_PTU"}, .ptr = &cfg.quic.initial_ptu } },
         .{ .u16 = .{ .names = &.{"ZLWEBSERVER_QUIC_MAX_PTU"}, .ptr = &cfg.quic.max_ptu } },
     };

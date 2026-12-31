@@ -244,14 +244,25 @@ pub fn registerConnContext(comptime Net: type, self: anytype, id: u64) !*ctx_mod
     ctx.state = .ReadRxBuffer;
 
     // WAF L3/L4：取对端地址（每连接至多一次，非数据面热路径）。peerAddr 为
-    // 后端“可选能力方法”（不入 isSocketApi），故 comptime 守卫；zlstack 一期
-    // 桩返回 null → peer_known=false → 上层按“身份未知”放行。
+    // 后端“可选能力方法”（不入 isSocketApi），故 comptime 守卫；zlstack 后端在
+    // daemon 协商 peer passthrough v2 后返回 IPv4，旧 daemon/IPv6 仍为 null →
+    // peer_known=false → 上层按“身份未知”策略处理。
     if (comptime @hasDecl(Net, "peerAddr")) {
         if (Net.peerAddr(id)) |peer| {
-            ctx.peer_ip4 = peer.ip4;
+            if (peer.family == 10) {
+                ctx.peer_ip6 = peer.ip6;
+                ctx.peer_is_v6 = true;
+            } else {
+                ctx.peer_ip4 = peer.ip4;
+                ctx.peer_is_v6 = false;
+            }
             ctx.peer_port = peer.port;
             ctx.peer_known = true;
         }
+    }
+    // 每 Worker 独立的有界内存代理缓存句柄（仅在实例支持时注入）。
+    if (@hasField(@TypeOf(self.*), "proxy_cache")) {
+        if (self.proxy_cache) |pc| ctx.proxy_cache = @ptrCast(pc);
     }
 
     self.conn_map.put(id, ctx) catch |err| {

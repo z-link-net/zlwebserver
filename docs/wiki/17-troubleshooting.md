@@ -71,7 +71,7 @@ cat /var/run/zlwebserver/metrics | head
 | 突发全 502 | `Proxy: connect 槽池已满(N)，fail-closed` | 并发外联超 `proxy_slot_capacity`（64）；降低并发或扩容 |
 | 502 且日志提示负载 | `Proxy: 请求负载缺失或超限 (len=…)` | 请求体超 `max_buffered_request`（131072B）→ fail-closed |
 | 502 但上游正常 | 启动日志 `Proxy: 后端缺少 connectAsync` | 当前后端无异步建连能力（不可用 `user-direct` 跑代理），换 `user`/`posix` |
-| 部分节点持续 502 | `Proxy: upstream x:y marked unhealthy (fail_count=n)` | 健康检查判死；查该上游 TCP 探测（间隔 5s，失败次数由 `[proxy].unhealthy_after` 控制，默认 3） |
+| 部分节点持续 502 | `Proxy: upstream x:y marked unhealthy (fail_count=n)` | 健康检查判死；查该上游探测（TCP/UDP/UDS 走同步 connect，`h3://` 走 HTTP/3 `HEAD /` 探活；间隔 5s，失败次数由 `[proxy].unhealthy_after` 控制，默认 3） |
 | 单个请求卡住后 502 | `Proxy: 连接节点 idx=… 超时，宣告放弃` | 上游握手超 `connect_timeout_ms`（默认 3000ms） |
 | 桥接态请求挂起 | `Proxy: 连接节点 idx=… 超时`、`handleConnectedCompletion failed` | 非阻塞 connect 就绪探测依赖 `poll(POLLOUT)`；posix 后端需 `rearm` 正常 |
 | 想确认桥是否真的双向通 | `ZWSPROXY_DIAG=1` 输出 + proc `metrics` 的 rx/tx 增长 | 桥接流量不经过 HTTP 管线，只有字节计数 |
@@ -87,7 +87,7 @@ cat /var/run/zlwebserver/metrics | head
 | TLS 握手失败 | `[TLS_DBG] TLS 握手失败 conn=…`、`TLS 验证 Client Finished 失败` | 证书/私钥不匹配、客户端 TLS 版本过低（服务端仅 1.3）、SNI 不受理 |
 | TLS 数据解密失败 | `TLS 解密失败 conn=…`、`TLS decryptRecord 失败 conn=… seq=…` | 记录层分片或密钥序错；优先检查是否回退了 P1-fix 记录分片 |
 | 大 HTTPS 响应截断 | 响应在 16KB 边界截断 | 记录分片路径被回退；确认 `encryptAndSend` 按 16384B 分片（[06](06-protocols.md) §4.2） |
-| 请求体上传被拒 | 411（单独 `Transfer-Encoding`）/ 400（TE+CL、CL 冲突、obs-fold） | chunked 不支持；改用 `Content-Length`。注意 2026-10 之前的旧构建是**静默断连无响应** |
+| 请求体上传被拒 | 411（非 chunked/重复 `Transfer-Encoding`）/ 400（TE+CL、CL 冲突、obs-fold、chunk 语法错误） | 精确 `chunked` 已支持；注意 2026-10 之前的旧构建是**静默断连无响应** |
 | 头部过大被拒 | 413 | 头部超 16KB |
 | H3 不通 | `curl --http3` 失败 | 编译未带 `-Dhttp3`、QUIC 端口/防火墙、Alt-Svc 通告端口与实际不一致 |
 
@@ -110,7 +110,7 @@ cat /var/run/zlwebserver/metrics | head
 | 带查询串 404 | — | 查询串会被剥离后才查文件；若仍 404 说明文件确实不存在 |
 | 返回 octet-stream | — | 仅 `.html/.css/.js` 有 MIME，其他一律 octet-stream |
 | 静态响应没有 Alt-Svc / ETag 缺失 | — | 静态路径与路由模板不同；见 [16](16-http-api-reference.md) §3.4 |
-| H2/H3 下载大文件内存涨 | — | H2/H3 静态走整块 `getFileData`，不是流式 |
+| H2/H3 下载大文件内存涨 | — | 静态回退已改为 mmap `FileMeta` + `body_stable` 借用切片分片写回；若开启 `static_runtime_compress` 且运行期编码命中，压缩结果落每线程 4 槽有界 LRU（最坏约 1 MiB/线程） |
 
 ## 9. 配置与热加载
 

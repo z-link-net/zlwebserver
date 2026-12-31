@@ -10,6 +10,7 @@ const shared = @import("../core/shared_state.zig");
 const worker_base = @import("../core/worker_base.zig");
 const proc_file = @import("../observability/proc_file.zig");
 const report = @import("metrics_report.zig");
+const server_context = @import("../core/server_context.zig");
 
 /// 统一 Worker 指标快照，消解底层驱动差异
 pub const WorkerStats = struct {
@@ -260,10 +261,10 @@ fn peerAllowed(ctx: *ctx_mod.RequestContext) bool {
     return false;
 }
 
-fn renderPrometheus(buf: []u8) ?[]const u8 {
+fn renderPrometheus(sc: *const server_context.ServerContext, buf: []u8) ?[]const u8 {
     const stats = shared.global_state.getSnapshot();
     const lc = shared.global_state.lifecycleSnapshot();
-    return std.fmt.bufPrint(
+    const base = std.fmt.bufPrint(
         buf,
         "# HELP zlwebserver_active_connections Current active connections\n" ++
             "# TYPE zlwebserver_active_connections gauge\n" ++
@@ -299,7 +300,36 @@ fn renderPrometheus(buf: []u8) ?[]const u8 {
             lc.response_complete,
             lc.completion_err,
         },
-    ) catch null;
+    ) catch return null;
+    var pos: usize = base.len;
+    // 上游组健康水位（代理高可用观测）：按组输出节点总数与存活数。
+    const s = &sc.tables().upstreams;
+    if (s.group_count > 0) {
+        const hdr = "# HELP zlwebserver_upstreams_total Upstream nodes per group\n" ++
+            "# TYPE zlwebserver_upstreams_total gauge\n" ++
+            "# HELP zlwebserver_upstreams_healthy Healthy upstream nodes per group\n" ++
+            "# TYPE zlwebserver_upstreams_healthy gauge\n";
+        if (pos + hdr.len > buf.len) return null;
+        @memcpy(buf[pos..][0..hdr.len], hdr);
+        pos += hdr.len;
+        for (s.groups[0..s.group_count]) |g| {
+            const line = std.fmt.bufPrint(buf[pos..], "zlwebserver_upstreams_total{{group=\"{s}\"}} {d}\n", .{ g.name, g.node_count }) catch return null;
+            pos += line.len;
+        }
+        for (s.groups[0..s.group_count]) |g| {
+            var healthy: usize = 0;
+            const start: usize = g.node_start;
+            const count: usize = g.node_count;
+            if (start + count <= s.count) {
+                for (s.nodes[start..][0..count]) |*n| {
+                    if (n.is_alive.load(.monotonic)) healthy += 1;
+                }
+            }
+            const line = std.fmt.bufPrint(buf[pos..], "zlwebserver_upstreams_healthy{{group=\"{s}\"}} {d}\n", .{ g.name, healthy }) catch return null;
+            pos += line.len;
+        }
+    }
+    return buf[0..pos];
 }
 
 fn writeStatus(ctx: *ctx_mod.RequestContext, code: u16) void {
@@ -345,8 +375,8 @@ pub fn handleHttp(ctx: *ctx_mod.RequestContext) bool {
         writeStatus(ctx, 403);
         return true;
     }
-    var body_buf: [2048]u8 = undefined; // allow-hardcoded: Prometheus 文本栈上限
-    const body = renderPrometheus(&body_buf) orelse {
+    var body_buf: [8192]u8 = undefined; // allow-hardcoded: Prometheus 文本栈上限
+    const body = renderPrometheus(ctx.server_ctx, &body_buf) orelse {
         writeStatus(ctx, 500);
         return true;
     };
@@ -436,4 +466,36 @@ test "metrics: unknown peer gated by allow_unknown_peer" {
     ctx.tx_len = 0;
     try std.testing.expect(handleHttp(&ctx));
     try std.testing.expect(std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "200 OK") != null);
+}
+
+test "metrics: upstream health gauges reflect group nodes" {
+    const proxy_mod = @import("../handler/proxy.zig");
+    var sc = server_context.ServerContext{};
+    proxy_mod.resetUpstreamsForTestFor(&sc);
+    defer proxy_mod.resetUpstreamsForTestFor(&sc);
+    const g = proxy_mod.addGroupWithOptionsFor(&sc, "api", .{ .strategy = .round_robin, .unhealthy_after = 3 }).?;
+    try std.testing.expect(proxy_mod.addUpstreamInGroupFor(&sc, g, .tcp, "127.0.0.1", 9000, false, false, 1));
+    try std.testing.expect(proxy_mod.addUpstreamInGroupFor(&sc, g, .tcp, "127.0.0.1", 9001, false, false, 1));
+    proxy_mod.upstreamAtFor(&sc, 1).?.is_alive.store(false, .monotonic);
+
+    const arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var rx_buf: [16]u8 = undefined;
+    var tx_buf: [8192]u8 = undefined;
+    var ctx = ctx_mod.RequestContext{
+        .id = 3,
+        .arena = arena,
+        .rx_buffer = rx_buf[0..],
+        .tx_buffer = tx_buf[0..],
+        .server_ctx = &sc,
+        .peer_known = true,
+        .peer_ip4 = std.mem.readInt(u32, &[4]u8{ 127, 0, 0, 1 }, .little),
+    };
+    defer ctx.deinit();
+    ctx.path = "/metrics";
+    configureHttp(true, "/metrics", "127.0.0.1", false);
+    defer configureHttp(false, "/metrics", "", false);
+    try std.testing.expect(handleHttp(&ctx));
+    const body = ctx.tx_buffer[0..ctx.tx_len];
+    try std.testing.expect(std.mem.indexOf(u8, body, "zlwebserver_upstreams_total{group=\"api\"} 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "zlwebserver_upstreams_healthy{group=\"api\"} 1") != null);
 }

@@ -28,6 +28,8 @@ const zlcore = @import("zlcore");
 const ctx_mod = @import("../pipeline/context.zig");
 const config = @import("config.zig");
 const build_options = @import("build_options");
+const h2_proxy_mod = @import("h2_proxy.zig");
+const worker_proxy_types_mod = @import("worker_proxy_types.zig");
 const time_util = @import("../utils/time.zig");
 
 /// 服务端签发/解析 Connection ID 的固定长度。
@@ -172,13 +174,13 @@ fn initRuntimeDefaults(comptime Net: type, self: anytype, cpu_id: usize, capacit
     self.hot.udp_pending = std.atomic.Value(bool).init(false);
     self.hot.udp_check_tick = 0;
     self.hot.last_quic_mono_ns = 0;
-    self.hot.assigned_udp_sub_rings_count = 0;
     self.last_cleanup = 0;
     self.last_quic_cleanup = 0;
     self.udp_transport = null;
     self.quic_engine = null;
     self.quic_tp_provider = null;
-    self.quic_hs_provider = null;
+    self.quic_cert_provider = null;
+    self.tls_cert_reload_seq = self.server_ctx.tlsCertReloadSeq();
     self.udp_peer_ring = null;
     self.udp_ingest_failed = 0;
     self.local_stats = .{};
@@ -232,8 +234,41 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                 // 注入 QUIC TLS 1.3 握手提供者（由 zlcore 实现，复用 TCP TLS 引擎原语）
                 const ocsp_path: ?[]const u8 = if (cfg.tls.ocsp_file.len > 0) cfg.tls.ocsp_file else null;
                 const hs_provider = try @import("quic_credentials.zig").createWithOcsp(allocator, cfg.tls.cert_file, cfg.tls.key_file, ocsp_path);
-                self.quic_hs_provider = hs_provider;
-                errdefer hs_provider.destroy();
+                const cert_provider_mod = @import("quic_cert_provider.zig");
+                const wrapper = allocator.create(cert_provider_mod.SwappableProvider) catch |err| {
+                    hs_provider.destroy();
+                    return err;
+                };
+                wrapper.* = cert_provider_mod.SwappableProvider.init(allocator, hs_provider);
+                wrapper.setCipherSuite(@import("../protocol/tls/tls_engine.zig").TlsEngine.parseCipherSuite(cfg.tls.cipher_suite));
+                self.quic_cert_provider = wrapper;
+                errdefer {
+                    wrapper.deinit();
+                    allocator.destroy(wrapper);
+                    self.quic_cert_provider = null;
+                }
+                // per-site SNI：启动期装载站点证书；默认证书仍可 SIGHUP 热加载。
+                for (cfg.sites.items) |site| {
+                    if (site.cert_file.len == 0 or site.key_file.len == 0) continue;
+                    const site_ocsp: ?[]const u8 = if (site.ocsp_file.len > 0) site.ocsp_file else null;
+                    const site_provider = @import("quic_credentials.zig").createWithOcsp(allocator, site.cert_file, site.key_file, site_ocsp) catch |err| {
+                        std.log.err("[WORKER_INIT] Worker {} site cert load failed host={s}: {any}", .{ cpu_id, site.host, err });
+                        return err;
+                    };
+                    wrapper.addSite(site.host, site_provider, site.cert_file, site.key_file, site.ocsp_file) catch |err| {
+                        site_provider.destroy();
+                        return err;
+                    };
+                }
+                // QUIC/HTTP3 mTLS：把 [tls].client_auth/client_ca_file 应用到默认与站点 provider。
+                if (cfg.tls.client_auth_required) {
+                    wrapper.setClientAuth(true, cfg.tls.client_ca_file) catch |err| {
+                        std.log.err("[WORKER_INIT] Worker {} QUIC mTLS 配置失败: {any}", .{ cpu_id, err });
+                        return err;
+                    };
+                }
+                // QUIC 会话恢复/0-RTT：与 TCP/TLS 共用同一份 [tls] 0-RTT 开关。
+                wrapper.setEarlyData(cfg.tls.enable_0rtt, cfg.tls.max_early_data);
 
                 const quic_params = cfg.quic;
                 const quic_cfg = zlcore.quic.config.QuicConfig{
@@ -244,6 +279,8 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                     .initial_rtt_ms = quic_params.initial_rtt_ms,
                     .max_ack_delay_ms = quic_params.max_ack_delay_ms,
                     .ack_frequency = @intCast(quic_params.ack_frequency),
+                    .enable_pacing = quic_params.enable_pacing,
+                    .pacing_burst_packets = quic_params.pacing_burst_packets,
                     .initial_ptu = quic_params.initial_ptu,
                     .max_ptu = quic_params.max_ptu,
                     .max_connection_id_length = quic_cid_len,
@@ -253,9 +290,14 @@ fn initHttp3Resources(comptime Net: type, self: anytype, allocator: std.mem.Allo
                 const dispatcher = zlcore.quic.engine.Http3Dispatcher{
                     .ctx = self.server_ctx,
                     .dispatch_fn = http3_adapter.Http3Adapter.dispatch,
+                    .tunnel = .{
+                        .on_data = http3_adapter.Http3Adapter.onTunnelData,
+                        .on_end = http3_adapter.Http3Adapter.onTunnelEnd,
+                        .on_reset = http3_adapter.Http3Adapter.onTunnelReset,
+                    },
                 };
                 std.log.warn("[WORKER_INIT] Worker {} creating QUIC engine (want={s})...", .{ cpu_id, @tagName(want) });
-                self.quic_engine = zlcore.quic.createEngine(allocator, quic_cfg, want, hs_provider.provider(), dispatcher) catch |err| {
+                self.quic_engine = zlcore.quic.createEngine(allocator, quic_cfg, want, wrapper.provider(), dispatcher) catch |err| {
                     std.log.err("[WORKER_INIT] Worker {} createEngine failed: {any}", .{ cpu_id, err });
                     return err;
                 };
@@ -319,7 +361,24 @@ fn initProxyState(comptime Net: type, self: anytype) void {
     // P2：外联槽池复位（ProxySlot 含原子字段，声明处不做数组字面量默认值）
     for (&self.proxy_slots) |*s| s.* = .{};
     self.proxy_pending_count = 0;
+    // H2 流级代理 link 表：allocator.create 不套用字段默认值，必须显式复位，
+    // 否则 h2_link_count 为未初始化值会让主循环直接遍历野指针。
+    self.h2_link_count = 0;
+    self.h2_links = [_]?*h2_proxy_mod.Link{null} ** worker_proxy_types_mod.proxy_slot_capacity;
+    // H3 下游流级代理 link 表与 id 计数（同上显式复位）。
+    self.h3_link_count = 0;
+    self.h3_links = [_]?*@import("h3_proxy.zig").Link{null} ** worker_proxy_types_mod.proxy_slot_capacity;
+    self.next_h3_link_id = 1;
+    self.h3_up_count = 0;
+    self.h3_up_tasks = [_]?*@import("worker_ops_upstream_h3.zig").Task{null} ** worker_proxy_types_mod.proxy_slot_capacity;
+    self.h3_session_count = 0;
+    self.h3_sessions = [_]?*@import("worker_ops_upstream_h3.zig").Session{null} ** @import("worker_ops_upstream_h3.zig").session_capacity;
+    self.h3_session_gens = [_]u64{0} ** @import("worker_ops_upstream_h3.zig").session_capacity;
+    // H2 回源复用连接池：同上，字段默认值不生效，逐个复位（in_use/sess 必须为空）。
+    self.h2_session_count = 0;
+    self.h2_sessions = [_]worker_proxy_types_mod.H2SessionEntry{.{}} ** worker_proxy_types_mod.h2_session_capacity;
     self.proxy_diag_enabled = std.c.getenv("ZWSPROXY_DIAG") != null;
+    self.proxy_cache = @import("../handler/proxy_cache.zig").WorkerCache.init(self.allocator) catch null;
 }
 
 /// 销毁 Worker：释放所有资源池、队列、连接上下文
@@ -351,11 +410,31 @@ pub fn deinit(comptime Net: type, self: anytype) void {
         }
         if (self.udp_transport) |*t| t.deinit();
         if (self.quic_engine) |e| e.deinit();
-        if (self.quic_hs_provider) |p| p.destroy();
+        if (self.quic_cert_provider) |p| {
+            p.deinit();
+            self.allocator.destroy(p);
+            self.quic_cert_provider = null;
+        }
         if (comptime build_options.enable_zlstack) {
             if (self.quic_tp_provider) |p| p.destroy();
         }
     }
+    // 释放 H3 上游任务与会话池（先释放会话内的交换，再销毁会话）
+    for (self.h3_up_tasks[0..self.h3_up_count]) |maybe_task| {
+        if (maybe_task) |task| {
+            if (task.exchange) |ex| {
+                if (task.session) |s| s.releaseExchange(ex);
+            }
+            task.out.deinit(task.allocator);
+            task.allocator.destroy(task);
+        }
+    }
+    self.h3_up_count = 0;
+    for (&self.h3_sessions) |*slot| {
+        if (slot.*) |s| s.destroy();
+        slot.* = null;
+    }
+    self.h3_session_count = 0;
     // 遍历释放所有连接的缓冲区池和上下文
     var it = self.conn_map.iterator();
     while (it.next()) |kv| {
@@ -366,6 +445,10 @@ pub fn deinit(comptime Net: type, self: anytype) void {
         self.allocator.destroy(ctx);
     }
     self.conn_map.deinit();
+    if (self.proxy_cache) |cache| {
+        cache.deinit();
+        self.proxy_cache = null;
+    }
     // P2-fix: 归还并 munmap 收发缓冲区池（否则每 worker 数十 MB mmap 常驻泄漏）
     self.rx_pool.deinit();
     self.tx_pool.deinit();

@@ -4,7 +4,7 @@
 //
 // 自 handler/static.zig 内聚拆分（P1 压缩）：逐级 openat + O_NOFOLLOW 的安全
 // 打开（防软链逃逸/非常规文件），以及按 Accept-Encoding 选择预压缩 sidecar
-// （`<file>.gz`/`.br`/`.zst`）。运行期不做压缩，保持零拷贝。
+// （`<file>.gz`/`.br`/`.zst`）。运行期 br/zstd/gzip 兜底见 runtime_compress.zig。
 // ============================================================================
 const std = @import("std");
 const static_encoding = @import("static_encoding.zig");
@@ -34,7 +34,10 @@ pub fn openNoSymlink(root_z: [*:0]const u8, rel: []const u8) ?OpenedFile {
     var it = std.mem.splitScalar(u8, rel, '/');
     while (it.next()) |comp| {
         if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
-        if (ncomp >= comps.len) break;
+        if (ncomp >= comps.len) {
+            _ = std.os.linux.close(fd);
+            return null;
+        }
         comps[ncomp] = comp;
         ncomp += 1;
     }
@@ -47,8 +50,14 @@ pub fn openNoSymlink(root_z: [*:0]const u8, rel: []const u8) ?OpenedFile {
     while (i < ncomp) : (i += 1) {
         const comp = comps[i];
         var seg_buf: [256]u8 = undefined;
-        if (comp.len > seg_buf.len - 1) break;
-        const seg_z = std.fmt.bufPrintZ(&seg_buf, "{s}", .{comp}) catch break;
+        if (comp.len > seg_buf.len - 1) {
+            _ = std.os.linux.close(fd);
+            return null;
+        }
+        const seg_z = std.fmt.bufPrintZ(&seg_buf, "{s}", .{comp}) catch {
+            _ = std.os.linux.close(fd);
+            return null;
+        };
         const last = (i + 1 == ncomp);
         const flags: std.os.linux.O = if (last)
             .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }

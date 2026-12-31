@@ -98,7 +98,8 @@
 | profile_sample_rate | 128 | toml 0（禁用采样） |
 | zero_copy_tx | true | true（非 AF_XDP/DPDK 需关闭） |
 | reap_batch_size | 256 | toml 1024 |
-| adaptive_spin_count | 64 | 64（入内核睡眠前自旋次数） |
+| adaptive_spin_count | 64 | 64（decouple adapter dispatch 自旋上限） |
+| active_spin_count | 32 | 32（活跃 TCP 连接下 worker 陷入内核睡眠前自旋轮次上限；无活跃连接固定 64） |
 
 ## 相关页面
 

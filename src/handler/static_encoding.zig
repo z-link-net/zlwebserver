@@ -3,7 +3,8 @@
 // 预压缩静态资源编码协商（Static Encoding Negotiation）
 //
 // P1 压缩（静态预压缩缓存路径）：运维旁路生成 `<file>.gz`/`.br`/`.zst`，本模块
-// 负责解析 `Accept-Encoding`（含 `q=`）并选择编码。运行期不做压缩，保持零拷贝。
+// 负责解析 `Accept-Encoding`（含 `q=`）并选择编码。运行期压缩（br/zstd/gzip）由
+// runtime_compress.zig 在 sidecar 未命中时按配置兜底。
 // ============================================================================
 const std = @import("std");
 

@@ -20,6 +20,7 @@ const tls_engine_mod = @import("../protocol/tls/tls_engine.zig");
 const shared = @import("shared_state.zig");
 const server_context = @import("server_context.zig");
 const proxy_types = @import("../handler/proxy_types.zig");
+const proxy_h1_compress = @import("../handler/proxy_h1_compress.zig");
 const time_util = @import("../utils/time.zig");
 const build_options = @import("build_options");
 const swallowed = @import("swallowed.zig");
@@ -93,6 +94,14 @@ pub fn stepPipelineTls(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod
     return true;
 }
 
+/// 是否存在 H2 下游代理 Link（关闭路径的 O(h2_max_streams) 预检）。
+fn hasH2Links(ctx: *const ctx_mod.RequestContext) bool {
+    for (ctx.h2_links) |slot| {
+        if (slot != null) return true;
+    }
+    return false;
+}
+
 /// 关闭连接：从 conn_map 移除，释放缓冲区，归还到池，更新统计计数器
 pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
     const server_ctx = if (@hasField(@TypeOf(self.*), "server_ctx")) self.server_ctx else &server_context.global;
@@ -108,6 +117,39 @@ pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
         _ = shared.global_state.connections_destroyed.fetchAdd(1, .monotonic);
         const ctx = kv.value;
         const self_peer = ctx.peer_id; // 级联回收需在 ctx 销毁前捕获对端（P1）
+        // 上游提前关闭：把 H1 压缩过滤器尚未交出的原始字节冲给下游，避免截断。
+        if (ctx.role == .upstream) {
+            if (self_peer) |p| {
+                if (self.conn_map.get(p)) |pctx| {
+                    if (pctx.proxy_h1_filter) |ptr| {
+                        const st: *proxy_h1_compress.State = @ptrCast(@alignCast(ptr));
+                        const out = st.finish();
+                        if (out.len > 0) {
+                            worker_bridge.bridgeForward(Net, pctx, p, out) catch |err| {
+                                std.log.debug("H1 proxy compress flush on close failed: {}", .{err});
+                            };
+                        }
+                        pctx.proxy_h1_filter = null;
+                    }
+                }
+            }
+        }
+        // H2 下游代理：上游侧解绑，下游侧标记 Link 并关闭其上游（Link 延迟回收）。
+        if (ctx.h2_link != null or hasH2Links(ctx)) {
+            @import("worker_ops_proxy.zig").detachH2LinksOnClose(Net, self, id, ctx);
+        }
+        // H3 下游代理：上游连接关闭时按响应 EOF 收尾 Link。
+        if (ctx.h3_link != null) {
+            @import("worker_ops_proxy_h3.zig").detachH3LinkOnClose(Net, self, id, ctx);
+        }
+        // H1 下游 → H2 上游会话流：下游先关时解绑并释放 Link。
+        if (ctx.h1_link != null) {
+            @import("worker_ops_proxy_h2.zig").releaseH1OnDownstreamClose(Net, self, ctx);
+        }
+        // H1 下游 H3 上游任务：连接关闭时取消并释放，避免悬垂 owner。
+        if (@hasField(@TypeOf(self.*), "h3_up_count") and self.h3_up_count > 0) {
+            @import("worker_ops_upstream_h3.zig").cancelForOwner(self, @ptrCast(ctx));
+        }
         // least_conn 计数回收：上游桥端关闭时对命中节点 active_conns -1。
         if (ctx.role == .upstream) {
             if (ctx.proxy_node) |np| {
@@ -168,46 +210,50 @@ pub fn closeConnection(comptime Net: type, self: anytype, id: u64) void {
 pub fn setAffinity(comptime Net: type, self: anytype) !void {
     _ = Net;
     var target_cpu = self.cpu_id;
-    if (comptime build_options.enable_zlstack) {
+    // taskset/launcher 为每个 App 设置了独立的 allowed CPU 集合。
+    // 两种构建模式都必须在该集合内选核；否则硬编码的物理 CPU 映射会把
+    // 不同 App 的 worker 重叠到同一组 CPU（或扩展到 taskset 之外的 NUMA）。
+    var mask: std.os.linux.cpu_set_t = std.mem.zeroes(std.os.linux.cpu_set_t);
+    _ = std.os.linux.sched_getaffinity(0, @sizeOf(@TypeOf(mask)), &mask);
+    var allowed_cpus: [@typeInfo(std.os.linux.cpu_set_t).array.len * 64]usize = undefined;
+    var allowed_count: usize = 0;
+    for (mask, 0..) |word, word_index| {
+        var bits = word;
+        while (bits != 0) {
+            const bit = @ctz(bits);
+            allowed_cpus[allowed_count] = word_index * 64 + bit;
+            allowed_count += 1;
+            bits &= bits - 1;
+        }
+    }
+    if (allowed_count > 0) {
+        target_cpu = allowed_cpus[self.cpu_id % allowed_count];
+        if (comptime build_options.enable_zlstack) {
+            const zlcore_socket = @import("zlcore").impl.socket;
+            const queue_count = zlcore_socket.getQueueCount(self.allocator);
+            // 预留区间：queue_count 个 IO worker + queue_count 个 NIC IRQ + 1 processing worker
+            const reserved = queue_count + queue_count + 1;
+            std.log.warn("[Worker {}] setAffinity: queue_count={} reserved={} allowed_cpus={} target_cpu={}", .{ self.cpu_id, queue_count, reserved, allowed_count, target_cpu });
+        }
+    } else if (comptime build_options.enable_zlstack) {
         const zlcore_socket = @import("zlcore").impl.socket;
         const queue_count = zlcore_socket.getQueueCount(self.allocator);
         // 预留区间：queue_count 个 IO worker + queue_count 个 NIC IRQ + 1 processing worker
         const reserved = queue_count + queue_count + 1;
-        // taskset/launcher 为每个 App 设置了独立的 allowed CPU 集合。
-        // 必须在该集合内选核；否则硬编码的物理 CPU 映射会把不同
-        // App 的 worker 重叠到同一组 CPU，抵消 launcher 的隔离。
-        var mask: std.os.linux.cpu_set_t = std.mem.zeroes(std.os.linux.cpu_set_t);
-        _ = std.os.linux.sched_getaffinity(0, @sizeOf(@TypeOf(mask)), &mask);
-        var allowed_cpus: [@typeInfo(std.os.linux.cpu_set_t).array.len * 64]usize = undefined;
-        var allowed_count: usize = 0;
-        for (mask, 0..) |word, word_index| {
-            var bits = word;
-            while (bits != 0) {
-                const bit = @ctz(bits);
-                allowed_cpus[allowed_count] = word_index * 64 + bit;
-                allowed_count += 1;
-                bits &= bits - 1;
+        // 兼容未设置进程 affinity 的旧启动方式。
+        const total_cpus = blk: {
+            if (std.c.getenv("ZLWEBSERVER_TOTAL_CPUS")) |env_cpus| {
+                break :blk std.fmt.parseInt(usize, std.mem.span(env_cpus), 10) catch 16;
             }
-        }
-        if (allowed_count > 0) {
-            target_cpu = allowed_cpus[self.cpu_id % allowed_count];
-            std.log.warn("[Worker {}] setAffinity: queue_count={} reserved={} allowed_cpus={} target_cpu={}", .{ self.cpu_id, queue_count, reserved, allowed_count, target_cpu });
+            break :blk 16;
+        };
+        if (total_cpus > reserved) {
+            const avail = total_cpus - reserved;
+            target_cpu = reserved + (self.cpu_id % avail);
         } else {
-            // 兼容未设置进程 affinity 的旧启动方式。
-            const total_cpus = blk: {
-                if (std.c.getenv("ZLWEBSERVER_TOTAL_CPUS")) |env_cpus| {
-                    break :blk std.fmt.parseInt(usize, std.mem.span(env_cpus), 10) catch 16;
-                }
-                break :blk 16;
-            };
-            if (total_cpus > reserved) {
-                const avail = total_cpus - reserved;
-                target_cpu = reserved + (self.cpu_id % avail);
-            } else {
-                target_cpu = self.cpu_id % total_cpus;
-            }
-            std.log.warn("[Worker {}] setAffinity: queue_count={} reserved={} allowed_cpus=0 fallback_total_cpus={} target_cpu={}", .{ self.cpu_id, queue_count, reserved, total_cpus, target_cpu });
+            target_cpu = self.cpu_id % total_cpus;
         }
+        std.log.warn("[Worker {}] setAffinity: queue_count={} reserved={} allowed_cpus=0 fallback_total_cpus={} target_cpu={}", .{ self.cpu_id, queue_count, reserved, total_cpus, target_cpu });
     }
     try @import("zlcore").utils.cpu_affinity.pinThreadToCore(@intCast(target_cpu));
     const tid = std.os.linux.gettid();

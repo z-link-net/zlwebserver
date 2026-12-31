@@ -25,6 +25,7 @@ const ctx_mod = @import("../../pipeline/context.zig");
 const c = @import("session_constants.zig");
 const frames = @import("session_frames.zig");
 const resp = @import("session_response.zig");
+const priority = @import("priority.zig");
 
 // 对外 API 兼容 re-export。
 pub const PREFACE = c.PREFACE;
@@ -68,6 +69,7 @@ fn consumePreface(ctx: *ctx_mod.RequestContext, pos: *usize) !bool {
         // 向客户端发送服务端的初始 SETTINGS 帧 (RFC 7540 §3.5)
         const settings = c.serverSettingsFor(ctx.server_ctx.h2_max_streams);
         resp.appendBytes(ctx, &settings);
+        try frames.dispatchUpgrade(ctx);
         return true;
     } else if (ctx.rx_len < PREFACE.len and std.mem.startsWith(u8, PREFACE, ctx.rx_buffer[0..ctx.rx_len])) {
         // 前导码部分到达，必须等待接收完整的前导码
@@ -137,7 +139,13 @@ pub fn processHttp2(ctx: *ctx_mod.RequestContext) !bool {
             0x00 => try frames.handleDataFrame(ctx, hdr.stream_id, hdr.frame_flags, payload),
             0x08 => try frames.handleWindowUpdateFrame(ctx, hdr.stream_id, payload),
             0x02 => {
-                // PRIORITY 帧：协议控制帧，正常消费
+                // PRIORITY 帧（RFC 7540 §6.3）：解析依赖/权重写入优先级树；
+                // 畸形长度 → FRAME_SIZE_ERROR，自依赖/成环 → PROTOCOL_ERROR。
+                priority.handlePriorityFrame(ctx, hdr.stream_id, payload) catch |err| {
+                    const code: u32 = if (err == error.H2FrameSizeError) c.ERR_FRAME_SIZE else c.ERR_PROTOCOL;
+                    resp.writeGoaway(ctx, code);
+                    return error.H2ProtocolError;
+                };
             },
             0x03 => try frames.handleRstStreamFrame(ctx, hdr.stream_id, payload),
             0x05 => {

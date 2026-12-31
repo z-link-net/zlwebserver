@@ -38,4 +38,4 @@ enabled = true
 cert_file = "certs/server.crt"
 key_file = "certs/server.key"
 # ocsp_file = "certs/ocsp.der"
-cipher_suite = "aes_128_gcm"
+cipher_suite = "mlkem768_x25519"

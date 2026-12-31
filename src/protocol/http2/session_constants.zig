@@ -14,6 +14,8 @@ pub const PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub const WINDOW_MAX: i64 = 2147483647;
 /// 单 DATA 帧最大负载（SETTINGS_MAX_FRAME_SIZE 默认值）
 pub const MAX_FRAME_SIZE: usize = 16384;
+/// SETTINGS_MAX_FRAME_SIZE 合法上限（RFC 7540 §6.5.2：2^24-1）
+pub const MAX_FRAME_SIZE_LIMIT: usize = 16777215; // allow-hardcoded: RFC 7540 帧上限
 /// 接收侧窗口归还阈值：累计未归还 DATA 字节达到该值才发 WINDOW_UPDATE。
 /// 选默认 MAX_FRAME_SIZE 保证普通小帧不触发额外控制帧（输出确定性，
 /// 现有精确 tx 长度断言的测试不受影响）。
@@ -36,15 +38,18 @@ pub const SERVER_SETTINGS = blk: {
         // ============================================================================
         // 帧头 (9 bytes)
         // ============================================================================
-        0x00, 0x00, 0x0C, // length = 12 (2 settings × 6 bytes)
+        0x00, 0x00, 0x12, // length = 18 (3 settings × 6 bytes)
         0x04, // type = SETTINGS
         0x00, // flags = 0
         0x00, 0x00, 0x00, 0x00, // stream_id = 0
         // ============================================================================
-        // 载荷：2 个 settings × 6 字节
+        // 载荷：3 个 settings × 6 字节
         // ============================================================================
         0x00, 0x03, 0x00, 0x00, 0x00, 0x00, // id=3 MAX_CONCURRENT_STREAMS（value 下方 comptime 填充）
         0x00, 0x04, 0x00, 0x00, 0xFF, 0xFF, // id=4 INITIAL_WINDOW_SIZE = 65535
+        // RFC 8441 §3：允许对端使用扩展 CONNECT（:protocol）建立隧道。必须在收到
+        // 扩展 CONNECT 之前通告，否则对端不能使用该能力。
+        0x00, 0x08, 0x00, 0x00, 0x00, 0x01, // id=8 SETTINGS_ENABLE_CONNECT_PROTOCOL = 1
     };
     const v: u32 = @intCast(ctx_mod.h2_max_streams);
     s[11] = @intCast((v >> 24) & 0xFF);

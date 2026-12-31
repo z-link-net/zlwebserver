@@ -76,6 +76,7 @@ const trace = @import("trace.zig");
 const accept_dispatch = @import("accept_dispatch.zig");
 const ops_send = @import("worker_ops_send.zig");
 const ops_proxy = @import("worker_ops_proxy.zig");
+const ops_proxy_h2 = @import("worker_ops_proxy_h2.zig");
 const ops_accept = @import("worker_ops_accept.zig");
 const ops_lifecycle = @import("worker_ops_lifecycle.zig");
 const ops_init = @import("worker_ops_init.zig");
@@ -84,6 +85,12 @@ const worker_stats_mod = @import("worker_stats.zig");
 const worker_base = @import("worker_base.zig");
 const worker_bridge_mod = @import("worker_bridge.zig");
 const worker_proxy_types_mod = @import("worker_proxy_types.zig");
+const h2_proxy_mod = @import("h2_proxy.zig");
+const proxy_cache_mod = @import("../handler/proxy_cache.zig");
+const h3_proxy_mod = @import("h3_proxy.zig");
+const ops_proxy_h3 = @import("worker_ops_proxy_h3.zig");
+const ops_upstream_h3 = @import("worker_ops_upstream_h3.zig");
+const h3_proxy_hook = @import("h3_proxy_hook.zig");
 const swallowed = @import("swallowed.zig");
 /// 2026-12-05 拆分：事件分发 / 空闲等待 / 维护与 QUIC 驱动外提为独立模块。
 const dispatch = @import("worker_dispatch.zig");
@@ -132,22 +139,18 @@ pub fn Worker(comptime Net: type) type {
         pub const HotState = struct {
             /// 活跃 TCP 连接计数（置于首部 offset 0，消除循环中高频跨行探测）
             active_tcp_conns: usize = 0,
-            /// 专属 SHM UDP 子环计数 (8B)
-            assigned_udp_sub_rings_count: usize = 0,
             /// 上次采样的 QUIC 单调时钟 (8B, ns)
             last_quic_mono_ns: u64 = 0,
-            /// 缓存当前 Worker 关联的专属 SHM UDP 子环指针（最多 4 个，32B）
-            assigned_udp_sub_rings: [zlcore.zabi.shm_pool.MAX_SHM_SHARDS]?*const zlcore.zabi.shm_pool.ShmSubRing = [_]?*const zlcore.zabi.shm_pool.ShmSubRing{null} ** zlcore.zabi.shm_pool.MAX_SHM_SHARDS,
             /// UDP 快速检查周期计数器 (4B)（P2-3）
             udp_check_tick: u32 = 0,
             /// 缓存活跃 QUIC 连接存在 deadline 标志，避免空闲自旋时每轮穿透虚函数 (1B)
             cached_quic_has_deadline: bool = true,
             /// Worker 运行标志（设为 false 时退出主循环） (1B)
             running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
-            /// UDP 报文待处理指示（避免 HTTP/1.1 或空闲时无谓轮询 16 个 SHM sub-ring） (1B)（P2-3）
+            /// UDP 报文待处理指示（避免 HTTP/1.1 或空闲时无谓轮询 SHM sub-ring） (1B)（P2-3）
             udp_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-            /// 1B 填充对齐 64 字节
-            _pad: u8 = 0,
+            /// 填充对齐 64 字节（子环查询走 zlcore 动态映射，不再在热行内缓存固定数组）
+            _pad: [41]u8 = [_]u8{0} ** 41,
         };
 
         /// L1 Cache Line 0 绝对驻留
@@ -173,7 +176,10 @@ pub fn Worker(comptime Net: type) type {
         /// QUIC 协议引擎（抽象驱动句柄，具体引擎由 zlcore 工厂选定）
         quic_engine: ?QuicEngineV2 = null,
         quic_tp_provider: if (build_options.enable_zlstack) ?*zlcore.quic.transport_provider.QuicTransportProvider else ?*anyopaque = null,
-        quic_hs_provider: ?*zlcore.quic.tls_handshake_provider.QuicTlsHandshakeProvider = null,
+        /// QUIC 握手提供者稳定外壳：证书热加载只替换内部凭据，不重建引擎。
+        quic_cert_provider: ?*@import("quic_cert_provider.zig").SwappableProvider = null,
+        /// 已应用的证书热加载代际（Worker 本地缓存）。
+        tls_cert_reload_seq: u64 = 0,
         /// drain 路径 ingest 硬故障累计计数（首发与每 1024 次告警一次）
         udp_ingest_failed: u64 = 0,
         /// 跨 Worker 对等分发无锁环形队列（UDP/QUIC 数据报在 Worker 间高效派发，多生产单消费）
@@ -259,6 +265,27 @@ pub fn Worker(comptime Net: type) type {
         proxy_slots: [proxy_slot_capacity]ProxySlot = undefined,
         proxy_pending: [proxy_slot_capacity]ProxyPendingEntry = undefined,
         proxy_pending_count: usize = 0,
+        /// 每 Worker 独立的有界内存代理缓存（无跨核锁；初始化失败为 null 表示禁用）。
+        proxy_cache: ?*proxy_cache_mod.WorkerCache = null,
+        /// H2 下游流级代理 link（每轮 serviceH2Proxy 遍历；swap-remove 维护）
+        h2_links: [proxy_slot_capacity]?*h2_proxy_mod.Link = [_]?*h2_proxy_mod.Link{null} ** proxy_slot_capacity,
+        h2_link_count: usize = 0,
+        /// H3 下游流级代理 link（每轮 serviceH3Proxy 遍历；swap-remove 维护）
+        h3_links: [proxy_slot_capacity]?*h3_proxy_mod.Link = [_]?*h3_proxy_mod.Link{null} ** proxy_slot_capacity,
+        h3_link_count: usize = 0,
+        next_h3_link_id: u64 = 1,
+        /// H3/QUIC 上游回源任务（非阻塞 UDP 客户端；每轮 serviceH3Upstream 驱动）
+        h3_up_tasks: [proxy_slot_capacity]?*ops_upstream_h3.Task = [_]?*ops_upstream_h3.Task{null} ** proxy_slot_capacity,
+        h3_up_count: usize = 0,
+        /// H3/QUIC 上游回源会话池（多流共享一条 QUIC 连接；仅 worker 线程访问）
+        h3_sessions: [ops_upstream_h3.session_capacity]?*ops_upstream_h3.Session = [_]?*ops_upstream_h3.Session{null} ** ops_upstream_h3.session_capacity,
+        h3_session_gens: [ops_upstream_h3.session_capacity]u64 = [_]u64{0} ** ops_upstream_h3.session_capacity,
+        h3_session_count: usize = 0,
+        h3_tickets: [ops_upstream_h3.ticket_capacity]ops_upstream_h3.TicketEntry = [_]ops_upstream_h3.TicketEntry{.{}} ** ops_upstream_h3.ticket_capacity,
+        h3_ticket_next: usize = 0,
+        /// H2 回源复用连接池（多流共享一条上游连接；仅 worker 线程访问）
+        h2_sessions: [worker_proxy_types_mod.h2_session_capacity]worker_proxy_types_mod.H2SessionEntry = [_]worker_proxy_types_mod.H2SessionEntry{.{}} ** worker_proxy_types_mod.h2_session_capacity,
+        h2_session_count: usize = 0,
         /// 预分配 UDP 批量接收视图缓冲 (~11KB)
         udp_recv_views: [UDP_RECV_BATCH]zlcore.quic.transport.UdpDatagramView = undefined,
         /// V2 出站槽位描述符 (~3KB)
@@ -384,6 +411,22 @@ pub fn Worker(comptime Net: type) type {
                 if (self.proxy_pending_count > 0) self.serviceProxyConnects(now);
 
                 // ============================================================================
+                // H2 下游流级代理推进（Link 常态为空，O(1) 短路）
+                // ============================================================================
+                if (self.h2_link_count > 0) self.serviceH2Proxy(now);
+
+                // H3 下游流级代理推进（Link 常态为空，O(1) 短路）
+                if (self.h3_link_count > 0) self.serviceH3Proxy(now);
+
+                // H3/QUIC 上游回源任务推进（常态为空，O(1) 短路）
+                if (self.h3_up_count > 0 or self.h3_session_count > 0) ops_upstream_h3.service(Net, self, self.getMonoTimeNs(loop_iter));
+
+                // ============================================================================
+                // H2 回源复用连接推进（空闲回收/卡死超时/坏连接收敛；常态为空，O(1) 短路）
+                // ============================================================================
+                if (self.h2_session_count > 0) self.serviceH2Sessions(now);
+
+                // ============================================================================
                 // 阶段 3: 仅在发生 TCP 就绪事件时推进 TCP Reactor
                 // ============================================================================
                 if (n_events > 0) {
@@ -396,9 +439,11 @@ pub fn Worker(comptime Net: type) type {
                 if (comptime build_options.http1 or build_options.http2) {
                     if (self.hasActiveTcpConns() and self.send_queue.count() > 0) {
                         self.flushSendQueue();
+                        if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
+                            Net.flushPendingTxNotify();
+                        }
                     }
-                }
-                if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
+                } else if (comptime @hasDecl(Net, "flushPendingTxNotify")) {
                     Net.flushPendingTxNotify();
                 }
 
@@ -439,6 +484,18 @@ pub fn Worker(comptime Net: type) type {
                 const tag = std.fmt.bufPrint(&tag_buf, "w{d}", .{self.cpu_id}) catch "w?";
                 Net.setThreadTag(tag);
             }
+            // 安装 H3 下游代理线程本地宿主钩子（dispatcher 同步调用时找到当前 Worker）。
+            if (comptime build_options.http3) {
+                h3_proxy_hook.install(.{
+                    .server_ctx = self.server_ctx,
+                    .worker = @ptrCast(self),
+                    .proxy_cache = if (self.proxy_cache) |pc| @ptrCast(pc) else null,
+                    .enqueue = &h3EnqueueTrampoline,
+                    .tunnel_data = &h3TunnelDataTrampoline,
+                    .tunnel_end = &h3TunnelEndTrampoline,
+                    .tunnel_reset = &h3TunnelResetTrampoline,
+                });
+            }
 
             // 确保后端已初始化（zlstack UDS 连接、共享内存池）
             if (comptime @hasDecl(Net, "initRuntime")) {
@@ -449,19 +506,6 @@ pub fn Worker(comptime Net: type) type {
                     };
                 } else {
                     Net.initRuntime();
-                }
-            }
-
-            // 预缓存 Worker 专属 SHM UDP 子环直接指针
-            if (comptime @hasDecl(Net, "getUdpSubRing")) {
-                const w_step: usize = if (self.worker_count > 0) @min(@as(usize, self.worker_count), zlcore.zabi.shm_pool.MAX_SHM_SHARDS) else zlcore.zabi.shm_pool.MAX_SHM_SHARDS;
-                var s = @as(usize, self.cpu_id);
-                self.hot.assigned_udp_sub_rings_count = 0;
-                while (s < zlcore.zabi.shm_pool.MAX_SHM_SHARDS) : (s += w_step) {
-                    if (Net.getUdpSubRing(s)) |sr| {
-                        self.hot.assigned_udp_sub_rings[self.hot.assigned_udp_sub_rings_count] = sr;
-                        self.hot.assigned_udp_sub_rings_count += 1;
-                    }
                 }
             }
 
@@ -524,7 +568,37 @@ pub fn Worker(comptime Net: type) type {
 
         /// Phase 4 拆分：实现见 worker_quic.zig
         fn service_maintenance(self: *Self, now: i128, idle_count: *usize, has_event: *bool, loop_iter: usize) void {
+            self.maybeReloadQuicCerts();
             worker_quic.serviceMaintenance(Net, self, now, idle_count, has_event, loop_iter);
+        }
+
+        /// 证书热加载：主线程发布代际后，Worker 在事件循环边界重建 QUIC provider。
+        pub fn maybeReloadQuicCerts(self: *Self) void {
+            const seq = self.server_ctx.tlsCertReloadSeq();
+            if (seq == self.tls_cert_reload_seq) return;
+            const wrapper = self.quic_cert_provider orelse {
+                self.tls_cert_reload_seq = seq;
+                return;
+            };
+            var cert_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var key_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var ocsp_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const snap = self.server_ctx.snapshotTlsCertReload(&cert_buf, &key_buf, &ocsp_buf);
+            self.tls_cert_reload_seq = snap.seq;
+            if (snap.cert_len == 0 or snap.key_len == 0) return;
+            const ocsp: ?[]const u8 = if (snap.ocsp_len > 0) ocsp_buf[0..snap.ocsp_len] else null;
+            const provider = @import("quic_credentials.zig").createWithOcsp(
+                self.allocator,
+                cert_buf[0..snap.cert_len],
+                key_buf[0..snap.key_len],
+                ocsp,
+            ) catch |err| {
+                std.log.err("[Worker {}] QUIC 证书热加载失败: {s}，继续使用旧凭据", .{ self.cpu_id, @errorName(err) });
+                return;
+            };
+            wrapper.replace(provider);
+            wrapper.reloadSites();
+            std.log.info("[Worker {}] QUIC 证书热加载成功", .{self.cpu_id});
         }
 
         /// Phase 3 拆分：实现见 worker_ops_udp.zig（跨文件调用需 pub）
@@ -593,20 +667,20 @@ pub fn Worker(comptime Net: type) type {
 
         /// 领取一个空闲外联槽（req 复位为初始值）。池满返回 null → 调用方 fail-closed。
         pub fn acquireProxySlot(self: *Self) ?usize {
-            return ops_proxy.acquireProxySlot(Net, self);
+            return ops_proxy_h2.acquireProxySlot(Net, self);
         }
 
         /// 释放槽。前提：req.done 已写回（出站队列可能仍持有其指针，done 前禁止复用）。
         pub fn releaseProxySlot(self: *Self, idx: usize) void {
-            ops_proxy.releaseProxySlot(Net, self, idx);
+            ops_proxy_h2.releaseProxySlot(Net, self, idx);
         }
 
         pub fn addProxyPending(self: *Self, entry: ProxyPendingEntry) bool {
-            return ops_proxy.addProxyPending(Net, self, entry);
+            return ops_proxy_h2.addProxyPending(Net, self, entry);
         }
 
         pub fn removeProxyPending(self: *Self, i: usize) void {
-            ops_proxy.removeProxyPending(Net, self, i);
+            ops_proxy_h2.removeProxyPending(Net, self, i);
         }
 
         /// 终局路径：所有节点失败 / 槽池满 / 后端不支持 → 502（缓冲极小则直接 Close）。
@@ -633,6 +707,70 @@ pub fn Worker(comptime Net: type) type {
         /// 放弃协议（cancelled）保证：槽内存活至 done 写回，UAF 与串扰均不可能。
         pub fn serviceProxyConnects(self: *Self, now: i128) void {
             ops_proxy.serviceProxyConnects(Net, self, now);
+        }
+
+        /// H2 下游：把派发阶段标记的代理流升级为 Link 并发起异步建连。
+        pub fn startPendingH2Proxies(self: *Self, down_id: u64, dctx: *ctx_mod.RequestContext) void {
+            ops_proxy_h2.startPendingH2Proxies(Net, self, down_id, dctx);
+        }
+
+        /// H2 下游：上游连接事件入口（recv / send_ready / closed）。
+        pub fn h2ProxyOnEvent(self: *Self, up_id: u64, uctx: *ctx_mod.RequestContext, ev: socket_traits.SocketEvent) void {
+            ops_proxy.h2ProxyOnEvent(Net, self, up_id, uctx, ev);
+        }
+
+        /// H2 下游：每轮推进（请求续发、窗口续发、空闲超时、Link 回收）。
+        pub fn serviceH2Proxy(self: *Self, now: i128) void {
+            ops_proxy.serviceH2Proxy(Net, self, now);
+        }
+
+        /// H2 下游：连接销毁前解绑/关闭关联 Link。
+        pub fn detachH2LinksOnClose(self: *Self, closing_id: u64, ctx: *ctx_mod.RequestContext) void {
+            ops_proxy.detachH2LinksOnClose(Net, self, closing_id, ctx);
+        }
+
+        /// H2 回源复用连接（会话）事件入口：recv / send_ready / closed。
+        pub fn h2SessionOnEvent(self: *Self, up_id: u64, uctx: *ctx_mod.RequestContext, ev: socket_traits.SocketEvent) void {
+            ops_proxy_h2.h2SessionOnEvent(Net, self, up_id, uctx, ev);
+        }
+
+        /// H2 回源复用连接：每轮推进（空闲回收、卡死超时、坏连接收敛）。
+        pub fn serviceH2Sessions(self: *Self, now: i128) void {
+            ops_proxy_h2.serviceH2Sessions(Net, self, now);
+        }
+
+        /// H3 下游代理：adapter 同步回调入口（构建 Link 并入队）。
+        fn h3EnqueueTrampoline(worker: *anyopaque, intent: h3_proxy_hook.ProxyIntent) bool {
+            const self: *Self = @ptrCast(@alignCast(worker));
+            return ops_proxy_h3.enqueueIntent(Net, self, intent);
+        }
+
+        /// H3 扩展 CONNECT 隧道：下游 DATA 载荷增量入队。
+        fn h3TunnelDataTrampoline(worker: *anyopaque, conn_cid: []const u8, stream_id: i64, data: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(worker));
+            ops_proxy_h3.onTunnelData(Net, self, conn_cid, stream_id, data);
+        }
+
+        /// H3 扩展 CONNECT 隧道：下游 END_STREAM 半关闭通知。
+        fn h3TunnelEndTrampoline(worker: *anyopaque, conn_cid: []const u8, stream_id: i64) void {
+            const self: *Self = @ptrCast(@alignCast(worker));
+            ops_proxy_h3.onTunnelEnd(Net, self, conn_cid, stream_id);
+        }
+
+        /// H3 扩展 CONNECT 隧道：下游 RESET_STREAM 取消通知。
+        fn h3TunnelResetTrampoline(worker: *anyopaque, conn_cid: []const u8, stream_id: i64) void {
+            const self: *Self = @ptrCast(@alignCast(worker));
+            ops_proxy_h3.onTunnelReset(Net, self, conn_cid, stream_id);
+        }
+
+        /// H3 下游代理：上游连接事件入口（recv / send_ready / closed）。
+        pub fn h3ProxyOnEvent(self: *Self, up_id: u64, uctx: *ctx_mod.RequestContext, ev: socket_traits.SocketEvent) void {
+            ops_proxy_h3.h3ProxyOnEvent(Net, self, up_id, uctx, ev);
+        }
+
+        /// H3 下游代理：每轮推进（建连、请求续发、响应写回、超时与回收）。
+        pub fn serviceH3Proxy(self: *Self, now: i128) void {
+            ops_proxy_h3.serviceH3Proxy(Net, self, now);
         }
 
         pub fn handleAcceptReadyEvent(self: *Self, ev: socket_traits.SocketEvent) void {

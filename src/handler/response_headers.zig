@@ -33,7 +33,7 @@ fn validValue(v: []const u8) bool {
 }
 
 pub fn addFor(server_ctx: *server_context.ServerContext, match: []const u8, name: []const u8, value: []const u8) bool {
-    const s = &server_ctx.response_headers;
+    const s = &server_ctx.tablesMut().response_headers;
     if (!validName(name) or !validValue(value)) return false;
     if (match.len != 0 and match[0] != '/') return false;
     if (s.count >= server_context.max_header_rules) return false;
@@ -57,11 +57,12 @@ pub fn addFor(server_ctx: *server_context.ServerContext, match: []const u8, name
 }
 
 pub fn rulesFor(server_ctx: *const server_context.ServerContext) []const Entry {
-    return server_ctx.response_headers.entries[0..server_ctx.response_headers.count];
+    const s = &server_ctx.tables().response_headers;
+    return s.entries[0..s.count];
 }
 
 pub fn resetForTestFor(server_ctx: *server_context.ServerContext) void {
-    const s = &server_ctx.response_headers;
+    const s = &server_ctx.tablesMut().response_headers;
     s.count = 0;
     s.match_used = 0;
     s.name_used = 0;

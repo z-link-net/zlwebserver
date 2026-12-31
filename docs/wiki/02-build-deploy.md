@@ -74,7 +74,7 @@ zig build -Denable-zlstack=false -Doptimize=ReleaseFast   # posix 内核栈
 |------|------|
 | [../../start_webserver.sh](../../start_webserver.sh) | 生产启停：以内嵌绝对路径拉起 `zig-out/bin/zlwebserver` + `zlwebserver.toml`（脚本内 `ROOT_DIR` 指向 zlstack 目录） |
 | [../../run_bench.sh](../../run_bench.sh) | 极简本地压测拉起（设置大页并启动单实例）；生产运维启停请使用 `zlstack/scripts/ops/start_af_xdp.sh` |
-| [../../bench_af_xdp.sh](../../bench_af_xdp.sh) | 模块级单机 AF_XDP 基准 |
+| [../../bench_af_xdp.sh](../../bench_af_xdp.sh) | 模块级单机 AF_XDP 基准（参数化：必须 `--interface`/`--target-ip`，管理网卡护栏，隔离 pin 目录） |
 | [../../bench_tap_vs_xdp.sh](../../bench_tap_vs_xdp.sh) | TAP vs AF_XDP 对比基准（开发自测用） |
 | [../../scripts/proxy_e2e_check.sh](../../scripts/proxy_e2e_check.sh) | 反向代理本地端到端验证（8 项场景） |
 
@@ -86,7 +86,7 @@ zig build -Denable-zlstack=false -Doptimize=ReleaseFast   # posix 内核栈
 
 `certs/` 内置自签测试证书 `server.crt` / `server.key`（openssl 实测：Subject CN=TEST-ONLY-INSECURE-localhost，ECDSA P-256 位，明文注明 TEST-ONLY-INSECURE，仅供本地测试/mock 夹具用途），对应 `zlwebserver.toml` 的 `[tls].cert_file/key_file`。
 
-> ✅ **这对文件参与握手**：`TlsEngine.setup` 经 `quic_credentials.createWithOcsp` 加载证书链/私钥/可选 OCSP，握手使用加载的 `cert_entries`/`ocsp_response`；文件需存在且可读、EC 链 ≤7600B、ML-DSA 叶+CA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链；`ocsp_file` 可下发 staple；不支持真实/公共 CA 生态）。换证只需替换证书/私钥并重启（[20-安全加固基线](20-security-hardening.md) §3）。
+> ✅ **这对文件参与握手**：`TlsEngine.setup` 经 `quic_credentials.createWithOcsp` 加载证书链/私钥/可选 OCSP，握手使用加载的 `cert_entries`/`ocsp_response`；文件需存在且可读、EC 链 ≤7600B、ML-DSA 叶+CA 链 ≤12000B；私钥为 EC P-256，或实验性 ML-DSA-65（单证书/CA 链；`ocsp_file` 可下发 staple；不支持真实/公共 CA 生态）。TCP/TLS 与 HTTP/3 均可在替换证书/私钥后发送 SIGHUP 热加载（HTTP/3 由各 Worker 下一轮事件循环重建 provider，[20-安全加固基线](20-security-hardening.md) §3）。
 
 ## 相关页面
 

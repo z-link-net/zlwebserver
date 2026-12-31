@@ -19,9 +19,13 @@ const guard_mod = @import("filter/guard.zig");
 const firewall_mod = @import("filter/firewall.zig");
 const access_log_mod = @import("filter/access_log.zig");
 const metrics_mod = @import("filter/metrics.zig");
+const tls_engine_mod = @import("protocol/tls/tls_engine.zig");
 const swallowed = @import("core/swallowed.zig");
 const env = @import("main_env.zig");
+const config_mod = @import("core/config.zig");
 const boot = @import("main_boot.zig");
+const proxy_mod = @import("handler/proxy.zig");
+const proxy_retry = @import("handler/proxy_retry.zig");
 
 /// 毫秒 → timespec（0 按 1ms 处理，避免忙等）。
 fn msToTimespec(ms: u32) std.os.linux.timespec {
@@ -173,6 +177,35 @@ fn stopTimerThread(server_ctx: *server_context.ServerContext) void {
     }
 }
 
+/// 从新配置构建独立运行时表快照（路由/上游组/站点/重定向/头规则/鉴权/ACL）。
+/// 构建期使用临时 ServerContext 承载装配函数；快照发布前对数据面无可见性。
+fn buildRuntimeTables(
+    allocator: std.mem.Allocator,
+    cfg: *const config_mod.Config,
+    server_ctx: *server_context.ServerContext,
+) ?*server_context.RuntimeTables {
+    const next = allocator.create(server_context.RuntimeTables) catch return null;
+    next.* = .{};
+    const tmp = allocator.create(server_context.ServerContext) catch {
+        allocator.destroy(next);
+        return null;
+    };
+    defer allocator.destroy(tmp);
+    tmp.* = .{};
+    tmp.proxy = server_ctx.proxy;
+    tmp.proxy.enabled = cfg.proxy.enabled;
+    tmp.proxy.setPrefix(cfg.proxy.path_prefix);
+    tmp.tables_pub.store(next, .release);
+    boot.wireAuthPolicies(tmp, cfg);
+    boot.wireProxyGroups(tmp, cfg);
+    boot.wireLocations(tmp, cfg);
+    boot.wireRedirects(tmp, cfg);
+    boot.wireResponseHeaders(tmp, cfg);
+    boot.wireRewrites(tmp, cfg);
+    boot.wireSites(tmp, cfg);
+    return next;
+}
+
 /// 执行配置热加载并重放可热更参数快照。
 fn applyHotReload(server_ctx: *server_context.ServerContext) void {
     if (global_cfg_man) |mgr| {
@@ -180,19 +213,70 @@ fn applyHotReload(server_ctx: *server_context.ServerContext) void {
             // P2: reload 成功后重放可热更参数快照
             // （upstreams/static_root 仍按 V1 决策需重启生效）
             const nc = mgr.get();
+            // 路由/上游/站点/重定向/头规则/鉴权/ACL 以新快照原子换代；
+            // 在途请求按 ctx.table_gen 继续读旧快照（旧快照保留到关停统一释放）。
+            if (buildRuntimeTables(mgr.allocator, nc, server_ctx)) |next| {
+                if (server_ctx.snapshot_allocator == null) server_ctx.snapshot_allocator = mgr.allocator;
+                server_ctx.publishTables(next);
+                proxy_mod.configureProxyFor(server_ctx, nc.proxy.enabled, nc.proxy.path_prefix);
+                proxy_mod.setParamsFor(server_ctx, .{
+                    .connect_timeout_ns = @as(i128, nc.proxy.connect_timeout_ms) * std.time.ns_per_ms,
+                    .bridge_idle_ns = @as(i128, nc.proxy.bridge_idle_timeout_ms) * std.time.ns_per_ms,
+                    .max_buffered_request = nc.proxy.max_buffered_request,
+                    .unhealthy_after = nc.proxy.unhealthy_after,
+                    .health_check_timeout_ns = @as(i128, nc.proxy.health_check_timeout_ms) * std.time.ns_per_ms,
+                    .health_check_healthy_after = nc.proxy.health_check_healthy_after,
+                    .retry = proxy_retry.parsePolicy(nc.proxy.next_upstream_status) orelse .{},
+                });
+                proxy_mod.configureHealthPathFor(server_ctx, nc.proxy.health_check_path);
+                std.log.info("[CONFIG] 运行时表快照已换代 generation={d} groups={d} locations={d}", .{
+                    server_ctx.tablesGeneration(),
+                    @import("handler/proxy_upstreams.zig").groupCountFor(server_ctx),
+                    server_ctx.tables().locations.count,
+                });
+            } else {
+                std.log.err("[CONFIG] 运行时表快照构建失败，保留旧快照继续运行", .{});
+            }
             guard_mod.global.configure(nc.guard.enabled, nc.guard.rate, nc.guard.burst);
             guard_mod.global.configurePerIpLimits(nc.guard.per_ip_slots, nc.guard.per_ip_probe);
             guard_mod.global.configurePerIp(nc.guard.per_ip_rate, nc.guard.per_ip_burst);
             firewall_mod.global.setMaxEntries(nc.firewall.max_entries);
-            firewall_mod.global.configure(nc.firewall.enabled, nc.firewall.blacklist, nc.firewall.unknown_peer);
-            if (nc.firewall.enabled and nc.firewall.unknown_peer == .allow) std.log.warn("firewall: unknown peer identities bypass the IPv4 blacklist", .{});
-            if (nc.firewall.enabled and nc.firewall.unknown_peer == .reject) std.log.warn("firewall: rejecting peers without IPv4 identity; zlstack and unsupported IPv6 paths may all receive 403", .{});
-            if (nc.guard.per_ip_rate > 0) std.log.warn("guard: per-IP limiting does not protect requests with unknown peer identity", .{});
+            firewall_mod.global.configureRules(nc.firewall.enabled, nc.firewall.blacklist, nc.firewall.allowlist, nc.firewall.unknown_peer);
+            boot.warnFirewallPeerIdentityGap(nc);
+            if (nc.guard.per_ip_rate > 0) std.log.warn("guard: per-IP limiting applies a shared bucket to requests with unknown peer identity", .{});
             runtime_tuning.apply(server_ctx, nc);
             server_ctx.lifecycle_drain_timeout_secs = env.parseDrainTimeoutSecs(nc.tuning.drain_timeout_secs);
             access_log_mod.configureFor(server_ctx, nc.access_log.enabled, nc.access_log.path);
             metrics_mod.configureHttp(nc.metrics.http_enabled, nc.metrics.http_path, nc.metrics.allowlist, nc.metrics.allow_unknown_peer);
             access_log_mod.configureRotationFor(server_ctx, nc.access_log.max_size_bytes, nc.access_log.keep_files, nc.access_log.max_age_secs);
+            if (tls_engine_mod.engineFor(server_ctx)) |engine| {
+                if (nc.tls.enabled) {
+                    const ocsp_path: ?[]const u8 = if (nc.tls.ocsp_file.len > 0) nc.tls.ocsp_file else null;
+                    engine.reloadCredentials(nc.tls.cert_file, nc.tls.key_file, ocsp_path) catch |err| {
+                        std.log.err("[CONFIG] TLS 证书热加载失败: {s}，继续使用旧凭据", .{@errorName(err)});
+                    };
+                    var site_specs: [server_context.max_sites]tls_engine_mod.SiteCertSpec = undefined;
+                    var site_count: usize = 0;
+                    for (nc.sites.items) |site| {
+                        if (site.cert_file.len == 0 or site.key_file.len == 0) continue;
+                        if (site_count >= site_specs.len) break;
+                        site_specs[site_count] = .{
+                            .host = site.host,
+                            .cert_file = site.cert_file,
+                            .key_file = site.key_file,
+                            .ocsp_file = site.ocsp_file,
+                        };
+                        site_count += 1;
+                    }
+                    engine.setSiteCredentials(site_specs[0..site_count]) catch |err| {
+                        std.log.err("[CONFIG] TLS 站点证书热加载失败: {s}，继续使用旧集合", .{@errorName(err)});
+                    };
+                    // HTTP/3：各 Worker 轮询该代际后重建 QUIC provider（不重建引擎）。
+                    server_ctx.publishTlsCertReload(nc.tls.cert_file, nc.tls.key_file, nc.tls.ocsp_file);
+                } else {
+                    std.log.warn("[CONFIG] TLS 启停需重启，当前继续使用既有 TLS 监听", .{});
+                }
+            }
             std.log.info("[CONFIG] hot reload applied: guard={s} firewall={s} max_header_bytes={d} max_body_bytes={d} http3={s}", .{ if (nc.guard.enabled) "on" else "off", if (nc.firewall.enabled) "on" else "off", nc.max_header_bytes, nc.max_body_bytes, if (nc.enable_http3) "on" else "off" });
         } else |err| {
             std.log.err("[CONFIG] 热加载失败: {s}", .{@errorName(err)});
@@ -337,11 +421,14 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
 
     boot.wireStaticServing(&instance.ctx, allocator, cfg);
     boot.wireFilters(&instance.ctx, cfg);
-    boot.wireProxy(&instance.ctx, cfg);
+    try boot.wireProxy(&instance.ctx, allocator, cfg);
+    boot.wireAuthPolicies(&instance.ctx, cfg);
+    boot.wireLocations(&instance.ctx, cfg);
     boot.wireRedirects(&instance.ctx, cfg);
     boot.wireResponseHeaders(&instance.ctx, cfg);
     boot.wireRewrites(&instance.ctx, cfg);
     boot.wireSites(&instance.ctx, cfg);
+    boot.wireDynamicRoutes(&instance.ctx, allocator, cfg);
     runtime_tuning.apply(&instance.ctx, cfg);
     instance.ctx.lifecycle_drain_timeout_secs = env.parseDrainTimeoutSecs(cfg.tuning.drain_timeout_secs);
     boot.wireTuning(Net, cfg);
@@ -393,5 +480,11 @@ pub fn mainWithNet(allocator: std.mem.Allocator, cpu_count: usize, comptime Net:
     // 线程 detach 运行，退出前最后一轮探测由进程回收，不阻断优雅关闭）
     health_mod.requestStop();
 
+    // 先停后台维护/指标线程：它每轮经 readStatsErased 读取 Worker 指针，
+    // 若与 shutdownWorkers 内的 w.deinit() 并发即为 UAF（干净 SIGTERM 可复现
+    // 段错误）。join 后 timer_thread 置空，defer 里的同调用是幂等 no-op。
+    stopTimerThread(&instance.ctx);
+
     shutdownWorkers(Net, allocator, handles, cpu_count);
+    instance.ctx.freePublishedTables();
 }

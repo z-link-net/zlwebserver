@@ -34,6 +34,7 @@ pub const CloseReason = enum {
 
 const http_types = @import("../core/http_types.zig");
 const server_context = @import("../core/server_context.zig");
+const ip_acl = @import("../core/ip_acl.zig");
 const hpack = @import("../protocol/http2/hpack.zig");
 
 /// HTTP/2 每连接并发流槽位数。必须与 session 前导 SETTINGS 通告的
@@ -48,8 +49,22 @@ pub const h2_max_streams: usize = @max(1, @min(build_options.h2_max_streams, 128
 /// 不再静默截断为 64 —— fail-closed，防御畸形/超大头部块）。
 pub const h2_max_headers: usize = 128;
 
+/// HTTP/2 优先级节点（RFC 7540 §5.3 依赖树）：仅记录最近 PRIORITY/HEADERS
+/// 声明的依赖、权重；存在活跃流集合的上限以内，超出后按最近使用淘汰。
+pub const H2PriorityEntry = struct {
+    stream_id: u32 = 0,
+    parent: u32 = 0,
+    weight: u16 = 16,
+    used_seq: u32 = 0,
+};
+
 /// HTTP/2 聚合头部块（HEADERS + CONTINUATION）总字节上限，防无界 CONTINUATION 灌注。
 pub const h2_max_header_block_bytes: usize = 64 * 1024;
+
+/// 未命中 [[locations]] 的哨兵索引。
+pub const no_location: u16 = 0xffff;
+/// 未解析上游组的哨兵索引。
+pub const no_group: u8 = 0xff;
 
 /// HTTP/2 汇聚流状态
 /// 含每流流控状态（RFC 7540 §5.1/§6.9）：纯 i64/u32 计数，无锁无原子——
@@ -74,6 +89,29 @@ pub const H2StreamState = struct {
     pend_fin: bool = false,
     /// 本流已接收、尚未归还窗口的 DATA 字节
     rx_unacked: u32 = 0,
+    /// 请求头序列化副本（HPACK 解码切片指向瞬时 rx 缓冲，带 body 的请求需留存到派发）。
+    /// 格式：重复 [u32 name_len][name][u32 value_len][value]。
+    hdr_blob: std.ArrayListUnmanaged(u8) = .empty,
+    hdr_count: usize = 0,
+    /// 请求声明的 Content-Length（RFC 9113 §8.1：DATA 总和必须相等，用于防走私）。
+    expect_len: ?usize = null,
+    /// 响应 trailers 的 HPACK 块（body 完全发出后以 trailing HEADERS 发送）。
+    trailer_block: std.ArrayListUnmanaged(u8) = .empty,
+    has_trailers: bool = false,
+    /// 代理回源意图：H1 请求字节已构造，等待 worker 发起异步建连。
+    proxy_intent: bool = false,
+    /// 待回源的 H1 请求字节（conn_gpa 持有；建连时所有权移交 h2_proxy.Link）。
+    proxy_req: []u8 = &.{},
+    /// RFC 8441 扩展 CONNECT(websocket)：本流是双向隧道而非一次性请求/响应。
+    proxy_ws: bool = false,
+    /// 客户端在 HEADERS 上已 END_STREAM：握手完成后关闭上游（半关闭）。
+    proxy_ws_down_end: bool = false,
+    /// 代理命中的 [[locations]] 索引（no_location = 旧式默认前缀）。
+    proxy_location_idx: u16 = no_location,
+    /// H2 流级代理的响应缓存捕获器（*handler/proxy_cache.Capture；流结束/复用时清理）。
+    cache_fill: ?*anyopaque = null,
+    /// 本流请求开始时捕获的路由快照代际（热加载后在途流继续读旧快照）。
+    table_gen: u64 = 0,
 
     pub fn getPath(self: *const H2StreamState) []const u8 {
         return self.path_buf[0..self.path_len];
@@ -90,6 +128,23 @@ pub const H2StreamState = struct {
         self.body = .empty;
         self.pend_tx.deinit(allocator);
         self.pend_tx = .empty;
+        self.hdr_blob.deinit(allocator);
+        self.hdr_blob = .empty;
+        self.hdr_count = 0;
+        self.expect_len = null;
+        self.trailer_block.deinit(allocator);
+        self.trailer_block = .empty;
+        self.has_trailers = false;
+        if (self.proxy_req.len > 0) {
+            allocator.free(self.proxy_req);
+            self.proxy_req = &.{};
+        }
+        self.proxy_intent = false;
+        self.proxy_ws = false;
+        self.proxy_ws_down_end = false;
+        self.proxy_location_idx = no_location;
+        self.cache_fill = null;
+        self.table_gen = 0;
         self.pend_borrowed = null;
         self.pend_off = 0;
         self.pend_fin = false;
@@ -144,9 +199,13 @@ pub const RequestContext = struct {
     // ============================================================================
     /// 对端 IPv4（网络序，与 sockaddr_in.addr 同字节序）。peer_known=false 时无意义。
     peer_ip4: u32 = 0,
+    /// 对端 IPv6（16 字节网络序）；仅 peer_is_v6=true 时有效。
+    peer_ip6: [16]u8 = [_]u8{0} ** 16,
+    /// 对端是否为原生 IPv6（IPv4-mapped 已在 accept 阶段归一为 IPv4）。
+    peer_is_v6: bool = false,
     /// 对端端口（网络序）。
     peer_port: u16 = 0,
-    /// 是否已获取对端地址：posix 后端 true；zlstack（AF_XDP）一期 peerAddr 返回
+    /// 是否已获取对端地址：posix 后端 true；zlstack（AF_XDP）需 daemon peer passthrough v2；旧 daemon/IPv6 时
     /// null → false（身份未知 → firewall/guard per-IP 一律放行，不误杀）。
     peer_known: bool = false,
     /// 当前流水线状态
@@ -171,6 +230,9 @@ pub const RequestContext = struct {
     rx_len: usize = 0,
     /// 当前请求消耗的字节数（用于 HTTP Pipelining 时区分多个请求的边界）
     req_len: usize = 0,
+    /// 客户端请求 `Expect: 100-continue`；continue_sent 防止重复发送。
+    expect_continue: bool = false,
+    continue_sent: bool = false,
     /// 零拷贝接收数据引用（直接从内核缓冲区映射，避免拷贝）
     rx_zc_data: []const u8 = &.{},
     /// 零拷贝缓冲区句柄，用于释放内核缓冲区
@@ -193,6 +255,8 @@ pub const RequestContext = struct {
     tx_len: usize = 0,
     /// 已发送的字节偏移量（用于部分发送后跟踪进度）
     tx_off: usize = 0,
+    /// TLS 连接仍有 WouldBlock 滞留密文等待 send_ready 冲刷
+    tls_tx_pending: bool = false,
     /// 当前攒批响应数（0=未攒批）
     pipe_batch: u8 = 0,
     /// 已提前完成计数的响应数
@@ -227,6 +291,8 @@ pub const RequestContext = struct {
     path: []const u8 = "",
     /// HTTP/1 请求体（完整 Content-Length body；指向接收缓冲区或 detach 后的副本）
     body: []const u8 = "",
+    /// H1 chunked 请求 trailers（解析后暴露给 H1 handler；代理桥仍按原始字节透传）。
+    req_trailers: []const http_types.HeaderEntry = &.{},
     /// H1 条件请求 / Range 头（P0）：指向接收缓冲区或 detach 后的副本。
     if_none_match: []const u8 = "",
     if_modified_since: []const u8 = "",
@@ -243,6 +309,9 @@ pub const RequestContext = struct {
     // ============================================================================
     /// 对端绑定 ID（用于反向代理时记录上游连接 ID）
     peer_id: ?u64 = null,
+    /// TLS 回源客户端（worker/upstream_tls.zig）；仅上游桥接连接持有。
+    upstream_tls: ?*anyopaque = null,
+    upstream_tls_deinit: ?*const fn (?*anyopaque, std.mem.Allocator) void = null,
     /// 连接角色（见顶层 ConnRole 注释）：外联端豁免 idle 超时扫描，
     /// 生命周期跟随其桥接的下游连接（P1 桥加固，docs/08 §3.4）。
     role: ConnRole = .downstream,
@@ -258,9 +327,39 @@ pub const RequestContext = struct {
     /// 是否已发起建桥（与 proxy_buf 负载解耦）。旧代码以 proxy_buf.len==0（P4）
     /// 兼作二者，零拷贝 detach 后 rx_buffer 变空导致误判/悬挂。
     proxy_started: bool = false,
+    /// 命中的 [[locations]] 索引；0xffff 表示未命中（走旧式默认前缀/默认组）。
+    location_idx: u16 = no_location,
+    /// 请求开始时捕获的路由快照代际（0 = 当前快照）；热加载后在途请求继续用旧表。
+    table_gen: u64 = 0,
+    /// 本次代理命中的上游组索引；0xff 表示未解析/不可用。
+    proxy_group_idx: u8 = no_group,
+    /// 入站 Authorization 头值（零拷贝分离前提取，存活到请求结束；空表示未携带）。
+    auth_header: []const u8 = "",
+    /// 是否携带 Authorization（区分“无头”与“空值头”）。
+    auth_present: bool = false,
+    /// 入站请求是否携带 Cookie（默认不参与共享缓存，避免个性化内容跨用户复用）。
+    cookie_present: bool = false,
+    /// 入站请求是否携带 Upgrade 头（WebSocket 升级不参与缓存）。
+    upgrade_present: bool = false,
+    /// 入站请求携带 Cache-Control: no-cache/no-store 或 Pragma: no-cache（跳过缓存命中）。
+    cache_request_bypass: bool = false,
+    /// 所属 Worker 的代理缓存（*handler/proxy_cache.WorkerCache）；未启用/非代理为空。
+    proxy_cache: ?*anyopaque = null,
+    /// 本请求命中 location 的缓存 TTL（秒，0 = 不缓存）。
+    cache_ttl_secs: u32 = 0,
+    /// 本请求响应捕获/缓存状态（*handler/proxy_cache.Capture）。
+    cache_fill: ?*anyopaque = null,
+    /// 本请求是否已由缓存命中响应（供日志/测试观测）。
+    cache_hit: bool = false,
     /// 本次桥接命中的上游节点（*UpstreamNode 弱引用；least_conn 计数用）。
     /// 建桥成功时移动到上游 ctx，关闭时据此 active_conns -1。
     proxy_node: ?*anyopaque = null,
+    /// H1 透明桥响应压缩状态（*handler/proxy_h1_compress.State，arena 持有）。
+    proxy_h1_filter: ?*anyopaque = null,
+    /// H1 下游 → H2 上游会话流（*core/h1_proxy.Link）。
+    h1_link: ?*anyopaque = null,
+    /// 响应级重试挂起：H3 上游任务回收后由 worker 重新发起连接（避免任务内自回收冲突）。
+    proxy_retry_pending: bool = false,
 
     // ============================================================================
     // 路由参数
@@ -301,6 +400,10 @@ pub const RequestContext = struct {
     is_http2: bool = false,
     /// HTTP/2 客户端前导码是否已接收
     h2_preface_received: bool = false,
+    /// h2c Upgrade：101 后待注入的 stream 1 HEADERS 块（HPACK，字面量编码）。
+    upgrade_h2c: bool = false,
+    h2_upgrade_block_buf: [512]u8 = undefined,
+    h2_upgrade_block_len: usize = 0,
     /// HTTP/2 活跃流状态缓存 (支持并发多路复用流请求体汇聚)
     h2_streams: [h2_max_streams]H2StreamState = [1]H2StreamState{.{}} ** h2_max_streams,
     /// HTTP/2 连接级发送窗口。初值固定 65535，不受 SETTINGS 影响（RFC 7540 §6.9.2）
@@ -317,12 +420,41 @@ pub const RequestContext = struct {
     h2_hdr_block: std.ArrayListUnmanaged(u8) = .empty,
     /// 聚合中的头部块所属流 ID（h2_hdr_pending=true 时有效）
     h2_hdr_stream_id: u32 = 0,
+    /// HTTP/2 优先级树表（PRIORITY 帧/HEADERS 优先级标志，按最近使用排序）。
+    h2_priorities: [h2_max_streams + 8]H2PriorityEntry = [_]H2PriorityEntry{.{}} ** (h2_max_streams + 8),
+    h2_priority_count: usize = 0,
+    h2_priority_seq: u32 = 0,
+    /// 服务端推送：对端 SETTINGS_ENABLE_PUSH（默认允许）与下一个推送流 ID（偶数）。
+    h2_peer_enable_push: bool = true,
+    /// 对端 SETTINGS_MAX_CONCURRENT_STREAMS（限制服务端发起的推送并发流）。
+    h2_peer_max_concurrent_streams: u32 = 0xFFFFFFFF,
+    h2_next_push_id: u32 = 2,
+    /// 当前请求的 :authority / :scheme（推送 PUSH_PROMISE 复用）。
+    h2_authority_buf: [128]u8 = undefined,
+    h2_authority_len: usize = 0,
+    h2_scheme_https: bool = false,
     /// 是否存在进行中的头部块聚合（收到无 END_HEADERS 的 HEADERS 后置 true）
     h2_hdr_pending: bool = false,
     /// 聚合块的 END_STREAM 标志（仅出现在 HEADERS 帧，CONTINUATION 不携带）
     h2_hdr_end_stream: bool = false,
     /// 连接级 HPACK 解码器（动态表跨请求保持）。惰性分配自 conn_gpa，仅 HTTP/2 连接付出。
     h2_decoder: ?*hpack.Decoder = null,
+    /// 下游 H2：按流槽下标持有的代理 link（*h2_proxy.Link，worker 侧解释，
+    /// pipeline 层只保存不透明指针以避免反向依赖 core 模块）。
+    h2_links: [h2_max_streams]?*anyopaque = [_]?*anyopaque{null} ** h2_max_streams,
+    /// 上游 H1 代理连接：指向所属 H2 流级 link 的弱指针（上游关闭时仅解绑）。
+    h2_link: ?*anyopaque = null,
+    /// H3 下游流级代理的上游连接：指向所属 h3_proxy.Link 的弱指针。
+    h3_link: ?*anyopaque = null,
+    /// H1 下游经 `h3://` 合成上游（无真实上游连接；recv 事件用于探测客户端关闭）。
+    synthetic_upstream: bool = false,
+    /// H1 下游命中 h3:// 上游且为 WebSocket 扩展 CONNECT 隧道：客户端字节需转发给上游任务。
+    synthetic_tunnel: bool = false,
+    /// H2 回源复用连接：会话指针（*client_session.Session，worker 侧解释）。
+    /// 非空表示该上游连接被多条下游流共享，事件按会话分发。
+    h2_sess: ?*anyopaque = null,
+    /// 会话所在的 worker 池槽下标（0xff = 非池化连接）。
+    h2_sess_slot: u8 = 0xff,
 
     // Timeline 采样已完全内化到 trace.zig，RequestContext 不再持有任何 timeline 数据
 
@@ -332,6 +464,23 @@ pub const RequestContext = struct {
         if (self.rx_owned_buf.len != 0) return self.rx_owned_buf[0..self.rx_owned_len];
         if (self.rx_zc_handle != null) return self.rx_zc_data;
         return self.rx_buffer[0..self.rx_len];
+    }
+
+    /// 对端身份地址；未知返回 null。IPv4-mapped 已归一为 IPv4。
+    pub fn peerAddr(self: *const RequestContext) ?ip_acl.IpAddr {
+        if (!self.peer_known) return null;
+        if (self.peer_is_v6) return .{ .v6 = self.peer_ip6 };
+        return .{ .v4 = self.peer_ip4 };
+    }
+
+    /// 格式化对端地址为文本（未知返回空串），用于转发头/日志占位符。
+    pub fn formatPeer(self: *const RequestContext, buf: *[64]u8) []const u8 {
+        if (!self.peer_known) return "";
+        if (self.peer_is_v6) return ip_acl.formatIpv6(buf, self.peer_ip6);
+        var small: [16]u8 = undefined;
+        const text = ip_acl.formatIpv4(&small, self.peer_ip4);
+        @memcpy(buf[0..text.len], text);
+        return buf[0..text.len];
     }
 
     /// 当前是否使用跨 recv 累积缓冲（请求超过 rx_buffer 容量）。
@@ -535,6 +684,9 @@ pub const RequestContext = struct {
         self.method = "";
         self.path = "";
         self.body = "";
+        self.req_trailers = &.{};
+        self.expect_continue = false;
+        self.continue_sent = false;
         self.if_none_match = "";
         self.if_modified_since = "";
         self.range = "";
@@ -542,20 +694,39 @@ pub const RequestContext = struct {
         self.host = "";
         // P4: 代理字段随 arena.reset 释放，必须置空防悬垂引用。
         self.proxy_buf = "";
+        self.proxy_h1_filter = null;
+        self.location_idx = no_location;
+        self.table_gen = 0;
+        self.proxy_group_idx = no_group;
+        self.auth_header = "";
+        self.auth_present = false;
+        self.cookie_present = false;
+        self.upgrade_present = false;
+        self.cache_request_bypass = false;
+        self.cache_ttl_secs = 0;
+        self.cache_fill = null;
+        self.cache_hit = false;
+        self.h1_link = null;
+        self.proxy_retry_pending = false;
         self.proxy_tries = 0;
         self.proxy_started = false;
+        self.synthetic_upstream = false;
+        self.synthetic_tunnel = false;
         self.keep_alive = true;
+        self.upgrade_h2c = false;
         self.trace_begin_emitted = false;
         self.header_end_pos = null;
-        for (&self.h2_streams) |*s| {
-            if (!s.active) {
-                s.body.clearRetainingCapacity();
-                s.pend_tx.clearRetainingCapacity();
-                s.pend_off = 0;
-                s.pend_fin = false;
-            }
-        }
         if (self.is_http2) {
+            // H1 连接从未使用 h2_streams，跳过逐流清理（H1 每请求省去
+            // h2_max_streams 槽遍历/分支，profile 中 resetForNextRequest 占 ~2.9%）。
+            for (&self.h2_streams) |*s| {
+                if (!s.active) {
+                    s.body.clearRetainingCapacity();
+                    s.pend_tx.clearRetainingCapacity();
+                    s.pend_off = 0;
+                    s.pend_fin = false;
+                }
+            }
             // 在 HTTP/2 多路复用场景下，如果有活跃流仍在处理中，不能提前重置连接级 arena
             if (!self.hasActiveH2Streams()) {
                 _ = self.arena.reset(.retain_capacity);
@@ -611,6 +782,9 @@ pub const RequestContext = struct {
             s.reset(self.conn_gpa);
         }
         self.h2_hdr_block.deinit(self.conn_gpa);
+        if (self.upstream_tls_deinit) |deinit_tls| deinit_tls(self.upstream_tls, self.conn_gpa);
+        self.upstream_tls = null;
+        self.upstream_tls_deinit = null;
         self.arena.deinit();
     }
 };

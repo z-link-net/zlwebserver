@@ -74,6 +74,22 @@ pub fn formatHttpDate(epoch_secs: i64, out: *[29]u8) []const u8 {
     return out[0..written.len];
 }
 
+/// 秒级 Date 缓存（threadlocal）：同一秒内的多次响应复用已格式化结果，
+/// 避免高并发静态小响应上的重复日期计算/格式化。
+const DateThreadCache = struct {
+    threadlocal var secs: i64 = -1;
+    threadlocal var buf: [29]u8 = undefined;
+};
+
+pub fn formatHttpDateCached(epoch_secs: i64, out: *[29]u8) []const u8 {
+    if (DateThreadCache.secs != epoch_secs) {
+        _ = formatHttpDate(epoch_secs, &DateThreadCache.buf);
+        DateThreadCache.secs = epoch_secs;
+    }
+    @memcpy(out, &DateThreadCache.buf);
+    return out[0..];
+}
+
 fn monthFromName(name: []const u8) ?u8 {
     for (month_names, 0..) |m, i| {
         if (std.mem.eql(u8, m, name)) return @intCast(i + 1);

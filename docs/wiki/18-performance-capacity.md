@@ -100,7 +100,7 @@ grep -rn "MAX_CONNS_PER_WORKER" src start_webserver.sh
 | 场景 | 命令 | 说明 |
 |------|------|------|
 | 单机起测 | `bash run_bench.sh` | 先设 1024 个 2MiB 大页；带 `ZLWEBSERVER_MAX_RUNTIME_SECS` 自杀护栏（默认 3600s） |
-| 模块级 AF_XDP | `bash bench_af_xdp.sh` | **双机**脚本：SUT `192.168.2.149`、发包机 `192.168.2.31`、网卡 `ens18`，结果落 `/tmp/zl_bench_*` |
+| 模块级 AF_XDP | `bash bench_af_xdp.sh --interface <data-iface> --target-ip <sut-ip> [--gen-ip <gen-ip>]` | **双机/参数化**脚本：必须显式指定网卡与 SUT IP；`IFACE` 必须承载 `SUT_IP`，默认路由（管理）网卡默认拒绝（`--force` 不绕过，仅显式 `--allow-management-nic`）；XDP 对象自动发现 `zlstack/bpf/af_xdp/xdp.o` 或 `--xdp-obj`；pin 目录隔离为 `/sys/fs/bpf/zlstack-bench-<pid>`，不触碰生产 `/sys/fs/bpf/zlstack`；结果落 `/tmp/zl_bench_*` |
 | TAP vs XDP 对比 | `bash bench_tap_vs_xdp.sh` | 同上双机前提 |
 | 代理端到端自检 | `bash scripts/proxy_e2e_check.sh` | 8 项：回源 / 不劫持精确路由 / 502 / 健康检查自愈 / WS 透传 / netem RTT / c=50 / 多上游容灾 |
 | 全链路阶梯 | `../zlstack/scripts/bench/http/run_stepped_bench.sh` | 并发阶梯 + 时延分位，跨仓工具链 |

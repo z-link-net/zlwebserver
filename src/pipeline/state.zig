@@ -30,6 +30,7 @@ pub const ConnectionState = enum {
     ProcessRequest, // （保留）备用处理器路径
     FilterBefore, // 触发 A 层 Filter：在处理器执行前运行的预检链
     FilterAfter, // 触发 A 层 Filter：在处理器执行后运行的后置链
+    WriteContinue, // 写入状态：发送 100 Continue 后继续读取请求体
     WriteTxBuffer, // 写入状态：将响应数据发送回客户端
     ProxyConnecting, // P2 异步建桥：等待上游 connect 完成（worker serviceProxyConnects 驱动）
     Bridged, // P2 桥已建立：recv 事件经 bridgeData 透传，不再进入 HTTP 解析

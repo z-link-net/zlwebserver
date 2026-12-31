@@ -36,8 +36,9 @@ zlwebserver 是基于 **zlcore** 抽象层构建的 Web 服务器：网络后端
 摘自 [../../README.md](../../README.md)「功能接入状态」表，接线状态以 `router_gen.zig` 的 `route_table` 与 handler 生产调用方为唯一事实来源：
 
 - ✅ 已接入：HTTP/1.1、HTTP/2、HTTP/3/QUIC、TLS 1.3、三条精确路由、静态文件回退、反向代理 P1–P4（默认 `proxy.enabled=false`）
-- 🚧 部分接入：WebSocket = 字节透明透传桥（与 HTTP 同一条桥，101 后裸帧天然通过，端到端 wscat 验证归双机联调）；主动健康检查已接线（P3）；gRPC 设计性搁置（见 [../08_proxy_wiring_design.md](../08_proxy_wiring_design.md) §6）
-- 📌 已实现未接线（保留作后续能力脚手架）：[router/radix_router.zig](../../src/router/radix_router.zig)（路径参数路由）、[filter/plugins.zig](../../src/filter/plugins.zig)（Auth/Compression 演示）、[core/task_pool.zig](../../src/core/task_pool.zig)（异步任务池骨架）。完整负面清单（死配置、协议边界、文档漂移）见 [15-限制与路线图](15-limitations-roadmap.md)
+- ✅ WebSocket 代理隧道：H1 `Upgrade: websocket`、H2 RFC 8441 扩展 CONNECT、H3 RFC 9220 扩展 CONNECT 均支持双向字节隧道，可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（H3 下游隧道仅 native QUIC 引擎；`h3://` 隧道复用 worker 级 QUIC 会话池）；未知 `:protocol` 与传统 CONNECT 回 501（详见 [07-routing-handlers.md](07-routing-handlers.md) §5、[14-protocol-compliance.md](14-protocol-compliance.md) §4）。主动健康检查已接线；gRPC H2 下游 → H2C/TLS H2 上游已打通（trailers 透传）
+- ✅ 代理与协议增强：H3 下游回源 H2/H2C/TLS H2 上游已接入回源会话池与同节点建连合并；H2/H3 下游代理支持小定长可压缩响应压缩；单段 Range 统一覆盖静态、H2/H3 内置/动态与 H1 内置路由；H2/H3 大静态文件走 mmap + `body_stable` 分片流式发送；H2/H3 服务端推送由响应 `Link: rel=preload` 触发（H2 `PUSH_PROMISE`、H3 `MAX_PUSH_ID`+`PUSH_PROMISE`+推送流），H2 依赖树优先级调度与 H3 RFC 9218 `PRIORITY_UPDATE` 已接线；HTTP/3 下游 0-RTT 已在 native QUIC 服务端贯通（单次票据防重放，`[tls].enable_0rtt`）
+- 📌 已实现未接线（保留作后续能力脚手架）：[filter/plugins.zig](../../src/filter/plugins.zig)（Auth/Compression 演示）、[core/task_pool.zig](../../src/core/task_pool.zig)（异步任务池骨架）。路径参数路由已通过 `[[routes]]` 接入（见 [07](07-routing-handlers.md) §5）。完整负面清单（死配置、协议边界、文档漂移）见 [15-限制与路线图](15-limitations-roadmap.md)
 
 ## 4. 快速开始
 
@@ -68,7 +69,7 @@ node = "127.0.0.1:9000"
 ## 5. 性能与压测
 
 - 性能口径与权威数据统一在 [../../../zlstack/docs/dual-host-benchmark.md](../../../zlstack/docs/dual-host-benchmark.md)；本页不复述具体数值，避免与联调口径混淆。
-- 本机模块级基准：[../../bench_af_xdp.sh](../../bench_af_xdp.sh)、[../../bench_tap_vs_xdp.sh](../../bench_tap_vs_xdp.sh)；极简拉起 [../../run_bench.sh](../../run_bench.sh)。
+- 本机模块级基准：[../../bench_af_xdp.sh](../../bench_af_xdp.sh)（需显式 `--interface <数据网卡> --target-ip <SUT_IP>`；默认路由/管理网卡默认拒绝，pin 目录隔离）、[../../bench_tap_vs_xdp.sh](../../bench_tap_vs_xdp.sh)；极简拉起 [../../run_bench.sh](../../run_bench.sh)。
 - 阶梯压测工具：[../../../zlstack/scripts/bench/http/run_stepped_bench.sh](../../../zlstack/scripts/bench/http/run_stepped_bench.sh)。
 - 每 Worker 内存开销、连接上限、代理容量放大与调参决策树：[18-性能与容量规划](18-performance-capacity.md)。
 

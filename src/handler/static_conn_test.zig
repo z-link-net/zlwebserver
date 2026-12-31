@@ -6,6 +6,7 @@ const http_types = @import("../core/http_types.zig");
 const router_gen = @import("../router/router_gen.zig");
 const static_mod = @import("static.zig");
 const static_meta = @import("static_meta.zig");
+const range_response = @import("range_response.zig");
 const redirects_mod = @import("redirects.zig");
 const response_headers_mod = @import("response_headers.zig");
 const rewrites_mod = @import("rewrites.zig");
@@ -246,6 +247,70 @@ test "static_conn: unified H2/H3 path honours 304 and method semantics" {
     try std.testing.expect(hasHeader(res204.headers, "allow"));
 }
 
+test "static_conn: H1 static handler serves multipart/byteranges" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "multi.txt", .data = "0123456789" });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    var rx_buf: [64]u8 = undefined;
+    var tx_buf: [1024]u8 = undefined;
+    var ctx = makeCtx(sc, &arena, rx_buf[0..], tx_buf[0..]);
+    defer ctx.deinit();
+    ctx.path = "/multi.txt";
+    ctx.method = "GET";
+    ctx.range = "bytes=0-1,4-5";
+
+    StaticHandler.handle(&ctx, root);
+    try std.testing.expect(headerHas(&ctx, "206 Partial Content"));
+    try std.testing.expect(headerHas(&ctx, "Content-Type: multipart/byteranges; boundary=zlinkrange"));
+    try std.testing.expect(std.mem.startsWith(u8, ctx.tx_file_data, "--zlinkrange\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_file_data, "Content-Range: bytes 0-1/10\r\n\r\n01\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.tx_file_data, "Content-Range: bytes 4-5/10\r\n\r\n45\r\n") != null);
+}
+
+test "static_conn: unified path supports multi-range static responses" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "multi.txt", .data = "0123456789" });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.setStaticRoot(root);
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    const entries = [_]http_types.HeaderEntry{.{ .name = "range", .value = "bytes=0-1,4-5" }};
+    const req = http_types.HttpRequest{
+        .method = .GET,
+        .uri = "/multi.txt",
+        .version = .http2,
+        .headers = .{ .entries = &entries },
+    };
+    var res = http_types.HttpResponse{};
+    router_gen.dispatchUnifiedFor(sc, &req, &res);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    range_response.applyAlloc(arena.allocator(), &req, &res);
+    try std.testing.expectEqual(@as(u16, 206), res.status);
+    try std.testing.expect(std.mem.startsWith(u8, res.body, "--zlinkrange\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "Content-Range: bytes 0-1/10\r\n\r\n01\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "Content-Range: bytes 4-5/10\r\n\r\n45\r\n") != null);
+}
+
 fn hasHeader(entries: []const http_types.HeaderEntry, name: []const u8) bool {
     for (entries) |e| {
         if (std.ascii.eqlIgnoreCase(e.name, name)) return true;
@@ -395,6 +460,129 @@ test "static_conn: unified path negotiates gzip sidecar (H2/H3)" {
     try std.testing.expectEqualStrings("6", headerValue(res.headers, "content-length").?);
 }
 
+/// 用 std 解压器校验 gzip 实体，断言与原文一致。
+fn expectGunzip(plain: []const u8, encoded: []const u8) !void {
+    var reader: std.Io.Reader = .fixed(encoded);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var d = std.compress.flate.Decompress.init(&reader, .gzip, &window);
+    var out: [8192]u8 = undefined;
+    const n = try d.reader.readSliceShort(&out);
+    try std.testing.expectEqualStrings(plain, out[0..n]);
+}
+
+test "static_conn: runtime gzip compresses sidecar-less asset (H1)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "console.log('runtime gzip');\n" ** 64;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rt.js", .data = payload });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.runtime_compress_enabled = true;
+    sc.runtime_compress_min_bytes = 1;
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    var rx_buf: [64]u8 = undefined;
+    var tx_buf: [4096]u8 = undefined;
+    var ctx = makeCtx(sc, &arena, rx_buf[0..], tx_buf[0..]);
+    defer ctx.deinit();
+    ctx.path = "/rt.js";
+    ctx.accept_encoding = "gzip, deflate";
+
+    StaticHandler.handle(&ctx, root);
+    try std.testing.expect(headerHas(&ctx, "Content-Encoding: gzip"));
+    try std.testing.expect(headerHas(&ctx, "Vary: Accept-Encoding"));
+    const split = std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "\r\n\r\n").?;
+    const body = if (ctx.tx_file_data.len != 0) ctx.tx_file_data[ctx.tx_file_off..] else ctx.tx_buffer[split + 4 .. ctx.tx_len];
+    try std.testing.expect(body.len < payload.len);
+    try expectGunzip(payload, body);
+}
+
+test "static_conn: runtime compression skipped when client accepts no supported coding (H1)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "console.log('runtime gzip');\n" ** 64;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rt2.js", .data = payload });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.runtime_compress_enabled = true;
+    sc.runtime_compress_min_bytes = 1;
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    var rx_buf: [64]u8 = undefined;
+    var tx_buf: [4096]u8 = undefined;
+    var ctx = makeCtx(sc, &arena, rx_buf[0..], tx_buf[0..]);
+    defer ctx.deinit();
+    ctx.path = "/rt2.js";
+    ctx.accept_encoding = "deflate";
+
+    StaticHandler.handle(&ctx, root);
+    try std.testing.expect(!headerHas(&ctx, "Content-Encoding:"));
+    const split = std.mem.indexOf(u8, ctx.tx_buffer[0..ctx.tx_len], "\r\n\r\n").?;
+    const body = if (ctx.tx_file_data.len != 0) ctx.tx_file_data[ctx.tx_file_off..] else ctx.tx_buffer[split + 4 .. ctx.tx_len];
+    try std.testing.expectEqualStrings(payload, body);
+}
+
+test "static_conn: unified path runtime gzip marks body not stable (H2/H3)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "body { color: #333; }\n" ** 96;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rt.css", .data = payload });
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const sc = try a.create(server_context.ServerContext);
+    sc.* = .{};
+    sc.setStaticRoot(root);
+    sc.runtime_compress_enabled = true;
+    sc.runtime_compress_min_bytes = 1;
+    defer a.destroy(sc);
+    static_mod.initFileCacheFor(sc, a);
+    defer static_mod.deinitFileCacheFor(sc);
+
+    const entries = [_]http_types.HeaderEntry{.{ .name = "accept-encoding", .value = "gzip" }};
+    var req = http_types.HttpRequest{
+        .method = .GET,
+        .uri = "/rt.css",
+        .version = .http2,
+        .headers = .{ .entries = &entries },
+    };
+    var res = http_types.HttpResponse{};
+    router_gen.dispatchUnifiedFor(sc, &req, &res);
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expect(!res.body_stable);
+    try std.testing.expectEqualStrings("gzip", headerValue(res.headers, "content-encoding").?);
+    try std.testing.expect(res.body.len < payload.len);
+    try expectGunzip(payload, res.body);
+
+    // 304 走同一套编码协商：压缩表示的 ETag 与 identity 不同，不应误命中。
+    const meta = StaticHandler.getFileMetaFor(sc, root, "/rt.css").?;
+    var etag_buf: [64]u8 = undefined;
+    const etag = static_meta.makeEtag(meta.mtime, meta.size, &etag_buf);
+    const cond = [_]http_types.HeaderEntry{
+        .{ .name = "accept-encoding", .value = "gzip" },
+        .{ .name = "if-none-match", .value = etag },
+    };
+    req.headers = .{ .entries = &cond };
+    var res_if = http_types.HttpResponse{};
+    router_gen.dispatchUnifiedFor(sc, &req, &res_if);
+    try std.testing.expectEqual(@as(u16, 200), res_if.status);
+}
+
 test "static_conn: unified path serves configured redirect with location" {
     const a = std.testing.allocator;
     const sc = try a.create(server_context.ServerContext);
@@ -506,7 +694,7 @@ test "static_conn: unified path selects static root by Host" {
     static_mod.initFileCacheFor(sc, a);
     defer static_mod.deinitFileCacheFor(sc);
     sites_mod.resetForTestFor(sc);
-    try std.testing.expect(sites_mod.addFor(sc, "site.example", site_root));
+    try std.testing.expect(sites_mod.addFor(sc, "site.example", site_root, ""));
 
     const auth = [_]http_types.HeaderEntry{.{ .name = ":authority", .value = "site.example:443" }};
     var req = http_types.HttpRequest{ .method = .GET, .uri = "/s.txt", .version = .http2, .headers = .{ .entries = &auth } };

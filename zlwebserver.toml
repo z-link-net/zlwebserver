@@ -26,6 +26,8 @@ max_conns_per_worker = 32768
 # initial_rtt_ms = 2
 # max_ack_delay_ms = 1
 # ack_frequency = 4
+# enable_pacing = true
+# pacing_burst_packets = 1
 # initial_ptu = 1472
 # max_ptu = 1472
 
@@ -69,6 +71,8 @@ shm_magazine_batch_refill = 256
 # metrics_interval_ms = 1000
 # 每 N 个指标周期执行一次 malloc_trim（默认 5）
 # malloc_trim_every_ticks = 5
+# 活跃 TCP 连接下 worker 陷入内核睡眠前的自旋轮次（默认 32）
+# active_spin_count = 32
 # 排空阶段日志窗口/轮询粒度（毫秒，默认 100）
 # drain_poll_interval_ms = 100
 # 排空超时（秒，默认 5；env ZLWEBSERVER_DRAIN_TIMEOUT_SECS 优先）
@@ -98,18 +102,22 @@ key_file = "certs/server.key"
 # ocsp_file = "certs/ocsp.der"
 # 加密套件动态配置（可在运行时配置切换，严禁硬编码）：
 # 支持选项：
-#   - "aes_128_gcm"        (TLS_AES_128_GCM_SHA256: 硬件 AES-NI 加速，默认首选)
-#   - "aes_256_gcm"        (TLS_AES_256_GCM_SHA384: 256 位高强度硬件加速)
-#   - "chacha20_poly1305"  (TLS_CHACHA20_POLY1305_SHA256: 纯软件流式密码学最佳实践)
-#   - "sm4_gcm"            (TLCP/TLS1.3 SM4-GCM-SM3: 国家商用密码算法)
-#   - "mlkem768_x25519"    (TLS_MLKEM768_X25519_SHA256: NIST ML-KEM-768 + X25519 抗量子攻击混合后量子密码算法)
-cipher_suite = "aes_128_gcm"
+#   - "mlkem768_x25519"    (默认: NIST ML-KEM-768 + X25519 抗量子混合 KEX + AES-128-GCM)
+#   - "aes_128_gcm"        (可选: TLS_AES_128_GCM_SHA256 经典套件)
+#   - "aes_256_gcm"        (可选: TLS_AES_256_GCM_SHA384 经典套件)
+#   - "chacha20_poly1305"  (可选: TLS_CHACHA20_POLY1305_SHA256 经典套件)
+#   - "sm4_gcm"            (可选: TLCP/TLS1.3 SM4-GCM-SM3 国密套件)
+cipher_suite = "mlkem768_x25519"
 
 # [firewall]
 # enabled = true
 # blacklist = "192.0.2.10"
-# unknown_peer = "reject" # 默认 allow；reject 会拒绝无法提供 IPv4 身份的来源
+# allowlist = "" # 非空时仅允许命中项；未知身份一律拒绝
+# unknown_peer = "reject" # 默认 reject；allow 显式放行未知身份；enabled=false 时全部放行
 # max_entries = 1024 # 黑名单运行时容量上限（编译期容量 1024）
+# 注意：zlstack 后端 TCP accept 路径无对端身份（peer_known=false），
+#       blacklist 不生效；enabled=true 且 unknown_peer=reject（默认）或 allowlist 非空
+#       会拒绝全部请求，启动/热加载时会打印 [WARN] 提示。posix 后端按真实对端生效。
 
 # [guard]
 # enabled = true

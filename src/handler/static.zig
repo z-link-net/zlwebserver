@@ -9,6 +9,7 @@
 // - 支持 Keep-Alive 和 Connection: close 两种响应头部
 // - 自动生成 ETag（基于 mtime 和 size）和 Cache-Control 头部
 // - MIME 类型自动识别（html/css/js/octet-stream）
+// - 预压缩 sidecar 协商与运行期 br/zstd/gzip 兜底（runtime_compress.zig）
 // - 404/500 错误响应
 //
 // 工作流程：
@@ -24,8 +25,11 @@ const http_error = @import("../core/http_error.zig");
 const cache_mod = @import("static_cache.zig");
 const server_context = @import("../core/server_context.zig");
 const static_meta = @import("static_meta.zig");
+const http_types = @import("../core/http_types.zig");
+const range_response = @import("range_response.zig");
 const static_fs = @import("static_fs.zig");
 const response_headers = @import("response_headers.zig");
+const runtime_compress = @import("runtime_compress.zig");
 const build_options = @import("build_options");
 
 /// 小文件内联到 tx 缓冲的阈值（-Dstatic-inline-max-bytes）：命中时头部与正文
@@ -66,7 +70,6 @@ pub fn staticRoot() []const u8 {
 /// HTTP 响应全量缓存条目已移除（P0）：动态 Date/Last-Modified 与条件请求、
 /// Range 使「按文件缓存整段响应」不再安全/正确，改为每请求构造头部；
 /// 文件数据仍由 FileCache（mmap）承担，正文零拷贝路径不变。
-
 pub const StaticHandler = struct {
     /// 静态文件请求处理器入口
     /// 拼接根目录和请求路径，从缓存或文件系统加载文件并发送响应
@@ -132,10 +135,13 @@ pub const StaticHandler = struct {
         if (cache_mod.cacheFor(ctx.server_ctx)) |cache| {
             if (cache.getOrLoadFromFd(target_file, safe_fd, opened.stx)) |cf| {
                 // 头部的 MIME 依据原始请求路径，正文来自所选编码变体。
-                sendResponse(ctx, clean_path, cf.data, cf.size, cf.mtime, variant.coding);
+                const body = maybeCompress(ctx, clean_path, cf.data[0..cf.size], cf.mtime, variant.coding);
+                const compressed = body.data.ptr != cf.data.ptr;
+                sendResponse(ctx, clean_path, body.data, body.data.len, cf.mtime, body.coding);
                 // 明文 h1 大文件：保留已按 openat+O_NOFOLLOW 验证的 fd，发送阶段用
                 // sendfile(2) 代替 mmap 拷贝；fd 由 ctx 在响应完成/重置时关闭。
-                if (ctx.isPosix() and !ctx.is_tls and ctx.tx_file_data.len > 0) {
+                // 运行期压缩后正文在 arena 中，与文件偏移无对应关系，必须走普通 send。
+                if (!compressed and ctx.isPosix() and !ctx.is_tls and ctx.tx_file_data.len > 0 and ctx.tx_file_data.ptr == cf.data.ptr) {
                     ctx.tx_file_fd = safe_fd;
                     fd_owned = false;
                 }
@@ -170,7 +176,25 @@ pub const StaticHandler = struct {
             read_len += @intCast(n);
         }
         const st_mtime: i128 = @as(i128, opened.stx.mtime.sec) * std.time.ns_per_s + opened.stx.mtime.nsec;
-        sendResponse(ctx, clean_path, data[0..read_len], read_len, st_mtime, variant.coding);
+        const body = maybeCompress(ctx, clean_path, data[0..read_len], st_mtime, variant.coding);
+        sendResponse(ctx, clean_path, body.data, body.data.len, st_mtime, body.coding);
+    }
+
+    /// 运行期压缩（sidecar 未命中时的兜底）。
+    /// 返回实体与内容编码：压缩命中时实体改写为 arena 中的压缩字节，长度同时
+    /// 参与 Content-Length 与 ETag（故压缩表示与 identity 表示的 ETag 不同）。
+    const Body = struct { data: []const u8, coding: []const u8 };
+
+    fn maybeCompress(ctx: *ctx_mod.RequestContext, path: []const u8, data: []const u8, mtime: i128, coding_in: []const u8) Body {
+        if (coding_in.len != 0) return .{ .data = data, .coding = coding_in };
+        const got = runtime_compress.encodeOwned(ctx.arena.allocator(), ctx.server_ctx, .{
+            .accept_encoding = ctx.accept_encoding,
+            .mime = getMimeType(path),
+            .size = data.len,
+            .has_range = ctx.range.len != 0,
+            .key = .{ .ptr = @intFromPtr(data.ptr), .size = data.len, .mtime = mtime },
+        }, data) orelse return .{ .data = data, .coding = coding_in };
+        return .{ .data = got.data, .coding = got.coding };
     }
 
     /// 获取静态文件内容（用于统一路由如 HTTP/2、HTTP/3 分发）。
@@ -258,6 +282,7 @@ pub const StaticHandler = struct {
         match_path: []const u8,
         content_range: []const u8 = "",
         content_encoding: []const u8 = "",
+        content_type: []const u8 = "",
     };
 
     fn nowSecs() i64 {
@@ -322,7 +347,7 @@ pub const StaticHandler = struct {
         const reason: []const u8 = if (opts.status == 206) "Partial Content" else "OK";
         if (!h.put("HTTP/1.1 {d} {s}\r\n", .{ opts.status, reason })) return false;
         if (!putCommonHeaders(h, opts.date, opts.etag, opts.last_modified, opts.max_age)) return false;
-        if (!h.put("Content-Type: {s}\r\n", .{getMimeType(opts.path)})) return false;
+        if (!h.put("Content-Type: {s}\r\n", .{if (opts.content_type.len != 0) opts.content_type else getMimeType(opts.path)})) return false;
         if (!h.put("Content-Length: {d}\r\n", .{opts.content_length})) return false;
         if (opts.content_encoding.len != 0 and !h.put("Content-Encoding: {s}\r\n", .{opts.content_encoding})) return false;
         if (opts.content_range.len != 0 and !h.put("Content-Range: {s}\r\n", .{opts.content_range})) return false;
@@ -335,7 +360,7 @@ pub const StaticHandler = struct {
     /// 构造并写出静态响应（含条件请求 304 与单段 Range 206/416）。
     fn sendResponse(ctx: *ctx_mod.RequestContext, path: []const u8, data: []const u8, size: usize, mtime: i128, content_encoding: []const u8) void {
         var date_buf: [29]u8 = undefined;
-        const date = static_meta.formatHttpDate(nowSecs(), &date_buf);
+        const date = static_meta.formatHttpDateCached(nowSecs(), &date_buf);
         const mtime_secs: i64 = @intCast(@divFloor(mtime, std.time.ns_per_s));
         var lm_buf: [29]u8 = undefined;
         const last_modified = static_meta.formatHttpDate(mtime_secs, &lm_buf);
@@ -346,6 +371,69 @@ pub const StaticHandler = struct {
         if (conditionalHit(ctx, etag, mtime_secs)) {
             writeStatusHeaders(ctx, .{ .status = 304, .date = date, .etag = etag, .last_modified = last_modified, .max_age = max_age, .keep_alive = ctx.keep_alive, .server_ctx = ctx.server_ctx, .match_path = ctx.path, .content_encoding = content_encoding });
             return;
+        }
+
+        // 多段 Range：复用统一 range_response 生成 multipart，正文分配在请求 arena。
+        if (ctx.range.len != 0 and content_encoding.len == 0 and std.mem.indexOfScalar(u8, ctx.range, ',') != null) {
+            var ct_entries = [_]http_types.HeaderEntry{.{ .name = "content-type", .value = getMimeType(path) }};
+            var mresp = http_types.HttpResponse{
+                .status = 200,
+                .body = data[0..size],
+                .headers = &ct_entries,
+            };
+            range_response.applyRangeValueAlloc(ctx.arena.allocator(), ctx.range, &mresp);
+            if (mresp.status == 206) {
+                var multipart_ct: ?[]const u8 = null;
+                for (mresp.headers) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "content-type") and std.mem.startsWith(u8, h.value, "multipart/byteranges")) {
+                        multipart_ct = h.value;
+                    }
+                }
+                if (multipart_ct) |ct| {
+                    var hbuf2: [1024]u8 = undefined; // allow-hardcoded: 静态头含 [[headers]] 注入上限
+                    var h2 = HdrBuf{ .buf = &hbuf2 };
+                    if (writeFullHeader(&h2, .{
+                        .status = 206,
+                        .path = path,
+                        .date = date,
+                        .etag = etag,
+                        .last_modified = last_modified,
+                        .max_age = max_age,
+                        .content_length = mresp.body.len,
+                        .keep_alive = ctx.keep_alive,
+                        .server_ctx = ctx.server_ctx,
+                        .match_path = ctx.path,
+                        .content_encoding = content_encoding,
+                        .content_type = ct,
+                    }) and h2.off <= ctx.tx_buffer.len) {
+                        @memcpy(ctx.tx_buffer[0..h2.off], hbuf2[0..h2.off]);
+                        ctx.tx_len = h2.off;
+                        ctx.tx_off = 0;
+                        ctx.tx_file_data = if (ctx.isHead()) "" else mresp.body;
+                        ctx.tx_file_off = 0;
+                        ctx.tx_file_fd = -1;
+                        return;
+                    }
+                }
+            } else if (mresp.status == 416) {
+                var cr: []const u8 = "";
+                for (mresp.headers) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "content-range")) cr = h.value;
+                }
+                writeStatusHeaders(ctx, .{
+                    .status = 416,
+                    .date = date,
+                    .etag = etag,
+                    .last_modified = last_modified,
+                    .max_age = max_age,
+                    .keep_alive = ctx.keep_alive,
+                    .server_ctx = ctx.server_ctx,
+                    .match_path = ctx.path,
+                    .content_range = cr,
+                    .content_encoding = content_encoding,
+                });
+                return;
+            }
         }
 
         var body_start: usize = 0;
@@ -416,7 +504,7 @@ pub const StaticHandler = struct {
     /// OPTIONS：返回 Allow（GET/HEAD/OPTIONS）。
     pub fn sendAllowOptions(ctx: *ctx_mod.RequestContext) void {
         var date_buf: [29]u8 = undefined;
-        const date = static_meta.formatHttpDate(nowSecs(), &date_buf);
+        const date = static_meta.formatHttpDateCached(nowSecs(), &date_buf);
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "HTTP/1.1 204 No Content\r\n" ++
             "Date: {s}\r\nServer: zlwebserver\r\nAllow: {s}\r\n" ++
@@ -435,7 +523,7 @@ pub const StaticHandler = struct {
     /// 静态资源非 GET/HEAD/OPTIONS：405 + Allow。
     fn sendMethodNotAllowed(ctx: *ctx_mod.RequestContext) void {
         var date_buf: [29]u8 = undefined;
-        const date = static_meta.formatHttpDate(nowSecs(), &date_buf);
+        const date = static_meta.formatHttpDateCached(nowSecs(), &date_buf);
         var buf: [256]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "HTTP/1.1 405 Method Not Allowed\r\n" ++
             "Date: {s}\r\nServer: zlwebserver\r\nAllow: {s}\r\n" ++

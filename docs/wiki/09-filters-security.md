@@ -21,7 +21,7 @@ rate_limit 令牌桶的**接线层**（P1 修复：TokenBucketFilter 此前造�
 ## 3. Firewall L3/L4（[filter/firewall.zig](../../src/filter/firewall.zig)）
 
 - 对端 **IPv4 黑名单**（一期仅 IPv4），上限 `max_blacklist = 1024`，`parseIp4` 点分解析。
-- 判定接口：`allowCtx(ctx)`（H1/H2）、`allowPeer(ip4, peer_known)`（H3）；身份未知（`peer_known=false`）默认放行，`[firewall] unknown_peer="reject"` 且 `enabled=true` 时拒绝。zlstack 后端一期对端地址不可得，拒绝策略可能覆盖全部请求；无法表示为 IPv4 的来源亦同。
+- 判定接口：`allowCtx(ctx)`（H1/H2）、`allowPeer(ip4, peer_known)`（H3）；`[firewall] enabled=false`（默认）时全部放行；`enabled=true` 时身份未知（`peer_known=false`）按 `unknown_peer` 处理（默认 `"reject"`，显式 `"allow"` 才放行）。zlstack 后端在 daemon peer passthrough v2 下 IPv4/IPv6 对端可用；仅旧 daemon 连接为身份未知（blacklist 不生效，默认 `unknown_peer=reject`/非空 `allowlist` 会拒绝并打印 `[WARN]`）；无法表示为 IPv4/IPv6 的来源亦同。
 - 拒绝响应：H1 明文 `403 Forbidden` + close；H2/H3 帧内/结构化 403。
 - 默认 `enabled=false` 空表 → 恒允许。
 
@@ -54,8 +54,8 @@ firewall(403) → guard(429) → 路由/处理器
 |----|------|
 | guard per-IP | 默认槽表 4096、冲突探测 16 次后放弃（可配；新 IP 可能被误合并/放行，非安全承诺） |
 | firewall | 黑名单仅 IPv4；未知来源默认放行、可配置拒绝，zlstack 后端可能全部被拒绝 |
-| chunked 请求体 | 直接拒绝（`UnsupportedTransferEncoding` → H1 回 **411**），不支持 Transfer-Encoding 语义 |
-| TLS 客户端认证（mTLS） | 未见实现（TlsEngine 仅有服务端 handshake 路径） |
+| chunked 请求体 | 支持精确 `chunked` 解码（trailer 接受但不转发）；非 chunked/重复 TE → **411**，TE+CL → **400**；chunk 大小/终止符/总长严格校验 |
+| TLS 客户端认证（mTLS） | 已实现：`[tls].client_auth = "require"` + `client_ca_file`，覆盖 TCP/TLS 与 HTTP/3/QUIC（QUIC 握手 provider 校验客户端 Certificate/CertificateVerify/Finished） |
 | 请求头直通上限 | H3 dispatch 64 条（超出截断丢弃，防御性） |
 
 ## 相关页面

@@ -23,9 +23,10 @@ const default_per_ip_probe_limit: usize = 16;
 const TOKENS_MASK: u64 = 0xFFFF_FFFF;
 const LAST_FILL_SHIFT: u6 = 32;
 
-/// 单个对端 IP 的令牌桶（全原子，无锁）。ip4==0 视为空槽。
+/// 单个对端 IP 的令牌桶（全原子，无锁）。key==0 视为空槽。
+/// IPv4 直接用网络序 u32 值作键；IPv6 用 64 位 Wyhash（保证非 0）作键。
 const PerIpEntry = struct {
-    ip4: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    key: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// packed：低 32 位 tokens(*1000)，高 32 位 last_fill_ms
     state: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
@@ -89,7 +90,7 @@ pub const Guard = struct {
         normalized = pow2;
         if (normalized != self.per_ip_slots_active) {
             for (&self.per_ip_table) |*entry| {
-                entry.ip4.store(0, .monotonic);
+                entry.key.store(0, .monotonic);
                 entry.state.store(0, .monotonic);
             }
             self.per_ip_slots_active = normalized;
@@ -97,8 +98,8 @@ pub const Guard = struct {
         self.per_ip_probe_limit = @min(@max(probe, 1), 128);
     }
 
-    inline fn perIpIdx(self: *const Guard, ip4: u32) usize {
-        var h = ip4 *% 0x9E37_79B1;
+    inline fn perIpIdx(self: *const Guard, key: u64) usize {
+        var h = key *% 0x9E37_79B1;
         h ^= h >> 16;
         return @intCast(h & (self.per_ip_slots_active - 1));
     }
@@ -131,18 +132,18 @@ pub const Guard = struct {
         }
     }
 
-    /// per-IP 判定：未启用(rate<=0)或身份未知(ip4==0) → 放行；探测耗尽(过载) → 放行(不误杀)。
-    pub fn allowPerIp(self: *Guard, ip4: u32) bool {
+    /// per-IP 判定（显式 64 位键）：未启用/键为 0 → 放行；探测耗尽(过载) → 放行(不误杀)。
+    fn allowPerIpKey(self: *Guard, raw_ip_key: u64) bool {
         if (self.per_ip_rate <= 0.0) return true;
-        if (ip4 == 0) return true;
+        const ip_key: u64 = if (raw_ip_key == 0) 0x9E3779B97F4A7C15 else raw_ip_key;
         const now_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(time_util.nanoTimestamp(), std.time.ns_per_ms))));
-        const base = self.perIpIdx(ip4);
+        const base = self.perIpIdx(ip_key);
         var probe: usize = 0;
         while (probe < self.per_ip_probe_limit) : (probe += 1) {
             const slot = &self.per_ip_table[(base + probe) % self.per_ip_slots_active];
-            const cur = slot.ip4.load(.acquire);
+            const cur = slot.key.load(.acquire);
             if (cur == 0) {
-                if (slot.ip4.cmpxchgStrong(0, ip4, .acq_rel, .monotonic) == null) {
+                if (slot.key.cmpxchgStrong(0, ip_key, .acq_rel, .monotonic) == null) {
                     // 认领成功：填充初始满桶，直接消耗一个令牌
                     slot.state.store((@as(u64, now_ms) << LAST_FILL_SHIFT) | (self.per_ip_capacity -| 1000), .release);
                     _ = self.per_ip_allowed.fetchAdd(1, .monotonic);
@@ -150,16 +151,35 @@ pub const Guard = struct {
                 }
                 continue; // 竞争失败：重读本槽（下一轮处理他方写入的同一 ip 或不同 ip）
             }
-            if (cur == ip4) return self.drainPerIpSlot(slot, now_ms);
+            if (cur == ip_key) return self.drainPerIpSlot(slot, now_ms);
         }
         _ = self.per_ip_allowed.fetchAdd(1, .monotonic);
         return true;
     }
 
+    /// per-IP 判定（IPv4 兼容入口）：未启用(rate<=0)放行；未知身份共用限流桶。
+    pub fn allowPerIp(self: *Guard, ip4: u32) bool {
+        return self.allowPerIpKey(ip4);
+    }
+
+    /// 统一地址 per-IP 判定（IPv4 用原值，IPv6 用 Wyhash 非零键；未知身份共用未知桶）。
+    pub fn allowPerIpAddr(self: *Guard, addr: ?@import("../core/ip_acl.zig").IpAddr, known: bool) bool {
+        if (!known) return self.allowPerIpKey(0);
+        const a = addr orelse return self.allowPerIpKey(0);
+        return switch (a) {
+            .v4 => |ip4| self.allowPerIpKey(ip4),
+            .v6 => |ip6| blk: {
+                var key = std.hash.Wyhash.hash(0, &ip6);
+                if (key == 0) key = 1;
+                break :blk self.allowPerIpKey(key);
+            },
+        };
+    }
+
     /// H1 pipeline 判定：全局令牌桶 + per-IP 令牌桶串联（各自默认关闭时恒允许）。
     pub fn allowRequest(self: *Guard, ctx: *ctx_mod.RequestContext) bool {
         if (!self.allowGlobal()) return false;
-        if (!self.allowPerIp(ctx.peer_ip4)) return false;
+        if (!self.allowPerIpAddr(ctx.peerAddr(), ctx.peer_known)) return false;
         return true;
     }
 };
@@ -231,4 +251,13 @@ test "guard: per-IP capacity and probe limits are clamped" {
     g.configurePerIp(1000.0, 1000.0);
     try std.testing.expect(g.allowPerIp(0x0A000001));
     try std.testing.expect(g.allowPerIp(0x0A000002));
+}
+
+test "guard: unknown peer identity shares the per-IP limiter bucket" {
+    var g = Guard{};
+    g.configurePerIp(1.0, 1.0);
+    defer g.configurePerIp(0, 0);
+    try std.testing.expect(g.allowPerIpAddr(null, false));
+    try std.testing.expect(!g.allowPerIpAddr(null, false));
+    try std.testing.expect(!g.allowPerIp(0));
 }

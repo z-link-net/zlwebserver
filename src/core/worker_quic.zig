@@ -149,16 +149,17 @@ fn runQuicCleanup(comptime Net: type, self: anytype, engine: QuicEngineV2, now: 
 /// B5 TX 观测：每秒转储进程级 QUIC offer/commit/pacing/cwnd 门控计数，
 /// 证实限速/饱和负载下 pacing 是否真正门控 TX（计数仅观测，不改行为）。
 /// 计数为进程级聚合（跨本 App 全部 worker），各 worker 报出同值。
+/// 默认关闭，需显式设置 ZLWEBSERVER_QUIC_TX_DIAG 才输出；仅在秒级窗口查询环境变量。
 fn dumpQuicTxDiag(comptime Net: type, self: anytype, now: i128) void {
     _ = Net;
-    if (now - self.last_quic_tx_diag_ns >= std.time.ns_per_s) {
-        self.last_quic_tx_diag_ns = now;
-        const c = zlcore.quic.zlquic.engine.native.txCountersSnapshot();
-        std.log.warn("[QUIC_TX_DIAG] w={d} offered={d} committed={d} short_writes={d} pacing_gated={d} cwnd_gated={d} poll_calls={d} poll_empty={d} polled_connections={d} expiry_connections={d} app_limited_signals={d}", .{
-            self.cpu_id,  c.offered,    c.committed,          c.offered -| c.committed, c.pacing_gated,        c.cwnd_gated,
-            c.poll_calls, c.poll_empty, c.polled_connections, c.expiry_connections,     c.app_limited_signals,
-        });
-    }
+    if (now - self.last_quic_tx_diag_ns < std.time.ns_per_s) return;
+    self.last_quic_tx_diag_ns = now;
+    if (std.c.getenv("ZLWEBSERVER_QUIC_TX_DIAG") == null) return;
+    const c = zlcore.quic.zlquic.engine.native.txCountersSnapshot();
+    std.log.warn("[QUIC_TX_DIAG] w={d} offered={d} committed={d} short_writes={d} pacing_gated={d} cwnd_gated={d} poll_calls={d} poll_empty={d} polled_connections={d} expiry_connections={d} app_limited_signals={d}", .{
+        self.cpu_id,  c.offered,    c.committed,          c.offered -| c.committed, c.pacing_gated,        c.cwnd_gated,
+        c.poll_calls, c.poll_empty, c.polled_connections, c.expiry_connections,     c.app_limited_signals,
+    });
 }
 
 const testing = std.testing;

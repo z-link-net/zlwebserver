@@ -222,18 +222,21 @@ pub const Decoder = struct {
             return .{ .value = value, .consumed = pos };
         }
 
-        // 多字节编码
-        var shift: u6 = 0;
+        // 多字节编码（使用 usize 计数，避免 u6 自增回绕）。
+        var shift: usize = 0;
         while (pos < buf.len) {
+            if (shift >= 64) return error.HpackIntegerOverflow;
             const byte = buf[pos];
             pos += 1;
-            value += @as(u64, byte & 0x7F) << shift;
-            shift += 7;
+            const chunk: u64 = byte & 0x7F;
+            if (shift == 63 and chunk > 1) return error.HpackIntegerOverflow;
+            const part: u64 = chunk << @intCast(shift);
+            value = std.math.add(u64, value, part) catch return error.HpackIntegerOverflow;
 
             if ((byte & 0x80) == 0) {
                 return .{ .value = value, .consumed = pos };
             }
-
+            shift += 7;
             if (shift >= 64) return error.HpackIntegerOverflow;
         }
 
@@ -248,10 +251,10 @@ pub const Decoder = struct {
 
         const huffman_encoded = (buf[0] & 0x80) != 0;
         const len_result = try decodeInt(buf, 7);
+        if (len_result.value > buf.len) return error.HpackIncomplete;
         const str_len: usize = @intCast(len_result.value);
         const data_start = len_result.consumed;
-
-        if (data_start + str_len > buf.len) return error.HpackIncomplete;
+        if (data_start > buf.len or str_len > buf.len - data_start) return error.HpackIncomplete;
 
         const str_data = buf[data_start .. data_start + str_len];
 
@@ -273,6 +276,7 @@ pub const Decoder = struct {
     pub fn decode(self: *Decoder, block: []const u8, headers: []HeaderField) !usize {
         var pos: usize = 0;
         var header_count: usize = 0;
+        var saw_field = false;
 
         while (pos < block.len) {
             const b = block[pos];
@@ -281,19 +285,23 @@ pub const Decoder = struct {
                 const r = try decodeIndexedField(self, block, pos, headers, header_count);
                 pos = r.pos;
                 header_count = r.header_count;
+                saw_field = true;
             } else if (b & 0x40 != 0) {
                 // §6.2.1 带增量索引的字面值头部字段
                 const r = try decodeLiteralIncremental(self, block, pos, headers, header_count);
                 pos = r.pos;
                 header_count = r.header_count;
+                saw_field = true;
             } else if (b & 0x20 != 0) {
-                // §6.3 动态表大小更新
+                // §6.3 动态表大小更新：RFC 7541 §4.2 仅允许出现在 header block 开头
+                if (saw_field) return error.HpackInvalidTableUpdate;
                 pos = try decodeTableSizeUpdate(self, block, pos);
             } else {
                 // §6.2.2/§6.2.3 不带索引/永不索引的字面值头部字段
                 const r = try decodeLiteralNoIndex(self, block, pos, headers, header_count);
                 pos = r.pos;
                 header_count = r.header_count;
+                saw_field = true;
             }
         }
 
@@ -667,4 +675,14 @@ test "hpack: HPACK size update within limit shrinks and evicts" {
     try std.testing.expect(dec.dyn_max_size <= max_table_size);
     try std.testing.expect(dec.dyn_current_size <= dec.dyn_max_size);
     dec.reset();
+}
+
+test "hpack: dynamic table size update only allowed at block start" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var dec = Decoder.init(arena.allocator());
+    var headers: [8]HeaderField = undefined;
+
+    try std.testing.expectEqual(@as(usize, 1), try dec.decode(&[_]u8{ 0x20, 0x82 }, &headers));
+    try std.testing.expectError(error.HpackInvalidTableUpdate, dec.decode(&[_]u8{ 0x82, 0x20 }, &headers));
 }

@@ -12,7 +12,7 @@ const server_context = @import("../core/server_context.zig");
 pub const Match = struct { to: []const u8, status: u16, prefix_len: usize };
 
 pub fn addFor(server_ctx: *server_context.ServerContext, from: []const u8, to: []const u8, status: u16) bool {
-    const s = &server_ctx.redirects;
+    const s = &server_ctx.tablesMut().redirects;
     if (from.len == 0 or from[0] != '/' or to.len == 0) return false;
     if (s.count >= server_context.max_redirects) return false;
     if (s.from_used + from.len > s.from_pool.len) return false;
@@ -40,7 +40,7 @@ fn segMatch(path: []const u8, from: []const u8) bool {
 
 /// 最长前缀匹配；无命中返回 null。
 pub fn matchFor(server_ctx: *const server_context.ServerContext, path: []const u8) ?Match {
-    const s = &server_ctx.redirects;
+    const s = &server_ctx.tables().redirects;
     var best: ?Match = null;
     var i: usize = 0;
     while (i < s.count) : (i += 1) {
@@ -54,7 +54,7 @@ pub fn matchFor(server_ctx: *const server_context.ServerContext, path: []const u
 }
 
 pub fn resetForTestFor(server_ctx: *server_context.ServerContext) void {
-    const s = &server_ctx.redirects;
+    const s = &server_ctx.tablesMut().redirects;
     s.count = 0;
     s.from_used = 0;
     s.to_used = 0;

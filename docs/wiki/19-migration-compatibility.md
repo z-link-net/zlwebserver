@@ -43,7 +43,7 @@
 | 能力 | posix（`kernel`/`posix`） | zlstack 直连（`user-direct`） | 解耦适配器（`user`） |
 |------|---------------------------|-------------------------------|------------------------|
 | `connectAsync`（**反向代理必需**） | ✅ [posix/socket.zig](../../../zlcore/src/impl/posix/socket.zig) `connectAsync` | ❌ 仅 `connect` | ✅ [decouple_adapter.zig](../../src/core/decouple_adapter.zig) `connectAsync` |
-| `peerAddr`（防火墙/按 IP 限流） | ✅ 真实对端 IP | ⚠️ 方法存在但一期返回 null → 一律放行 | ❌ 无该方法 |
+| `peerAddr`（防火墙/按 IP 限流） | ✅ 真实对端 IP | ✅ 协商 peer passthrough v2 后返回 IPv4/IPv6；旧 daemon 返回 null | ❌ 无该方法 |
 | `handoffTakeover`（滚动接管） | ❌ | ✅ | ✅ |
 | `setZeroCopyTx`（UMEM 零拷贝发） | ❌ | ✅ | ❌ |
 | `getWorkersCount`（拓扑对齐） | ✅ | ✅ | ❌（按 `workers` 配置） |
@@ -51,21 +51,21 @@
 
 **选型结论**：
 - 要**反向代理** → 只能 `user` 或 `posix`；`user-direct` 下所有代理请求 fail-closed 502（日志 `Proxy: 后端缺少 connectAsync`）。
-- 要**IP 封禁/按 IP 限流** → 必须 `posix`（zlstack 后端 `peer_known=false`）。
+- 要**IP 封禁/按 IP 限流** → `posix` 或新 daemon 的 zlstack（peer passthrough v2，IPv4/IPv6 均支持）；仅旧 daemon 需 `posix`。
 - 要**零拷贝发送** → 只有 `user-direct`。
 
 ## 5. 客户端/上层可观察的契约变化
 
 | 契约 | 当前行为 | 迁移影响 |
 |------|----------|----------|
-| 静态资源条件请求 | **不返回 304**（无 `Last-Modified`） | 依赖 304 省流量的客户端需自行用 `ETag`/本地缓存 |
-| 静态响应头 | 无 `Alt-Svc`、无 `Date`/`Server`/`Vary` | CDN/探针不要依赖这些头 |
-| 路由响应 vs 静态响应 | 路由模板带 `Alt-Svc`，静态不带 | H3 发现要靠先访问路由路径 |
-| 方法语义 | 任意方法按 path 路由，`HEAD` 也返回 body；无 405 | 健康检查用 `HEAD` 会读到 body |
-| HTTP/2 明文 | 仅 prior knowledge，**无 h2c Upgrade** | 客户端需 `--http2-prior-knowledge` |
-| HTTP/2 并发流 | 16（编译期 `h2_max_streams`） | 高并发客户端需增加连接数 |
-| 代理在 H2/H3 | 命中 `[proxy]` 前缀**同步 502** | 网关型用法必须 H1 或前置 L7 |
-| 请求体定界 | 仅 `Content-Length`；单独 chunked → **411**，TE+CL/CL 冲突/obs-fold → 400 | 旧构建（≤2026-10-24）对这些请求是**静默断连无响应**，升级后客户端会收到显式 4xx，需确认探针/网关能处理 411 |
+| 静态资源条件请求 | **支持 304 / 206 / 416**（`ETag`/`Last-Modified`/单段 `Range`，三协议一致；单段 Range 亦覆盖 H2/H3 内置/动态与 H1 内置路由） | 校验器按所选表示（identity 与压缩变体 ETag 不同）；代理路径透传上游 206，不二次切片 |
+| 静态响应头 | 带 `Date`/`Server`/`Vary`/`ETag`/`Last-Modified`/`Accept-Ranges`/`Cache-Control`；H1 静态不带 `Alt-Svc`，H2/H3 统一静态路径带 `alt-svc` | CDN/探针可按这些头做缓存与协商 |
+| 路由响应 vs 静态响应 | H1 路由模板带 `Alt-Svc`、静态不带；H2/H3 两者均带 `alt-svc` | H1 下 H3 发现可先访问路由路径 |
+| 方法语义 | 静态资源非 GET/HEAD 回 405 + `Allow`、`OPTIONS` 回 `Allow`；`HEAD` 三协议只回头部（保留 `Content-Length`）；精确路由仍按 path 不按方法分派 | 健康检查 `HEAD` 不再读到 body |
+| HTTP/2 明文 | 支持 prior knowledge 与 **h2c Upgrade**（无请求体 + `HTTP2-Settings`） | 不支持的旧客户端仍可 `--http2-prior-knowledge` |
+| HTTP/2 并发流 | 默认 16，编译期 `-Dh2-max-streams`（上限 128），运行期 `[tuning].h2_max_streams` 只能下调 | 高并发客户端需增加连接数或调大编译期容量 |
+| 代理在 H2/H3 | H1/H2/H3 下游均支持反向代理（均可回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游，`h3://` 仅 IPv4、worker 内按节点复用 QUIC 会话；H2 与 H3 下游 → H2/H2C/TLS H2 上游均走会话池与建连合并，H1/TLS H1 上游每流一条连接；H2/H3 下游代理支持小定长可压缩响应压缩） | H3 下游支持 RFC 9220 WebSocket 隧道（仅 native QUIC 引擎，回源 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游；H1/H2 下游 WS 回源 `h3://` 亦支持） |
+| 请求体定界 | `Content-Length` 或精确 `chunked`；非 chunked/重复 TE → **411**，TE+CL/CL 冲突/obs-fold → 400 | 旧构建（≤2026-10-24）对这些请求是**静默断连无响应**，升级后客户端会收到显式 4xx，需确认探针/网关能处理 411 |
 | TLS 证书来源 | 使用 `[tls].cert_file/key_file` 配置证书（经 `quic_credentials.create` 加载并参与握手） | 迁移后用 `openssl s_client` 核对实际出示证书的 CN 与配置一致（[20](20-security-hardening.md) §3） |
 | 错误响应 | 一律 `Connection: close` | 客户端需支持错误后重连 |
 | 超限 | 头 >16KB 或体 >1MB → 413 | 大表单/大 JSON 需调 `max_body_bytes`（可热更） |

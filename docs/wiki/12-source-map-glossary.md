@@ -8,7 +8,7 @@
 
 ## 1. 全量源码地图（114 文件 / 24,766 行）
 
-> 注：本页行数为当前源码全量重测（2026-12-05）。为打破循环依赖新增 `core/worker_base.zig` 与 `core/worker_ops_test.zig`；为控制文件规模将配置测试拆到 `core/config_test.zig`；为收敛 H1/H2/H3 重复预检新增 `filter/preflight.zig`；入口层 `main.zig` 拆为 `main_env.zig`（环境/配置）、`main_boot.zig`（启动装配）、`main_lifecycle.zig`（信号/主循环/关停）、`main_test.zig`（测试）；`pipeline.zig` 的采样/阶段时钟等冷辅助外提为 `pipeline_stats.zig`，测试外提为 `pipeline_test.zig`（热路径状态机不跨文件）。`io.zig`、`logger_thread.zig`、`sm_crypto.zig`、`radix_router.zig`、`plugins.zig`、`task_pool.zig` **保留为未接线模块**（无生产调用方；已纳入 `main.zig` 测试聚合的编译见证，见 §1.1 说明）。原 `comptime/dummy_zlquic.zig` 桩与未使用的 `build_options_witness.zig` 已删除，QUIC 凭证加载在 `core/quic_credentials.zig`。P3 进一步拆分：`config.zig` 的值类型外提为 `core/config_types.zig`；`tls_engine.zig` 的握手/记录层/测试分别外提为 `tls_engine_handshake.zig`、`tls_engine_io.zig`、`tls_engine_test.zig`；`pipeline_test.zig` 与 `worker_test.zig` 共用 `core/test_mock_net.zig`。随后 P0/P1 继续拆分：解耦 accept/出站、UDP 路由、HTTP/2 session（constants/stream/response/frames）与 pipeline 的 TLS/H2 冷分支外提。
+> 注：本页行数为当前源码全量重测（2026-12-05）。为打破循环依赖新增 `core/worker_base.zig` 与 `core/worker_ops_test.zig`；为控制文件规模将配置测试拆到 `core/config_test.zig`；为收敛 H1/H2/H3 重复预检新增 `filter/preflight.zig`；入口层 `main.zig` 拆为 `main_env.zig`（环境/配置）、`main_boot.zig`（启动装配）、`main_lifecycle.zig`（信号/主循环/关停）、`main_test.zig`（测试）；`pipeline.zig` 的采样/阶段时钟等冷辅助外提为 `pipeline_stats.zig`，测试外提为 `pipeline_test.zig`（热路径状态机不跨文件）。`io.zig`、`logger_thread.zig`、`sm_crypto.zig`、`plugins.zig`、`task_pool.zig` **保留为未接线模块**（无生产调用方；已纳入 `main.zig` 测试聚合的编译见证，见 §1.1 说明）。原 `comptime/dummy_zlquic.zig` 桩与未使用的 `build_options_witness.zig` 已删除，QUIC 凭证加载在 `core/quic_credentials.zig`。P3 进一步拆分：`config.zig` 的值类型外提为 `core/config_types.zig`；`tls_engine.zig` 的握手/记录层/测试分别外提为 `tls_engine_handshake.zig`、`tls_engine_io.zig`、`tls_engine_test.zig`；`pipeline_test.zig` 与 `worker_test.zig` 共用 `core/test_mock_net.zig`。随后 P0/P1 继续拆分：解耦 accept/出站、UDP 路由、HTTP/2 session（constants/stream/response/frames）与 pipeline 的 TLS/H2 冷分支外提。
 
 ### 1.1 src 根与编译期门面（6 文件 / 1,240 行）
 
@@ -49,7 +49,12 @@
 | [http_error.zig](../../src/core/http_error.zig) | 140 | 统一 H1 错误响应构造（403/404/411/413/429/500/502，含截断降级） |
 | [config_test.zig](../../src/core/config_test.zig) | 534 | 配置解析/校验/死配置告警测试（自 config.zig 拆出） |
 | [worker_ops_accept.zig](../../src/core/worker_ops_accept.zig) | 367 | accept 操作群（Phase1/2 外提；self 采用 anytype） |
-| [worker_ops_proxy.zig](../../src/core/worker_ops_proxy.zig) | 297 | 代理建桥/502/diag 转储操作群 |
+| [worker_ops_proxy.zig](../../src/core/worker_ops_proxy.zig) | 1013 | 代理建桥/502/diag 转储操作群；H2 流级代理建连/事件/推进（`startH2ProxyConnect`/`serviceH2Proxy`） |
+| [h2_proxy.zig](../../src/core/h2_proxy.zig) | 553 | H2 下游代理 Link：H1 响应解析成帧、窗口/容量背压、502/504/413 收尾；`clearLinkSlot` 维护 h2_links 弱指针不变式 |
+| [client_session.zig](../../src/protocol/http2/client_session.zig) | 1004 | H2 回源多流会话（连接复用）：共享 HPACK、每流 H1↔H2 翻译、按流/连接窗口归还、trailers、RST/GOAWAY |
+| [proxy_request.zig](../../src/handler/proxy_request.zig) | 153 | H2 请求 → H1 请求字节（伪头还原、逐跳头剥离、重算 Content-Length） |
+| [response_parse.zig](../../src/protocol/http1/response_parse.zig) | 524 | 上游 H1 响应增量解析（CL/chunked/until-close，走私与截断拒绝） |
+| [response_write.zig](../../src/protocol/http1/response_write.zig) | 191 | H1 响应序列化：有 trailers 时强制 chunked 并输出尾块，HEAD 保持 GET 等价 framing，头名/值 CRLF 注入校验 |
 | [worker_ops_send.zig](../../src/core/worker_ops_send.zig) | 269 | 发送/flush/完成操作群（含 logComplete 接线） |
 | [worker_ops_init.zig](../../src/core/worker_ops_init.zig) | 378 | 初始化/NUMA/env 超时注入/readStatsErased（引擎构造经 zlcore.quic.createEngine） |
 | [worker_ops_udp.zig](../../src/core/worker_ops_udp.zig) | 232 | UDP/QUIC 入站批处理与出站排空（路由决策已外提，符号 re-export） |
@@ -91,7 +96,7 @@
 | [pipeline/context.zig](../../src/pipeline/context.zig) | 693 | 生产 | RequestContext（零拷贝/跨 recv 累积缓冲/KA/H2 流槽 h2_max_streams=16） |
 | [pipeline/state.zig](../../src/pipeline/state.zig) | 39 | 生产 | ConnectionState 14 态唯一定义源（叶子模块） |
 | [router/router_gen.zig](../../src/router/router_gen.zig) | 406 | 生产 | Wyhash 编译期路由表 3 条 + notFound 分发契约 + dispatchUnified |
-| [router/radix_router.zig](../../src/router/radix_router.zig) | 215 | **未接线（保留）** | Radix Tree + 参数捕获（仅测试 import，无生产调用方） |
+| [router/radix_router.zig](../../src/router/radix_router.zig) | — | **已接线** | Radix Tree + 参数捕获（`[[routes]]` → dynamic_routes） |
 
 ### 1.4 protocol/（18 文件 / 4,398 行）
 
@@ -100,8 +105,8 @@
 | [http2/session.zig](../../src/protocol/http2/session.zig) | 166 | 前导码、帧循环、缓冲紧凑与对外 API re-export（帧处理/流控/流槽位已外提） |
 | [http2/session_constants.zig](../../src/protocol/http2/session_constants.zig) | 53 | 前导码、帧上限、流控阈值、错误码与 SETTINGS 帧常量 |
 | [http2/session_stream.zig](../../src/protocol/http2/session_stream.zig) | 37 | 流槽位查找、打开/复用与回收 |
-| [http2/session_response.zig](../../src/protocol/http2/session_response.zig) | 185 | 帧写出、HPACK 状态码、发送/接收窗口与滞留响应体冲刷 |
-| [http2/session_frames.zig](../../src/protocol/http2/session_frames.zig) | 389 | HEADERS 解码派发与 SETTINGS/PING/DATA/WINDOW_UPDATE/RST_STREAM 处理 |
+| [http2/session_response.zig](../../src/protocol/http2/session_response.zig) | 509 | 帧写出、HPACK 状态码、发送/接收窗口、滞留响应体冲刷与增量写帧（`writeHeadersBlock`/`streamData`/`endStream`） |
+| [http2/session_frames.zig](../../src/protocol/http2/session_frames.zig) | 579 | HEADERS 解码派发（命中代理前缀转流级回源）与 SETTINGS/PING/DATA/WINDOW_UPDATE/RST_STREAM 处理 |
 | [http2/session_test.zig](../../src/protocol/http2/session_test.zig) | 632 | HTTP/2 会话 17 个集成测试与帧构造辅助（自 session.zig 外迁） |
 | [tls/tls_engine.zig](../../src/protocol/tls/tls_engine.zig) | 235 | TlsEngine 门面：状态结构/64 分片/生命周期访问器（握手与记录层已外提，方法签名不变） |
 | [tls/tls_engine_handshake.zig](../../src/protocol/tls/tls_engine_handshake.zig) | 211 | TLS 1.3 握手状态机：setup 凭据、ClientHello、Client Finished、KeyUpdate |
@@ -158,7 +163,7 @@
 | [zlwebserver.toml](../../zlwebserver.toml) | 8 worker / TLS 启用 / tuning 深调的生产形态样例 |
 | [www/](../../www/) | 默认静态根（index.html、style.css） |
 | [certs/](../../certs/) | 自签测试证书（CN=TEST-ONLY-INSECURE-localhost） |
-| `start_webserver.sh` / `run_bench.sh` / `bench_af_xdp.sh` / `bench_tap_vs_xdp.sh` / `scripts/proxy_e2e_check.sh` | 启停与验证脚本（[10](10-observability-operations.md) §7） |
+| `start_webserver.sh` / `run_bench.sh` / `bench_af_xdp.sh` / `bench_tap_vs_xdp.sh` / `scripts/proxy_e2e_check.sh` | 启停与验证脚本（[10](10-observability-operations.md) §7）；`bench_af_xdp.sh` 为参数化安全版（隔离 pin 目录、管理网卡护栏，语法/护栏自检见 `scripts/check_bench_scripts.sh`） |
 | [docs/](../) | 本 wiki 之前的主题文档（guide/architecture/config/operations/tuning/proxy 设计/接口对齐/数据流，中英双份） |
 
 ## 3. 术语表
@@ -175,7 +180,7 @@
 | **Bridge / 建桥** | 代理场景下游↔上游裸字节透传通道；`ProxyConnecting`→`Bridged` 两态 |
 | **Fail-safe 默认** | 新能力段默认 `enabled=false`，零配置零行为变化的接线纪律 |
 | **延迟一代回收** | ConfigManager reload 后旧配置保留至下次 reload 才释放，规避并发读 UAF |
-| **TARGET / 未接线** | 已实现但生产数据面无调用方的能力（`radix_router`、`plugins`、`task_pool` 等），保留作后续脚手架，严禁在文档中宣称可用；清单与风险见 [15-限制与路线图](15-limitations-roadmap.md) |
+| **TARGET / 未接线** | 已实现但生产数据面无调用方的能力（`plugins`、`task_pool` 等），保留作后续脚手架，严禁在文档中宣称可用；清单与风险见 [15-限制与路线图](15-limitations-roadmap.md) |
 | **Alt-Svc** | H3 通告响应头（`h3=":port"`），随 `quic_port` 配置重渲染 |
 | **P0/P1/P2-fix 标记** | 源码注释中的缺陷等级与修复溯源标记（性能/正确性/工程性分级） |
 

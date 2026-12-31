@@ -11,7 +11,7 @@
 | 过滤器 Filter | [pipeline.zig](../../src/pipeline/pipeline.zig) 固定接线点 | 编译期（直接调用，无动态注册） | struct 静态方法 |
 | 网络后端 Net | `Worker(comptime Net)` 泛型 | 编译期单态化 | 鸭子类型 + 编译期签名断言 |
 | 配置字段 | [config.zig](../../src/core/config.zig) TOML 解析器 | 启动期（部分支持 SIGHUP 热更） | struct 字段 + 解析分支 |
-| 路由树（参数捕获） | [radix_router.zig](../../src/router/radix_router.zig) | **未接线（保留）** | `addRoute` / `match` |
+| 路由树（参数捕获） | [radix_router.zig](../../src/router/radix_router.zig) | ✅ 已接线 | `[[routes]]` → `addRouteWithData` / `matchData` |
 
 关键结论：本仓库的 A 层（Filter/Handler）**没有运行时插件注册表**。过滤器与处理器都是编译期硬接线（`@import` + 直接调用），新增能力必须改源码并重编；[filter/plugins.zig](../../src/filter/plugins.zig) 的 Auth/Compression 只是演示，无任何生产调用方。
 
@@ -139,7 +139,7 @@ pub const UnifiedHandlerFn = *const fn (req: *const http_types.HttpRequest, resp
 
 | 模块 | 接口 | 实测状态 |
 |------|------|----------|
-| [radix_router.zig](../../src/router/radix_router.zig) | `init(Allocator)`、`deinit()`、`addRoute(path, HandlerFn)`、`match(*RequestContext) bool` | 仅测试 import；生产路由仍用 comptime Wyhash 表 |
+| [radix_router.zig](../../src/router/radix_router.zig) | `init(Allocator)`、`deinit()`、`addRoute(path, HandlerFn)`、`addRouteWithData(...)`、`matchData(path)` | 生产动态路由：`[[routes]]` → [dynamic_routes.zig](../../src/router/dynamic_routes.zig) |
 | [plugins.zig](../../src/filter/plugins.zig) | Auth / Compression 插件演示 | 无生产调用方 |
 | [task_pool.zig](../../src/core/task_pool.zig) | 任务池骨架 | 功能单薄，未承接慢路径 |
 

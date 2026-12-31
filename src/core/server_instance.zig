@@ -41,6 +41,21 @@ pub const ServerInstance = struct {
         self.ctx.guard_state = null;
         self.ctx.firewall_state = null;
         tls_engine.setEngineFor(&self.ctx, null);
+        if (self.ctx.dynamic_routes_deinit) |deinit_routes| {
+            deinit_routes(self.ctx.dynamic_routes, self.allocator);
+        }
+        self.ctx.dynamic_routes = null;
+        self.ctx.dynamic_routes_deinit = null;
+        if (self.ctx.proxy.upstream_trust_deinit) |deinit_trust| {
+            deinit_trust(self.ctx.proxy.upstream_trust, self.allocator);
+        }
+        self.ctx.proxy.upstream_trust = null;
+        self.ctx.proxy.upstream_trust_deinit = null;
+        if (self.ctx.proxy.upstream_client_deinit) |deinit_client| {
+            deinit_client(self.ctx.proxy.upstream_client_creds, self.allocator);
+        }
+        self.ctx.proxy.upstream_client_creds = null;
+        self.ctx.proxy.upstream_client_deinit = null;
         static_cache.deinitFileCacheFor(&self.ctx);
         const allocator = self.allocator;
         allocator.destroy(self);
