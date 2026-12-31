@@ -220,6 +220,7 @@ pub const Http3Adapter = struct {
         const authz: ?[]const u8 = if (need_auth) auth_mod.authorizationFromEntries(unified_req.headers.entries) else null;
         const ip_acl = @import("../../core/ip_acl.zig");
         const peer_addr: ?ip_acl.IpAddr = if (!h3_req.peer_known) null else if (h3_req.peer_is_v6) .{ .v6 = h3_req.peer_ip6 } else .{ .v4 = h3_req.peer_ip4 };
+        const now_secs: i64 = if (need_auth) time_util.epochSecs() else 0;
         switch (preflight.decidePeerForLocation(
             server_ctx,
             table_gen,
@@ -228,7 +229,7 @@ pub const Http3Adapter = struct {
             h3_req.peer_ip4,
             h3_req.peer_known,
             authz,
-            time_util.epochSecs(),
+            now_secs,
         )) {
             .allow => {},
             .firewall_reject, .acl_reject => {

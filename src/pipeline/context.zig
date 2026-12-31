@@ -394,6 +394,8 @@ pub const RequestContext = struct {
     header_end_pos: ?usize = null,
     /// 是否为 TLS 连接（缓存标识，避免跨核心高频争抢全局 TLS 锁）
     is_tls: bool = false,
+    /// TLS 握手完成标记（连接级缓存，避免每轮事件重复加锁查询 TlsEngine）。
+    tls_established: bool = false,
     /// TLS 判定是否已向引擎探测过（负缓存，明文连接不再每请求抢全局锁）
     tls_probed: bool = false,
     /// 是否为 HTTP/2 连接
@@ -717,10 +719,15 @@ pub const RequestContext = struct {
         self.trace_begin_emitted = false;
         self.header_end_pos = null;
         if (self.is_http2) {
-            // H1 连接从未使用 h2_streams，跳过逐流清理（H1 每请求省去
-            // h2_max_streams 槽遍历/分支，profile 中 resetForNextRequest 占 ~2.9%）。
+            // H1 连接从未使用 h2_streams，跳过逐流清理。
+            // 合并活跃流判定与空闲槽清理，避免每请求两次遍历 16 槽数组。
+            var has_active = false;
             for (&self.h2_streams) |*s| {
-                if (!s.active) {
+                if (s.active) {
+                    has_active = true;
+                    continue;
+                }
+                if (s.body.items.len != 0 or s.pend_tx.items.len != 0 or s.pend_off != 0 or s.pend_fin) {
                     s.body.clearRetainingCapacity();
                     s.pend_tx.clearRetainingCapacity();
                     s.pend_off = 0;
@@ -728,7 +735,7 @@ pub const RequestContext = struct {
                 }
             }
             // 在 HTTP/2 多路复用场景下，如果有活跃流仍在处理中，不能提前重置连接级 arena
-            if (!self.hasActiveH2Streams()) {
+            if (!has_active) {
                 _ = self.arena.reset(.retain_capacity);
             }
         } else {

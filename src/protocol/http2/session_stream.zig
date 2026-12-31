@@ -23,11 +23,11 @@ pub fn slotIndex(ctx: *ctx_mod.RequestContext, s: *const ctx_mod.H2StreamState) 
 
 /// 打开（或复用）流槽位。槽位满返回 null，由调用方回 REFUSED_STREAM。
 pub fn openStream(ctx: *ctx_mod.RequestContext, stream_id: u32) ?*ctx_mod.H2StreamState {
-    if (findStream(ctx, stream_id)) |s| return s;
     var active: usize = 0;
     var free: ?*ctx_mod.H2StreamState = null;
     for (&ctx.h2_streams) |*s| {
         if (s.active) {
+            if (s.stream_id == stream_id) return s;
             active += 1;
         } else if (free == null) {
             free = s;

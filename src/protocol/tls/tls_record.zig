@@ -5,6 +5,7 @@
 const core = @import("zlcore").impl.tls_record;
 
 pub const CipherSuite = core.CipherSuite;
+pub const AesGcmKeyCtx = core.AesGcmKeyCtx;
 pub const buildNonce = core.buildNonce;
 pub const encryptRecord = core.encryptRecord;
 pub const decryptRecord = core.decryptRecord;
@@ -14,3 +15,6 @@ pub const DecryptedRecord = core.DecryptedRecord;
 pub const encryptTls13Record = core.encryptTls13Record;
 /// 认证完整 record header 并保留 inner type。
 pub const decryptTls13Record = core.decryptTls13Record;
+/// 连接级 AES-GCM key schedule 缓存入口。
+pub const encryptRecordCtx = core.encryptRecordCtx;
+pub const decryptTls13RecordCtx = core.decryptTls13RecordCtx;

@@ -83,7 +83,8 @@ pub fn decrypt(engine: *TlsEngine, conn_id: u64, raw_input: []const u8, plaintex
         }
 
         if (content_type != @intFromEnum(ContentType.application_data)) return error.UnexpectedRecordType;
-        const decrypted = try record.decryptTls13Record(
+        const decrypted = try record.decryptTls13RecordCtx(
+            &conn.rx_key_ctx,
             conn.keys.cipher_suite,
             &conn.keys.app_rx_key,
             &conn.keys.app_rx_iv,
@@ -212,7 +213,8 @@ pub fn encryptAndSend(engine: *TlsEngine, conn_id: u64, plaintext: []const u8, N
     while (pos < plaintext.len) {
         const chunk = plaintext[pos..@min(pos + MAX_RECORD_PLAIN, plaintext.len)];
         const seq = conn.keys.tx_seq;
-        const ciphertext_len = try record.encryptRecord(
+        const ciphertext_len = try record.encryptRecordCtx(
+            &conn.tx_key_ctx,
             conn.keys.cipher_suite,
             &conn.keys.app_tx_key,
             &conn.keys.app_tx_iv,

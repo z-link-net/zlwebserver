@@ -17,7 +17,10 @@ const StateFlow = pipeline.StateFlow;
 /// 返回 null 表示当前连接不走 TLS 分支。
 pub fn writeTlsResponse(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow {
     const engine = tls_engine_mod.engineFor(ctx.server_ctx) orelse return null;
-    if (!engine.isTls(ctx.id)) return null;
+    if (!ctx.is_tls) {
+        if (!engine.isTls(ctx.id)) return null;
+        ctx.is_tls = true;
+    }
 
     // 上一轮 WouldBlock 可能只把密文留在 TLS 连接内、明文已全部消费；
     // 此时必须在完成响应前先把滞留密文冲刷干净，状态保持 WriteTxBuffer。
@@ -51,7 +54,10 @@ pub fn writeTlsResponse(comptime Net: type, ctx: *ctx_mod.RequestContext) ?State
 /// TLS 连接发送 100 Continue 临时响应；非 TLS 返回 null 由调用方走明文路径。
 pub fn writeContinue(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow {
     const engine = tls_engine_mod.engineFor(ctx.server_ctx) orelse return null;
-    if (!engine.isTls(ctx.id)) return null;
+    if (!ctx.is_tls) {
+        if (!engine.isTls(ctx.id)) return null;
+        ctx.is_tls = true;
+    }
     if (ctx.tx_off >= ctx.tx_len) {
         if (ctx.tls_tx_pending) {
             const pending = engine.flushPendingTx(ctx.id, Net) catch |err| {

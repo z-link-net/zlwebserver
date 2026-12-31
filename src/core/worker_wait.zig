@@ -9,6 +9,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const decouple = @import("decouple.zig");
+const time_util = @import("../utils/time.zig");
 
 /// QUIC 活跃窗口的空闲轮次上限（窗口内保持 0 延迟）。
 const QUIC_ACTIVE_IDLE_LIMIT: usize = 8192; // allow-hardcoded: 调度节拍
@@ -61,7 +62,7 @@ pub const IdleDecision = enum { cont, fallthrough };
 /// 阶段 5：空闲自适应退避 / busy 控制面节拍（P2 巨型函数拆分 2026-10-27）。
 /// 返回 .cont 对应原主循环 continue（跳过本轮收尾）；.fallthrough 自然推进。
 /// idle_count/busy_control_iter 经指针读写，其余语句逐句未动。
-pub fn waitForEvents(comptime Net: type, self: anytype, has_event: bool, idle_count: *usize, busy_control_iter: *usize, loop_iter: usize) IdleDecision {
+pub fn waitForEvents(comptime Net: type, self: anytype, has_event: bool, idle_count: *usize, busy_control_iter: *usize, loop_iter: usize, now: *i128) IdleDecision {
     // ============================================================================
     // 阶段 5: 等待或让步
     // ============================================================================
@@ -87,7 +88,7 @@ pub fn waitForEvents(comptime Net: type, self: anytype, has_event: bool, idle_co
 
         const quic_dynamic_timeout = quicDynamicTimeout(Net, self, idle_count, loop_iter);
         const idle_timeout = computeIdleTimeout(Net, self, idle_count, quic_dynamic_timeout);
-        waitIdle(Net, self, idle_timeout, idle_count);
+        waitIdle(Net, self, idle_timeout, idle_count, now);
     } else {
         pollControlPlaneIfDue(Net, self, busy_control_iter);
     }
@@ -162,7 +163,7 @@ fn computeIdleTimeout(comptime Net: type, self: anytype, idle_count: *usize, qui
 }
 
 /// 非阻塞时每 64 轮 wait(0) + spin；否则按 idle_timeout 阻塞等待。
-fn waitIdle(comptime Net: type, self: anytype, idle_timeout: i32, idle_count: *usize) void {
+fn waitIdle(comptime Net: type, self: anytype, idle_timeout: i32, idle_count: *usize, now: *i128) void {
     _ = Net;
     // P0-PERF: 当处于非阻塞轮询状态 (idle_timeout == 0) 时，
     // 每 64 轮调用一次 wait(0)，其余轮次保持轻量 spin，消除 epoll_wait(0) 系统调用风暴与高频原子读
@@ -171,12 +172,16 @@ fn waitIdle(comptime Net: type, self: anytype, idle_timeout: i32, idle_count: *u
             const ready_depth = self.event_loop.wait(0) catch 0;
             if (ready_depth > 0) {
                 idle_count.* = 0;
+                now.* = @intCast(time_util.nanoTimestamp());
             }
         } else {
             std.atomic.spinLoopHint();
         }
     } else {
         const ready_depth = self.event_loop.wait(idle_timeout) catch 0;
+        // 阻塞等待返回后立即刷新单调时钟，替代原先 idle_count>=2048 时每轮调用
+        // clock_gettime 的逻辑，保证空闲超时精度同时消除忙轮询时钟开销。
+        now.* = @intCast(time_util.nanoTimestamp());
         if (ready_depth > 0) {
             idle_count.* = 0;
         }

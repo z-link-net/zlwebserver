@@ -248,7 +248,7 @@ fn receiveZeroCopy(comptime Net: type, ctx: *ctx_mod.RequestContext, is_tls_conn
                 return .{ .flow = .loop };
             }
             if (tls_engine_mod.engineFor(ctx.server_ctx)) |engine| {
-                if (engine.isTls(ctx.id) or (v.data.len >= 3 and (v.data[0] == 0x16 or v.data[0] == 0x17) and v.data[1] == 0x03)) {
+                if (ctx.is_tls or (v.data.len >= 3 and (v.data[0] == 0x16 or v.data[0] == 0x17) and v.data[1] == 0x03) or engine.isTls(ctx.id)) {
                     const copy_len = @min(v.data.len, ctx.rx_buffer.len);
                     @memcpy(ctx.rx_buffer[0..copy_len], v.data[0..copy_len]);
                     ctx.rx_len = copy_len;
@@ -277,7 +277,8 @@ fn receiveZeroCopy(comptime Net: type, ctx: *ctx_mod.RequestContext, is_tls_conn
 /// 彻底防止密文与已解密半包明文混在同一 rx_buffer 中导致 DecryptFailed。
 fn receiveEstablishedTls(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow {
     if (tls_engine_mod.engineFor(ctx.server_ctx)) |engine| {
-        if (engine.isEstablished(ctx.id)) {
+        if (ctx.tls_established or engine.isEstablished(ctx.id)) {
+            ctx.tls_established = true;
             ctx.is_tls = true;
             if (ctx.rxWriteSlice().len > 0) {
                 const cached_pt = engine.decrypt(ctx.id, &.{}, ctx.rxWriteSlice(), Net) catch |err| {
@@ -380,7 +381,8 @@ fn handleTlsPayload(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow
         const is_appdata_magic = (ctx.rx_len >= 3 and ctx.rx_buffer[0] == 0x17 and ctx.rx_buffer[1] == 0x03);
         if (is_tls_flag or is_handshake_magic or is_appdata_magic) {
             ctx.is_tls = true;
-            if (!engine.isEstablished(ctx.id)) {
+            const established = ctx.tls_established or engine.isEstablished(ctx.id);
+            if (!established) {
                 std.log.debug("[TLS_DBG] 开始握手 conn={} rx_len={}", .{ ctx.id, ctx.rx_len });
                 const finished = engine.handleHandshake(ctx.id, ctx.rx_buffer[0..ctx.rx_len], Net) catch |err| {
                     std.log.err("[TLS_DBG] TLS 握手失败 conn={}: {any}", .{ ctx.id, err });
@@ -414,6 +416,7 @@ fn handleTlsPayload(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow
                     return .stop; // 等待对端后续握手报文
                 }
 
+                ctx.tls_established = true;
                 // 握手完成，检查对端是否随握手一并发送了应用层数据
                 const pt_len = engine.decrypt(ctx.id, &.{}, ctx.rx_buffer, Net) catch |err| {
                     std.log.err("TLS 解密失败 conn={}: {any}", .{ ctx.id, err });
@@ -434,6 +437,7 @@ fn handleTlsPayload(comptime Net: type, ctx: *ctx_mod.RequestContext) ?StateFlow
                 ctx.state = .ReadRxBuffer;
                 return .loop;
             } else {
+                ctx.tls_established = true;
                 std.log.debug("TLS 解密应用数据 conn={} rx_len={} b0={x} b1={x}", .{ ctx.id, ctx.rx_len, ctx.rx_buffer[0], ctx.rx_buffer[1] });
                 // 已建立的 TLS 连接：解密收到的 TLS Record
                 const pt_len = engine.decrypt(ctx.id, ctx.rx_buffer[0..ctx.rx_len], ctx.rx_buffer, Net) catch |err| {
