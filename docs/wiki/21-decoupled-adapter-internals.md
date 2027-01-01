@@ -89,7 +89,7 @@ decouple.zig (门面 re-export)
 | `pendingEventForConn(conn_id, ev)` | owner 未定时暂存到 shard pending 队列 |
 | `drainPendingEvents(shard_idx)` | 延迟路由排空：从 pending 队列取出事件，按当前 owner 路由 |
 
-**唤醒机制**（P0-3 CPU-OPT）：跨 Worker 事件推送后必须 `SocketApiAdapter.wakeWorker(worker_id)` 写 eventfd 唤醒目标 Worker 的 epoll，杜绝 sleeping 标志竞态导致的漏唤醒。
+**唤醒机制**（P0-3 CPU-OPT）：跨 Worker 事件推送后必须 `SocketApiAdapter.wakeWorker(worker_id)` 写 eventfd 唤醒目标 Worker 的 epoll，避免 sleeping 标志竞态导致的漏唤醒。
 
 ### 2.5 适配器层（decouple_adapter*.zig）
 

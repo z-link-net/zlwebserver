@@ -47,10 +47,10 @@ const mpsc_queue = @import("../utils/mpsc_queue.zig");
 const FLUSH_BATCH_CAPACITY: usize = build_options.worker_flush_batch;
 /// 单轮事件收割批大小。
 const EVENT_BATCH_CAPACITY: usize = 512; // allow-hardcoded: 固定批量
-/// 单调时钟刷新节拍：每 128 轮刷新一次。
+/// 单调时钟刷新节拍：忙轮询路径每 128 轮刷新一次；阻塞等待返回后立即刷新，
+/// 避免空闲/QUIC 活跃窗口（QUIC_ACTIVE_IDLE_LIMIT=8192 内 timeout=0 自旋）
+/// 每轮调用 clock_gettime。
 const CLOCK_REFRESH_STRIDE: usize = 128;
-/// 长空闲轮次阈值：超过后每轮刷新单调时钟。
-const CLOCK_REFRESH_IDLE_THRESHOLD: usize = 2048; // allow-hardcoded: 调度节拍
 /// 单次批量收包的视图槽位数，需 >= QUIC UdpTransport 内部上界；多出的槽位由 recvBatch 夹住。
 const UDP_RECV_BATCH = 64;
 /// V2 出站批处理：pollTransmit 每轮最多产出的数据报槽位数（≤ native tx_offered[256]，
@@ -362,7 +362,7 @@ pub fn Worker(comptime Net: type) type {
             // ============================================================================
             while (self.hot.running.load(.monotonic)) {
                 loop_iter +%= 1;
-                if ((loop_iter & (CLOCK_REFRESH_STRIDE - 1)) == 0 or idle_count >= CLOCK_REFRESH_IDLE_THRESHOLD) now = @intCast(time_util.nanoTimestamp());
+                if ((loop_iter & (CLOCK_REFRESH_STRIDE - 1)) == 0) now = @intCast(time_util.nanoTimestamp());
                 self.current_loop_now = now;
                 // 事件收割与跨 Worker 任务检查门控：有活跃 TCP 连接、HTTP/3 UDP 传输
                 // 或每 64 轮周期检查时推进（屏蔽每轮原子检查 hasPendingAccepts）。
@@ -450,7 +450,7 @@ pub fn Worker(comptime Net: type) type {
                 // ============================================================================
                 // 阶段 5: 等待或让步
                 // ============================================================================
-                if (self.wait_for_events(has_event, &idle_count, &busy_control_iter, loop_iter) == .cont) continue;
+                if (self.wait_for_events(has_event, &idle_count, &busy_control_iter, loop_iter, &now) == .cont) continue;
 
                 // ============================================================================
                 // 阶段 6/7: 超时清理 / 计数器刷新 / 代理诊断 / QUIC 重传驱动
@@ -562,8 +562,8 @@ pub fn Worker(comptime Net: type) type {
         }
 
         /// Phase 4 拆分：实现见 worker_wait.zig
-        fn wait_for_events(self: *Self, has_event: bool, idle_count: *usize, busy_control_iter: *usize, loop_iter: usize) wait_mod.IdleDecision {
-            return wait_mod.waitForEvents(Net, self, has_event, idle_count, busy_control_iter, loop_iter);
+        fn wait_for_events(self: *Self, has_event: bool, idle_count: *usize, busy_control_iter: *usize, loop_iter: usize, now: *i128) wait_mod.IdleDecision {
+            return wait_mod.waitForEvents(Net, self, has_event, idle_count, busy_control_iter, loop_iter, now);
         }
 
         /// Phase 4 拆分：实现见 worker_quic.zig

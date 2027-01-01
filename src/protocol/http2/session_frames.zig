@@ -383,12 +383,12 @@ fn dispatchHeaderBlock(
         startWsProxyStream(ctx, slot, stream_id, req_path, req_authority, ws_host, hp_headers[0..n], end_stream, location_idx);
         return;
     }
-    for (hp_headers[0..n]) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
-            slot.expect_len = std.fmt.parseUnsigned(usize, h.value, 10) catch null;
-        }
-    }
     if (!end_stream) {
+        for (hp_headers[0..n]) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
+                slot.expect_len = std.fmt.parseUnsigned(usize, h.value, 10) catch null;
+            }
+        }
         // 请求体后续到达：先留存头副本，派发时（DATA/END_STREAM 或 trailers）回填。
         if (!try storeRequestHeaders(slot, ctx.conn_gpa, hp_headers[0..n], ctx.server_ctx.h2_header_block_limit)) {
             resp.writeRstStream(ctx, stream_id, c.ERR_PROTOCOL);
@@ -549,6 +549,8 @@ fn handlePreflightH2(
     const gen = s.table_gen;
     const need_auth = preflight.authPolicyFor(ctx.server_ctx, gen, loc) != null;
     const authz: ?[]const u8 = if (need_auth) auth_mod.authorizationFromPairs(headers) else null;
+    // 仅配置鉴权策略时才需要当前时间；关闭鉴权时避免每请求一次 clock_gettime。
+    const now_secs: i64 = if (need_auth) time_util.epochSecs() else 0;
     switch (preflight.decidePeerForLocation(
         ctx.server_ctx,
         gen,
@@ -557,7 +559,7 @@ fn handlePreflightH2(
         ctx.peer_ip4,
         ctx.peer_known,
         authz,
-        time_util.epochSecs(),
+        now_secs,
     )) {
         .allow => return true,
         .firewall_reject, .acl_reject => {

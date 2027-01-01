@@ -1,6 +1,8 @@
 # zlwebserver — 中文速览
 
-状态：CURRENT（与中文 Wiki 对齐，2026-12-11 源码核查）。
+> 架构图：[archify/zlwebserver-architecture.html](archify/zlwebserver-architecture.html)
+
+状态：CURRENT（与中文 Wiki 对齐，2026-12-31 源码核查）。
 
 zlwebserver 是基于 **zlcore** 抽象层构建的 HTTP 服务器：网络后端通过 zlcore 的 socket trait
 注入，同一套服务端代码可运行在用户态网络栈（zlstack / kernel bypass）或 Linux POSIX 内核栈上。
@@ -20,7 +22,7 @@ zlwebserver 是基于 **zlcore** 抽象层构建的 HTTP 服务器：网络后�
 | 反向代理 | Round-Robin 负载均衡、异步建桥、健康检查（默认 `proxy.enabled=false`） |
 | 静态文件 | FileCache 启动期 mmap 预热；POSIX 明文 H1 走 `sendfile(2)` |
 
-规模（2026-12-14）：`src/` 下 114 个 Zig 文件 / 24,766 行，顶层测试 306 个；
+规模（2026-12-31）：`src/` 下 160 个 Zig 文件 / 54,401 行，顶层测试 582 个（580 命名 + 2 匿名）；
 `build.zig.zon` 仅依赖 `zlcore`。
 
 ## 2. 构建

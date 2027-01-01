@@ -108,20 +108,20 @@
 | 安全顺序 | 已实现 | firewall 403 → guard 429 → `dispatchUnified`（`dispatch` 内安全顺序），均为帧内状态码 |
 | 响应头 | 部分实现 | handler 未给头时用默认模板（`content-type` + `alt-svc`），最多复制 `g_custom_resp_headers` 容量 |
 | 头数量 | 部分实现 | threadlocal 头缓冲：请求 64 条 / 响应 32 条 |
-| Alt-Svc | 已实现 | `h3=":quic_port"`，启动期 `setAltSvcPort` 动态渲染；当 `enable_http3 = false` 时通告端口置 0，完全消除 `Alt-Svc` 头部 |
+| Alt-Svc | 已实现 | `h3=":quic_port"`，启动期 `setAltSvcPort` 动态渲染；当 `enable_http3 = false` 时通告端口置 0，不输出 `Alt-Svc` 头部 |
 | RFC 9220 扩展 CONNECT / WebSocket 隧道 | 已实现（native 与 hybrid/ngtcp2 服务端） | zlquic 服务端 SETTINGS 通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL(0x8)=1`；`:protocol` 只能随 CONNECT 且扩展 CONNECT 必须带 `:scheme`/`:path`；首帧 HEADERS 齐备即派发（不等 FIN），DATA 帧增量交付（`Http3Dispatcher.tunnel` 回调），FIN/RESET 传播；adapter 对未知 `:protocol` 与传统 CONNECT 回 501；回源支持 H1/TLS H1/H2C/TLS H2 与 `h3://` QUIC 上游（后者经 `upstream_client.Session` 扩展 CONNECT 隧道，H1/H2/H3 下游通用）；hybrid/ngtcp2 经 `ngtcp2/h3_support.zig` 增量剥离 DATA 帧并接 `stream_reset`/`reset_stream` 通知，已通过引擎单测与 hybrid 构建验证（双机 H3 隧道端到端联调仍待补） |
 | 0-RTT / 服务端推送 / 优先级 | 已实现（native 与 hybrid/ngtcp2 服务端） | 0-RTT：`[tls].enable_0rtt=true` 时由 zlcore `QuicTlsHandshakeProvider` 经 1-RTT CRYPTO 流签发 NewSessionTicket（QUIC `early_data` 固定 `0xffffffff`），命中单次消费票据后 ServerHello 带 `pre_shared_key`、EE 带 `early_data` 并安装 0-RTT 接收密钥；native 引擎解密 0-RTT 长头报文并以应用 PN 空间处理早期流帧，握手完成前派发请求、1-RTT 写出响应；hybrid/ngtcp2 回调在 `early_data_accepted` 时调用 `ngtcp2_conn_install_0rtt_key` 并提交 `NewSessionTicket` 到 1-RTT CRYPTO，重放回落完整握手。推送：解析控制流 `MAX_PUSH_ID`，服务端响应 `Link: rel=preload` 时在请求流写 `PUSH_PROMISE` 并开 server uni 推送流（`StreamType.PUSH` + push_id + 响应帧），每响应 ≤2 条、推送体 ≤64 KiB，并受对端 `MAX_PUSH_ID` 与 QUIC server-uni 流额度约束；hybrid/ngtcp2 已对齐同一策略。优先级：解析 `PRIORITY_UPDATE_REQUEST`/`PRIORITY_UPDATE_PUSH`(RFC 9218) 并按 urgency/incremental 排序；native 在 `flushResponses` 排序，hybrid/ngtcp2 在 `writePacket` 前对 TX 待发流按优先级排序 |
 | 连接迁移 / QUIC 版本协商 | 平台层 | 以 zlquic 引擎能力为准（native 侧未实现连接迁移；H3 0-RTT/推送/优先级仅 native 引擎，`h3://` 上游客户端支持 1-RTT PSK 会话恢复与 native 0-RTT early data） |
 | TLS 1.3 强绑定校验 | 已实现 | RFC 9000/9001 规定 QUIC 无明文；若开启 HTTP/3 但未开启 TLS 1.3 或证书缺失，启动期与热更期 Fail-Fast 阻断 |
 
-### 4.1 工业界最佳实践与设计推荐矩阵
+### 4.1 推荐配置与设计建议矩阵
 
 | 协议特性 | HTTP/2 (h2 / h2c) | HTTP/3 (h3) | 推荐处理策略 |
 | :--- | :--- | :--- | :--- |
 | **标准模式** | 支持 h2 (TLS) 和 h2c (Cleartext) | 仅支持 TLS 1.3 (无明文模式) | 差异化对待 |
 | **浏览器行为** | 强制要求 TLS (走 ALPN) | 强制要求 TLS 1.3 | 针对公网外网必须上 TLS |
 | **内网/微服务** | 普遍使用 h2c (gRPC / Service Mesh) | 暂无主流明文形态 | H2 需保障内网连通性 |
-| **TLS 缺失时的推荐策略** | 允许启动，自动走 h2c 明文模式 | 禁止启动，给出明确友好的配置报错 | 彻底消除配置黑盒 |
+| **TLS 缺失时的推荐策略** | 允许启动，自动走 h2c 明文模式 | 禁止启动，给出明确友好的配置报错 | 明确配置行为与错误提示 |
 
 注意：H3/H2 未命中路由时由 `dispatchUnified` 查文件缓存 mmap `FileMeta` 并回 `body_stable` 借用切片（[router_gen.zig](../../src/router/router_gen.zig) 静态回退）；H2 按流窗口分片写回，H3 由 native 引擎 `queueResponseBorrowed` 分片写回，不再整块拷贝进堆缓冲。H1 明文 posix 路径仍保留 `sendfile(2)` 零拷贝。
 

@@ -45,6 +45,14 @@ const hpack = @import("../protocol/http2/hpack.zig");
 /// 以免 H1/低并发连接空付，属后续项。
 pub const h2_max_streams: usize = @max(1, @min(build_options.h2_max_streams, 128));
 
+/// HTTP/2 stream_id → 槽位的小型开放寻址索引（容量 >= 2*并发流上限，2 的幂次）。
+/// 线性扫描 16 个 ~472B 槽位会跨多条 cache line；索引表只有 32~512B 且连续。
+pub const h2_stream_map_size: usize = blk: {
+    var n: usize = 2;
+    while (n < h2_max_streams * 2) n <<= 1;
+    break :blk n;
+};
+
 /// HTTP/2 单头部块解码后的最大头字段数（超限按流级 PROTOCOL_ERROR 拒绝，
 /// 不再静默截断为 64 —— fail-closed，防御畸形/超大头部块）。
 pub const h2_max_headers: usize = 128;
@@ -394,6 +402,8 @@ pub const RequestContext = struct {
     header_end_pos: ?usize = null,
     /// 是否为 TLS 连接（缓存标识，避免跨核心高频争抢全局 TLS 锁）
     is_tls: bool = false,
+    /// TLS 握手完成标记（连接级缓存，避免每轮事件重复加锁查询 TlsEngine）。
+    tls_established: bool = false,
     /// TLS 判定是否已向引擎探测过（负缓存，明文连接不再每请求抢全局锁）
     tls_probed: bool = false,
     /// 是否为 HTTP/2 连接
@@ -406,6 +416,8 @@ pub const RequestContext = struct {
     h2_upgrade_block_len: usize = 0,
     /// HTTP/2 活跃流状态缓存 (支持并发多路复用流请求体汇聚)
     h2_streams: [h2_max_streams]H2StreamState = [1]H2StreamState{.{}} ** h2_max_streams,
+    /// HTTP/2 stream_id 槽位索引：0=空，否则 slot+1；与 h2_streams 同生命周期维护。
+    h2_stream_map: [h2_stream_map_size]u8 = [_]u8{0} ** h2_stream_map_size,
     /// HTTP/2 连接级发送窗口。初值固定 65535，不受 SETTINGS 影响（RFC 7540 §6.9.2）
     h2_conn_tx_window: i64 = 65535,
     /// SETTINGS_INITIAL_WINDOW_SIZE 的连接级生效值（新流窗口基线）
@@ -717,10 +729,15 @@ pub const RequestContext = struct {
         self.trace_begin_emitted = false;
         self.header_end_pos = null;
         if (self.is_http2) {
-            // H1 连接从未使用 h2_streams，跳过逐流清理（H1 每请求省去
-            // h2_max_streams 槽遍历/分支，profile 中 resetForNextRequest 占 ~2.9%）。
+            // H1 连接从未使用 h2_streams，跳过逐流清理。
+            // 合并活跃流判定与空闲槽清理，避免每请求两次遍历 16 槽数组。
+            var has_active = false;
             for (&self.h2_streams) |*s| {
-                if (!s.active) {
+                if (s.active) {
+                    has_active = true;
+                    continue;
+                }
+                if (s.body.items.len != 0 or s.pend_tx.items.len != 0 or s.pend_off != 0 or s.pend_fin) {
                     s.body.clearRetainingCapacity();
                     s.pend_tx.clearRetainingCapacity();
                     s.pend_off = 0;
@@ -728,7 +745,7 @@ pub const RequestContext = struct {
                 }
             }
             // 在 HTTP/2 多路复用场景下，如果有活跃流仍在处理中，不能提前重置连接级 arena
-            if (!self.hasActiveH2Streams()) {
+            if (!has_active) {
                 _ = self.arena.reset(.retain_capacity);
             }
         } else {
@@ -749,6 +766,85 @@ pub const RequestContext = struct {
         }
         self.tx_file_data = &.{};
         self.tx_file_off = 0;
+    }
+
+    inline fn h2StreamMapHash(stream_id: u32) usize {
+        return @as(usize, (stream_id *% 2654435761) >> 16) & (h2_stream_map_size - 1);
+    }
+
+    pub fn h2StreamMapClear(self: *RequestContext) void {
+        @memset(&self.h2_stream_map, 0);
+    }
+
+    pub fn h2StreamMapFind(self: *const RequestContext, stream_id: u32) ?usize {
+        if (stream_id == 0) return null;
+        const mask = h2_stream_map_size - 1;
+        var pos = h2StreamMapHash(stream_id);
+        var probes: usize = 0;
+        while (probes < h2_stream_map_size) : (probes += 1) {
+            const v = self.h2_stream_map[pos];
+            if (v == 0) return null;
+            const slot = @as(usize, v - 1);
+            if (slot < self.h2_streams.len) {
+                const s = &self.h2_streams[slot];
+                if (s.active and s.stream_id == stream_id) return slot;
+            }
+            pos = (pos + 1) & mask;
+        }
+        return null;
+    }
+
+    pub fn h2StreamMapInsert(self: *RequestContext, stream_id: u32, slot: usize) void {
+        if (stream_id == 0 or slot >= self.h2_streams.len) return;
+        const mask = h2_stream_map_size - 1;
+        var pos = h2StreamMapHash(stream_id);
+        var probes: usize = 0;
+        while (probes < h2_stream_map_size) : (probes += 1) {
+            const v = self.h2_stream_map[pos];
+            if (v == 0) {
+                self.h2_stream_map[pos] = @intCast(slot + 1);
+                return;
+            }
+            if (@as(usize, v - 1) == slot) return;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    pub fn h2StreamMapRemove(self: *RequestContext, stream_id: u32) void {
+        if (stream_id == 0) return;
+        const mask = h2_stream_map_size - 1;
+        var pos = h2StreamMapHash(stream_id);
+        var probes: usize = 0;
+        while (probes < h2_stream_map_size) : (probes += 1) {
+            const v = self.h2_stream_map[pos];
+            if (v == 0) return;
+            const slot = @as(usize, v - 1);
+            if (slot < self.h2_streams.len and self.h2_streams[slot].stream_id == stream_id) {
+                // backward-shift 删除，避免长连接累积墓碑
+                var hole = pos;
+                var j = (pos + 1) & mask;
+                var guard: usize = 0;
+                while (guard < h2_stream_map_size) : (guard += 1) {
+                    const nv = self.h2_stream_map[j];
+                    if (nv == 0) break;
+                    const nslot = @as(usize, nv - 1);
+                    if (nslot < self.h2_streams.len) {
+                        const nid = self.h2_streams[nslot].stream_id;
+                        const home = h2StreamMapHash(nid);
+                        const dist_j = (j -% home) & mask;
+                        const dist_hole = (j -% hole) & mask;
+                        if (dist_j >= dist_hole) {
+                            self.h2_stream_map[hole] = nv;
+                            hole = j;
+                        }
+                    }
+                    j = (j + 1) & mask;
+                }
+                self.h2_stream_map[hole] = 0;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     /// 检查是否有活跃的 HTTP/2 流
@@ -781,6 +877,7 @@ pub const RequestContext = struct {
         for (&self.h2_streams) |*s| {
             s.reset(self.conn_gpa);
         }
+        self.h2StreamMapClear();
         self.h2_hdr_block.deinit(self.conn_gpa);
         if (self.upstream_tls_deinit) |deinit_tls| deinit_tls(self.upstream_tls, self.conn_gpa);
         self.upstream_tls = null;
@@ -895,4 +992,44 @@ test "context: parsed zero-copy metadata can be detached before releasing packet
     try std.testing.expect(!ctx.hasZeroCopyRx());
     try std.testing.expectEqualStrings("GET", ctx.method);
     try std.testing.expectEqualStrings("/detached", ctx.path);
+}
+
+test "context: h2 stream map survives long-lived stream id churn" {
+    const testing = std.testing;
+    var ctx: RequestContext = undefined;
+    ctx.h2_streams = [1]H2StreamState{.{}} ** h2_max_streams;
+    ctx.h2StreamMapClear();
+
+    var next_i: u32 = 0;
+    for (0..1200) |step| {
+        const slot: usize = step % h2_max_streams;
+        if (ctx.h2_streams[slot].active) {
+            const old_id = ctx.h2_streams[slot].stream_id;
+            ctx.h2StreamMapRemove(old_id);
+            ctx.h2_streams[slot].active = false;
+            ctx.h2_streams[slot].stream_id = 0;
+            try testing.expect(ctx.h2StreamMapFind(old_id) == null);
+        }
+        const stream_id: u32 = if (step % 11 == 0)
+            0x100000 + next_i * 2 + 1
+        else
+            next_i * 2 + 1;
+        next_i +%= 1;
+        ctx.h2_streams[slot].active = true;
+        ctx.h2_streams[slot].stream_id = stream_id;
+        ctx.h2StreamMapInsert(stream_id, slot);
+
+        try testing.expectEqual(@as(?usize, slot), ctx.h2StreamMapFind(stream_id));
+        for (0..h2_max_streams) |i| {
+            const s = &ctx.h2_streams[i];
+            if (!s.active) continue;
+            try testing.expectEqual(@as(?usize, i), ctx.h2StreamMapFind(s.stream_id));
+        }
+    }
+    ctx.h2StreamMapClear();
+    for (0..h2_max_streams) |i| {
+        if (ctx.h2_streams[i].active) {
+            try testing.expect(ctx.h2StreamMapFind(ctx.h2_streams[i].stream_id) == null);
+        }
+    }
 }

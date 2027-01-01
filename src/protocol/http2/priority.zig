@@ -100,6 +100,7 @@ pub fn handleHeadersPriority(ctx: *ctx_mod.RequestContext, stream_id: u32, prior
 
 /// 查询流权重（未声明时按 RFC 7540 默认 16）。
 pub fn weightOf(ctx: *ctx_mod.RequestContext, sid: u32) u16 {
+    if (ctx.h2_priority_count == 0) return 16;
     if (findEntry(ctx, sid)) |e| return e.weight;
     return 16;
 }
@@ -107,7 +108,7 @@ pub fn weightOf(ctx: *ctx_mod.RequestContext, sid: u32) u16 {
 /// 流关闭时从依赖树移除：子节点挂到其祖父，并按原兄弟权重比例分配被移除
 /// 节点的权重（RFC 7540 §5.3.4）。无优先级记录的流为 no-op。
 pub fn detachStream(ctx: *ctx_mod.RequestContext, sid: u32) void {
-    if (sid == 0) return;
+    if (sid == 0 or ctx.h2_priority_count == 0) return;
     var idx: ?usize = null;
     for (ctx.h2_priorities[0..ctx.h2_priority_count], 0..) |e, i| {
         if (e.stream_id == sid) {
@@ -139,7 +140,7 @@ pub fn detachStream(ctx: *ctx_mod.RequestContext, sid: u32) void {
 /// 依赖树调度：祖先仍有可发送数据时，后代不得抢占（RFC 7540 §5.3.2）。
 /// 祖先被窗口卡住（tx_window=0）时允许后代推进；连接窗口为 0 时调度已停止。
 pub fn pendingAncestorBlocks(ctx: *ctx_mod.RequestContext, sid: u32) bool {
-    if (ctx.h2_conn_tx_window <= 0) return false;
+    if (ctx.h2_priority_count == 0 or ctx.h2_conn_tx_window <= 0) return false;
     var cur = parentOf(ctx, sid);
     var steps: usize = 0;
     while (cur != 0 and steps < MAX_DEPTH) : (steps += 1) {
@@ -194,6 +195,7 @@ fn buildPath(ctx: *ctx_mod.RequestContext, sid: u32) PathIds {
 /// 依赖树排序比较：祖先优先；兄弟分支按权重降序（相同按流 ID 升序）。
 pub fn streamBefore(ctx: *ctx_mod.RequestContext, a_id: u32, b_id: u32) bool {
     if (a_id == b_id) return false;
+    if (ctx.h2_priority_count == 0) return a_id < b_id;
     const pa = buildPath(ctx, a_id);
     const pb = buildPath(ctx, b_id);
     const n = @min(pa.len, pb.len);

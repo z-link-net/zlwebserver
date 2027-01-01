@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "e87e50df-5814-4fe6-a91d-9d21795af7c4",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/root/work1/z-link-net/zlwebserver/docs/archify/zlwebserver-architecture.json",
+  "output": "/root/work1/z-link-net/zlwebserver/docs/archify/zlwebserver-architecture.html",
+  "specification": {
+    "sha256": "44d309eff82b082d9c3ed221807fa83388191ba12574203a77d4e3fdc63eeb84",
+    "bytes": 6169
+  },
+  "artifact": {
+    "sha256": "104b79af7ebad268f764155ba85d01625e518e842351d5862c828bdbc4a5bdaf",
+    "bytes": 1231158
+  }
+}

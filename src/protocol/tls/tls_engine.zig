@@ -59,6 +59,10 @@ pub const TlsConn = struct {
     /// 已加密但底层 WouldBlock 未写完的密文（最多一个 record）。
     /// 下一轮发送先冲刷它，保证 TLS record 顺序与序号不回退。
     tx_pending: std.ArrayListUnmanaged(u8) = .empty,
+    /// 连接级 AES-GCM key schedule / GHASH 预计算缓存（rx/tx 各一），
+    /// 避免工作线程在连接间或 decrypt→encrypt 间切换时反复 prepare。
+    rx_key_ctx: record.AesGcmKeyCtx = .{},
+    tx_key_ctx: record.AesGcmKeyCtx = .{},
 };
 
 pub const NUM_SHARDS = 64;

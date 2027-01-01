@@ -1,6 +1,6 @@
 # 18 — 性能与容量规划
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-31 源码核查）
 
 > 读者：容量规划 / 压测 / 调参。本文只使用**源码可复现的数字**，并明确区分「实测」「推导」「外部口径」。
 > 调参字段是否真生效先看 [08-配置参考](08-configuration.md) §12；限制清单见 [15-限制与路线图](15-limitations-roadmap.md)。
@@ -68,6 +68,16 @@ grep -rn "MAX_CONNS_PER_WORKER" src start_webserver.sh
 | 健康检查间隔 / 判死 | 5 s / 连续 `[proxy].unhealthy_after` 次失败（默认 3） | config.zig、[core/health_check.zig](../../src/core/health_check.zig) |
 
 推导（未压测）：一座桥要占 4 个池缓冲（下游 rx/tx + 上游 rx/tx），池 8192 → 理论 **≈2048 座桥/Worker**；但 `conn_map` 门限同为 8192，代理场景应按 **一半**容量规划下游连接。
+
+## 4.1 2026-12-27~31 热路径优化（源码核查）
+
+| 变更 | 行为 |
+|------|------|
+| TLS 发送滞留（`f189af5`） | 每连接 `tx_pending`（至多一条 record 剩余密文）+ `flushPendingTx`；`WouldBlock` 不再关闭 H2 连接或产生 `drain_incomplete`；`send_ready` 优先冲刷 pending |
+| HTTP/2 流索引（`19eaa66`） | 流 ID→槽位开放寻址索引替代线性遍历；HPACK 动态表改环形缓冲（避免插入搬移）；H1 跨 TCP 段半包重驱动 |
+| 时钟与缓存（`0d4c80a`） | 忙轮询不再每轮 `clock_gettime`，阻塞等待返回后刷新；`RequestContext.tls_established` 缓存；H2 活跃流判定/空闲槽清理合并；优先级空表快路径；无请求体延迟解析 content-length；鉴权关闭时不调用 `epochSecs()`；AES-GCM 密钥上下文缓存 |
+| 调优变量合并（`b89c1cc`） | profile 与 idle 调优变量合并为 `src/core/runtime_tuning.zig` 单实例结构（无配置语义变化） |
+| 活跃自旋（`08-configuration`） | `[tuning].active_spin_count` 默认 32（无活跃连接仍 64），热加载生效 |
 
 ## 5. `[tuning]` 的真实生效面
 

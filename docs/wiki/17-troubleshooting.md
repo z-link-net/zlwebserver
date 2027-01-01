@@ -131,7 +131,7 @@ cat /var/run/zlwebserver/metrics | head
 | 关停卡住 | `ZLWEBSERVER_DRAIN_TIMEOUT_SECS`（默认 5s） | 有长连接时等待排空；超时强关；再发一次信号立即退出 |
 | 关停后统计丢失 | 是否走 `w.deinit()` | P1-fix 路径；若回归会出现 rc≠0 |
 | RSS 持续增长 | `malloc_trim` 节拍（每 5 个报告周期）；连接池上限 | 确认 `MAX_CONNS_PER_SHARD` 未被改回 131072 |
-| `WATCHDOG|streak=…` 刷屏 | 判据是否含 `rx/tx` 字节推进 | 桥接流量不经 HTTP 管线，只看 total/active 会误报；源码已含字节维度，勿回退 |
+| `WATCHDOG\|streak=…` 刷屏 | 判据是否含 `rx/tx` 字节推进 | 桥接流量不经 HTTP 管线，只看 total/active 会误报；源码已含字节维度，勿回退 |
 | 进程被外部杀死 | `ZLWEBSERVER_MAX_RUNTIME_SECS` | 压测护栏非 0 时会定时退出 |
 
 ## 11. 日志关键字速查

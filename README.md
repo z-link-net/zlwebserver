@@ -3,10 +3,10 @@
 基于 zlcore 抽象层的 HTTP/1.1 / HTTP/2 / HTTP/3 服务器，可运行于用户态网络后端或 posix 内核栈。
 
 > 完整文档见 [Repo Wiki（docs/wiki/）](docs/wiki/Home.md)：架构/调度/协议/配置/运维/测试/源码地图，全部基于源码实测编写。
-> 简版入口：[中文速览](docs/overview.md) ｜ English overview: [docs/overview_en.md](docs/overview_en.md).
-> 状态：CURRENT（2026-12-11 源码核查）。
+> 简版入口：[中文速览](docs/index.md) ｜ English overview: [docs/overview_en.md](docs/overview_en.md) ｜ 架构图：[docs/archify/zlwebserver-architecture.html](docs/archify/zlwebserver-architecture.html).
+> 状态：CURRENT（2026-12-31 源码核查）。
 
-zlwebserver 通过 zlcore 注入 socket 与 QUIC 类型，业务层（HTTP/TLS/路由）与网络后端解耦。`build.zig.zon` 仅依赖 `zlcore`：2026-12 起不再直接依赖或链接 zlstack、zlquic，源码中无 `@import("zlstack")`、无 `extern fn`。规模为 `src/` 下 114 个 .zig 文件、24,766 行，顶层测试 306 个（304 命名 + 2 匿名）。
+zlwebserver 通过 zlcore 注入 socket 与 QUIC 类型，业务层（HTTP/TLS/路由）与网络后端解耦。`build.zig.zon` 仅依赖 `zlcore`：2026-12 起不再直接依赖或链接 zlstack、zlquic，源码中无 `@import("zlstack")`、无 `extern fn`。规模为 `src/` 下 160 个 .zig 文件、54,401 行，顶层测试 582 个（580 命名 + 2 匿名，2026-12-31 实测）。
 
 ## 核心特性
 
@@ -17,7 +17,8 @@ zlwebserver 通过 zlcore 注入 socket 与 QUIC 类型，业务层（HTTP/TLS/�
   - **C (Comptime)**：利用 Zig 编译期特性实现的协议解析器与路由表。
 - **多核调度**：主线程分发 + Worker 线程绑核事件循环。
 - **反向代理**：支持按路径 location（`[[locations]]`）与多上游组（`[[upstream_groups]]`）的 Round-Robin/least_conn/ip_hash 负载均衡与健康检查（默认关闭）；位置级支持 `strip_prefix`、`forwarded_headers`（`X-Forwarded-*`/`X-Real-IP`）、请求/响应头增删改（`set/add/remove_*_header`、占位符 `{peer_ip}`/`{host}`/`{scheme}`）、连接超时/空闲/请求缓冲上限覆盖、location 级鉴权（`auth` 绑定 `[[auth_policies]]`：Basic/Bearer/HS256 JWT）、IPv4/IPv6 CIDR ACL（`allow`/`deny`）与 GET 代理缓存（`cache_ttl_secs`，每 Worker 有界 LRU）；`[firewall]` 支持 IPv4/IPv6 CIDR 黑白名单；`[[auth_policies]]`/`[[upstream_groups]]`/`[[upstreams]]`/`[[locations]]`/站点头规则等支持 SIGHUP 运行时表快照热加载。H1/H2/H3 与 WS/gRPC 语义一致。
-- **协议**：HTTP/1.1（Keep-Alive / Pipelining）、HTTP/2、TLS 1.3、QUIC/HTTP/3（需 `-Dhttp3=true` 构建）。
+- **协议**：HTTP/1.1（Keep-Alive / Pipelining，含跨 TCP 段半包重驱动）、HTTP/2（流 ID 开放寻址索引、HPACK 动态表环形缓冲）、TLS 1.3（默认后量子混合套件 `mlkem768_x25519`，`tx_pending` 密文滞留与冲刷处理 WouldBlock）、QUIC/HTTP/3（需 `-Dhttp3=true` 构建）。
+- **热路径优化**：事件循环阻塞等待返回后刷新时钟（忙轮询不再每轮 clock_gettime）；`RequestContext.tls_established` 连接级缓存；H2 活跃流判定/空闲槽清理合并；H2 优先级空表快路径；AES-GCM 密钥上下文缓存；活跃 TCP 连接自旋轮次 `active_spin_count` 可配。
 - **静态文件**：启动期 mmap 预热缓存；posix 明文 H1 下大文件响应使用 `sendfile(2)` 零拷贝。
 
 ## 功能接入状态（以代码为准）
@@ -107,7 +108,7 @@ zlwebserver -d /etc/zlwebserver
 
 - zlwebserver 可与 `zlstackd` 多实例并行部署；具体性能数字以联调口径为准，不在 README 复述。
 - 权威性能数据与双机压测规范：[../zlstack/docs/dual-host-benchmark.md](../zlstack/docs/dual-host-benchmark.md)
-- 全自动化压测工具：[../zlstack/scripts/bench/http/run_stepped_bench.sh](../zlstack/scripts/bench/http/run_stepped_bench.sh)
+- 阶梯压测脚本：[../zlstack/scripts/bench/http/run_stepped_bench.sh](../zlstack/scripts/bench/http/run_stepped_bench.sh)
 - 运维与压测脚本总览：[../zlstack/scripts/README.md](../zlstack/scripts/README.md)
 
 ## 许可证
