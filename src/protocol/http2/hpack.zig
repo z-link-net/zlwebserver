@@ -108,8 +108,10 @@ pub const max_table_size: usize = 4096;
 /// 表条目 name/value 为 conn_gpa(allocator) 上的 owned 副本（淘汰/连接关闭即释放）；
 /// 解码输出与 Huffman 临时串走 per-request scratch（arena，随请求 reset 释放）。
 pub const Decoder = struct {
-    /// 动态表（固定数组模拟，新条目在头部）
+    /// 动态表（固定 64 项 ring buffer，逻辑索引 0 = 最新条目）
     dyn_entries: [64]HeaderField = undefined,
+    /// 逻辑索引 0 所在物理槽；逻辑索引 i 位于 (dyn_head + i) % 64
+    dyn_head: usize = 0,
     dyn_count: usize = 0,
     dyn_max_size: usize = max_table_size,
     dyn_current_size: usize = 0,
@@ -137,21 +139,43 @@ pub const Decoder = struct {
         if (s.len > 0) self.allocator.free(s);
     }
 
+    inline fn dynCap(self: *const Decoder) usize {
+        return self.dyn_entries.len;
+    }
+
+    inline fn dynPhys(self: *const Decoder, logical: usize) usize {
+        return (self.dyn_head + logical) & (self.dynCap() - 1);
+    }
+
+    inline fn dynTail(self: *const Decoder) HeaderField {
+        return self.dyn_entries[self.dynPhys(self.dyn_count - 1)];
+    }
+
+    fn evictDynTail(self: *Decoder) void {
+        const tail = self.dynTail();
+        self.release(tail.name);
+        self.release(tail.value);
+        self.dyn_current_size -= entrySize(tail.name, tail.value);
+        self.dyn_count -= 1;
+    }
+
     /// 释放动态表全部 owned 条目（连接关闭 / 超上限清空时调用）。
     pub fn reset(self: *Decoder) void {
-        for (self.dyn_entries[0..self.dyn_count]) |e| {
+        for (0..self.dyn_count) |i| {
+            const e = self.dyn_entries[self.dynPhys(i)];
             self.release(e.name);
             self.release(e.value);
         }
         self.dyn_count = 0;
         self.dyn_current_size = 0;
+        self.dyn_head = 0;
     }
 
     /// 查找动态表条目（索引从 62 开始）
     fn getDynamic(self: *const Decoder, index: usize) ?HeaderField {
         const dyn_index = index -| STATIC_TABLE_SIZE;
         if (dyn_index < self.dyn_count) {
-            return self.dyn_entries[dyn_index];
+            return self.dyn_entries[self.dynPhys(dyn_index)];
         }
         return null;
     }
@@ -175,20 +199,12 @@ pub const Decoder = struct {
 
         // 按字节容量淘汰尾部条目（释放其 owned 副本），直到有足够空间插入新条目
         while (self.dyn_count > 0 and self.dyn_current_size + new_entry_size > self.dyn_max_size) {
-            const tail = self.dyn_entries[self.dyn_count - 1];
-            self.release(tail.name);
-            self.release(tail.value);
-            self.dyn_current_size -= entrySize(tail.name, tail.value);
-            self.dyn_count -= 1;
+            self.evictDynTail();
         }
 
         // 条目数硬上限保护（固定数组大小）
-        if (self.dyn_count >= 64) {
-            const tail = self.dyn_entries[self.dyn_count - 1];
-            self.release(tail.name);
-            self.release(tail.value);
-            self.dyn_current_size -= entrySize(tail.name, tail.value);
-            self.dyn_count -= 1;
+        if (self.dyn_count >= self.dynCap()) {
+            self.evictDynTail();
         }
 
         // 存 owned 副本（不引用 block/scratch，保证跨请求有效）；分配失败则跳过插入（OOM 降级）
@@ -198,13 +214,9 @@ pub const Decoder = struct {
             return;
         };
 
-        // 新条目插入头部（向前移动）
-        var i: usize = self.dyn_count;
-        while (i > 0) {
-            self.dyn_entries[i] = self.dyn_entries[i - 1];
-            i -= 1;
-        }
-        self.dyn_entries[0] = .{ .name = owned_name, .value = owned_value };
+        // 新条目插入逻辑头部（仅移动 head 指针，不搬移既有条目）
+        self.dyn_head = (self.dyn_head + self.dynCap() - 1) & (self.dynCap() - 1);
+        self.dyn_entries[self.dyn_head] = .{ .name = owned_name, .value = owned_value };
         self.dyn_count += 1;
         self.dyn_current_size += new_entry_size;
     }
@@ -399,11 +411,7 @@ pub const Decoder = struct {
         self.dyn_max_size = new_max;
         // 缩小：立即淘汰超额尾部并释放 owned 副本。
         while (self.dyn_count > 0 and self.dyn_current_size > self.dyn_max_size) {
-            const tail = self.dyn_entries[self.dyn_count - 1];
-            self.release(tail.name);
-            self.release(tail.value);
-            self.dyn_current_size -= entrySize(tail.name, tail.value);
-            self.dyn_count -= 1;
+            self.evictDynTail();
         }
         return pos;
     }
@@ -685,4 +693,72 @@ test "hpack: dynamic table size update only allowed at block start" {
 
     try std.testing.expectEqual(@as(usize, 1), try dec.decode(&[_]u8{ 0x20, 0x82 }, &headers));
     try std.testing.expectError(error.HpackInvalidTableUpdate, dec.decode(&[_]u8{ 0x82, 0x20 }, &headers));
+}
+
+test "hpack: dynamic ring table wrap preserves logical index order" {
+    const testing = std.testing;
+    var dec = Decoder.init(testing.allocator);
+    defer dec.reset();
+
+    var name_buf: [16]u8 = undefined;
+    var value_buf: [16]u8 = undefined;
+    for (0..100) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "n{d}", .{i});
+        const value = try std.fmt.bufPrint(&value_buf, "v{d}", .{i});
+        dec.addToDynamic(name, value);
+        try testing.expect(dec.dyn_count <= 64);
+        try testing.expect(dec.dyn_current_size <= dec.dyn_max_size);
+    }
+    try testing.expectEqual(@as(usize, 64), dec.dyn_count);
+
+    // 逻辑索引 0 是最新插入（99），索引 i 是 99-i。
+    for (0..dec.dyn_count) |i| {
+        const entry = dec.getDynamic(STATIC_TABLE_SIZE + i) orelse return error.TestUnexpectedResult;
+        const expected_idx = 99 - i;
+        const expected_name = try std.fmt.bufPrint(&name_buf, "n{d}", .{expected_idx});
+        const expected_value = try std.fmt.bufPrint(&value_buf, "v{d}", .{expected_idx});
+        try testing.expectEqualStrings(expected_name, entry.name);
+        try testing.expectEqualStrings(expected_value, entry.value);
+    }
+}
+
+test "hpack: decoded dynamic header survives later eviction in same block" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dec = Decoder.init(testing.allocator);
+    defer dec.reset();
+    dec.beginRequest(arena.allocator());
+    dec.dyn_max_size = 128;
+    dec.addToDynamic("x-a", "old-value"); // 3+9+32 = 44B
+
+    var block: [256]u8 = undefined;
+    var p: usize = 0;
+    // indexed dynamic entry 62
+    block[p] = 0x80 | 62;
+    p += 1;
+    // literal incremental, name_idx=0, raw name/value
+    block[p] = 0x40;
+    p += 1;
+    const new_name = "x-big-header";
+    const new_value = "v" ** 64;
+    block[p] = @intCast(new_name.len);
+    p += 1;
+    @memcpy(block[p .. p + new_name.len], new_name);
+    p += new_name.len;
+    block[p] = @intCast(new_value.len);
+    p += 1;
+    @memcpy(block[p .. p + new_value.len], new_value);
+    p += new_value.len;
+
+    var headers: [8]HeaderField = undefined;
+    const count = try dec.decode(block[0..p], &headers);
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expectEqualStrings("x-a", headers[0].name);
+    try testing.expectEqualStrings("old-value", headers[0].value);
+    try testing.expectEqualStrings(new_name, headers[1].name);
+    try testing.expectEqualStrings(new_value, headers[1].value);
+    // 新条目 12+64+32=108B 超过 128-44，旧条目被淘汰；旧 header 输出必须仍有效
+    try testing.expectEqualStrings(new_name, dec.getDynamic(62).?.name);
+    try testing.expectEqual(@as(usize, 1), dec.dyn_count);
 }

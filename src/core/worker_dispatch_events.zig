@@ -371,6 +371,23 @@ fn handleSyntheticDownstreamRecv(comptime Net: type, self: anytype, id: u64, ctx
     if (comptime @hasDecl(Net, "rearm")) Net.rearm(id);
 }
 
+/// H1 半包后再驱动一次已缓冲的多描述符数据。
+/// AF_XDP/SHM 零拷贝一次 recvZcTcp 只返回一个描述符；请求跨越多个 TCP
+/// 段时，首个 recv_ready 事件消费首段后 pipeline 进入 ReadRxBuffer 等待
+/// 下一事件。若其余描述符已进入 socket 队列但不再产生新事件，连接会
+/// 永久等待。这里在有挂起字节时做有界再驱动，直到解析推进或 WouldBlock。
+fn redriveBufferedRx(self: anytype, id: u64, ctx: *ctx_mod.RequestContext) bool {
+    if (ctx.is_http2 or ctx.state != .ReadRxBuffer or ctx.rxPendingLen() == 0) return true;
+    var attempts: usize = 0;
+    while (attempts < 8 and ctx.state == .ReadRxBuffer) : (attempts += 1) {
+        const before_len = ctx.rxPendingLen();
+        if (!self.stepPipeline(id, ctx, "recv_ready-redrive")) return false;
+        if (ctx.state != .ReadRxBuffer) break;
+        if (ctx.rxPendingLen() == before_len) break;
+    }
+    return true;
+}
+
 fn handleRecvReadyEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mod.RequestContext, now: i128) void {
     if (ctx.synthetic_upstream and ctx.peer_id == null and
         (ctx.state == .Bridged or ctx.state == .ProxyConnecting))
@@ -387,6 +404,7 @@ fn handleRecvReadyEvent(comptime Net: type, self: anytype, id: u64, ctx: *ctx_mo
     // 驱动 HTTP Pipeline 处理请求
     self.path_diag.pipeline_calls.raw += 1;
     if (!self.stepPipeline(id, ctx, "recv_ready")) return;
+    if (!redriveBufferedRx(self, id, ctx)) return;
     if (ctx.is_http2 and ctx.state != .Close) self.startPendingH2Proxies(id, ctx);
     if (ctx.state == .ProxyConnecting and !ctx.proxy_started) {
         // P2: A 层 beginProxy 标记待建桥 → 缓存请求并发起异步外联
@@ -507,4 +525,73 @@ test "worker_dispatch: conn_map miss closes only non-send_ready events" {
     handleConnMapMiss(MockNet, &self, 8, .{ .typ = .recv_ready, .conn_id = 8 });
     try testing.expectEqual(@as(usize, 1), MockNet.closes);
     try testing.expectEqual(@as(u64, 1), self.path_diag.conn_map_miss.raw);
+}
+
+
+test "worker_dispatch: buffered redrive completes fragmented H1 header after first step" {
+    const pipeline = @import("../pipeline/pipeline.zig");
+    const MockNet2 = struct {
+        var incoming: []const u8 = "";
+        var pos: usize = 0;
+        var sent: [256]u8 = undefined;
+        var sent_len: usize = 0;
+        pub fn reset() void {
+            incoming = "";
+            pos = 0;
+            sent_len = 0;
+        }
+        pub fn feed(bytes: []const u8) void {
+            incoming = bytes;
+            pos = 0;
+        }
+        pub fn recvZc(_: u64) anyerror!@import("../core/test_mock_net.zig").MockNet.ZcBuffer {
+            return error.NotSupported;
+        }
+        pub fn recv(_: u64, out: []u8) anyerror!usize {
+            if (pos >= incoming.len) return error.WouldBlock;
+            const n = @min(out.len, incoming.len - pos);
+            @memcpy(out[0..n], incoming[pos..][0..n]);
+            pos += n;
+            return n;
+        }
+        pub fn releaseZcBuffer(_: *anyopaque) void {}
+        pub fn send(_: u64, data: []const u8) anyerror!usize {
+            const n = @min(data.len, sent.len - sent_len);
+            @memcpy(sent[sent_len..][0..n], data[0..n]);
+            sent_len += n;
+            return n;
+        }
+        pub fn close(_: u64) anyerror!void {}
+    };
+    const MiniSelf = struct {
+        fn stepPipeline(_: *@This(), id: u64, ctx: *ctx_mod.RequestContext, tag: []const u8) bool {
+            _ = id;
+            _ = tag;
+            pipeline.step(MockNet2, ctx) catch return false;
+            return true;
+        }
+    };
+    MockNet2.reset();
+    const full = "GET / HTTP/1.1\r\nHost: x\r\nX-Big: " ++ ("A" ** 200) ++ "\r\n\r\n";
+    const split = 120;
+    var rx: [512]u8 = undefined;
+    var tx: [512]u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = ctx_mod.RequestContext{
+        .id = 77,
+        .arena = arena,
+        .rx_buffer = &rx,
+        .tx_buffer = &tx,
+    };
+    defer ctx.deinit();
+    @memcpy(rx[0..split], full[0..split]);
+    ctx.rx_len = split;
+    ctx.state = .ReadRxBuffer;
+    MockNet2.feed(full[split..]);
+    var self = MiniSelf{};
+    try testing.expect(redriveBufferedRx(&self, 77, &ctx));
+    try testing.expectEqual(ctx_mod.ConnectionState.WriteTxBuffer, ctx.state);
+    try testing.expectEqualStrings("/", ctx.path);
+    try testing.expect(ctx.tx_len > 0);
 }
