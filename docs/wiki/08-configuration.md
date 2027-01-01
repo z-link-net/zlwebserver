@@ -1,6 +1,6 @@
 # 08 — 配置参考
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-31 源码核查；补齐 `enable_0rtt` 行与活跃连接自旋）
 
 > 核对源：[core/config.zig](../../src/core/config.zig)、[core/config_types.zig](../../src/core/config_types.zig)、[core/config_parse.zig](../../src/core/config_parse.zig)、[../../zlwebserver.toml](../../zlwebserver.toml)、[../../src/main.zig](../../src/main.zig) `applyEnvOverrides`。
 
@@ -84,8 +84,8 @@
 | `prefer_hardware_offload` | — | — | **已移除**：加密卸载未接线；旧配置出现时按未知键告警 |
 | `client_auth` | `"off"` | — | `off` / `none` / `require`；`require` 时服务端发送 CertificateRequest 并强制客户端证书 |
 | `client_ca_file` | `""` | — | 客户端证书 CA（PEM，可含多张）；`client_auth=require` 时必填且须可读 |
-| `enable_0rtt` | bool | true | —（开启） | TLS 1.3 0-RTT 早期数据开关（TCP/TLS 与 HTTP/3 下游 native QUIC 服务端）：默认开启，票据携带 `early_data` 扩展，命中票据且 ClientHello 请求时接受早期数据；票据单次消费（binder 校验后原子核销，重放/并发回落完整握手），仍建议仅对幂等请求启用；QUIC 票据 `early_data` 按 RFC 9001 固定 `0xffffffff`、实际由 QUIC 流控限制；可设 `false` 关闭 |
-| `max_early_data` | u32 | 16384 | —（同默认） | TCP/TLS 单张票据允许的 0-RTT 早期数据上限（字节），运行时钳制 ≤65535；HTTP/3 由 QUIC 流控限制 |
+| `enable_0rtt` | true | —（开启） | TLS 1.3 0-RTT 早期数据开关（TCP/TLS 与 HTTP/3 下游 native QUIC 服务端）：默认开启，票据携带 `early_data` 扩展，命中票据且 ClientHello 请求时接受早期数据；票据单次消费（binder 校验后原子核销，重放/并发回落完整握手），仍建议仅对幂等请求启用；QUIC 票据 `early_data` 按 RFC 9001 固定 `0xffffffff`、实际由 QUIC 流控限制；可设 `false` 关闭 |
+| `max_early_data` | `16384` | —（同默认） | TCP/TLS 单张票据允许的 0-RTT 早期数据上限（字节），运行时钳制 ≤65535；HTTP/3 由 QUIC 流控限制 |
 
 mTLS 同时覆盖 TCP/TLS 与 HTTP/3/QUIC（`client_auth=require` 可与 `enable_http3=true` 同时开启；QUIC 侧在 EE 后发送 CertificateRequest，校验客户端 Certificate/CertificateVerify/Finished）。客户端证书支持 X.509 EC/RSA/Ed25519 与实验性 ML-DSA-65（ML-DSA 走 `client_ca_file` 锚点路径）；CertificateRequest 不携带 CA 名称提示。CA 在启动期预加载为信任库，握手只做内存校验；mTLS 模式/CA 变更需重启（QUIC 站点证书热加载会保留 mTLS 配置）。
 
@@ -321,7 +321,7 @@ allow_unknown_peer = false
 
 ## 10. 环境变量覆盖（实测 grep 汇总）
 
-共 62 个 `ZLWEBSERVER_*` 名字（含 `ZLWEBSERVER_CONFIG` / `ZLWEBSERVER_CONFIG_FILE` 两个定位项）。
+共 66 个 `ZLWEBSERVER_*` 名字（含 `ZLWEBSERVER_CONFIG` / `ZLWEBSERVER_CONFIG_FILE` 两个定位项）。
 
 | 变量 | 作用点 | 默认 |
 |------|--------|------|

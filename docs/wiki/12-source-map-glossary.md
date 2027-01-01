@@ -1,12 +1,12 @@
 # 12 — 源码地图与术语表
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-31 源码核查）
 
 > 行数实测（`wc -l`）；接线状态判据：生产数据面是否存在调用方（grep 实测），与 [01-项目概览](01-overview.md) §3 一致。
 >
-> 口径说明：本页逐文件行数为 2026-12-05 快照；最新总量为 **114 个 .zig 文件 / 24,766 行**（2026-12-14 源码核查，`find src -name '*.zig' | wc -l`），与各分节小计可能存在少量差异，以 Home 与概览页口径为准。
+> 口径说明：本页逐文件行数为 2026-12-05 快照；最新总量为 **160 个 .zig 文件 / 54,401 行**（2026-12-31 源码核查，`find src -name '*.zig' | wc -l`），与各分节小计可能存在少量差异，以 Home 与概览页口径为准。
 
-## 1. 全量源码地图（114 文件 / 24,766 行）
+## 1. 全量源码地图（160 文件 / 54,401 行；分节为历史快照）
 
 > 注：本页行数为当前源码全量重测（2026-12-05）。为打破循环依赖新增 `core/worker_base.zig` 与 `core/worker_ops_test.zig`；为控制文件规模将配置测试拆到 `core/config_test.zig`；为收敛 H1/H2/H3 重复预检新增 `filter/preflight.zig`；入口层 `main.zig` 拆为 `main_env.zig`（环境/配置）、`main_boot.zig`（启动装配）、`main_lifecycle.zig`（信号/主循环/关停）、`main_test.zig`（测试）；`pipeline.zig` 的采样/阶段时钟等冷辅助外提为 `pipeline_stats.zig`，测试外提为 `pipeline_test.zig`（热路径状态机不跨文件）。`io.zig`、`logger_thread.zig`、`sm_crypto.zig`、`plugins.zig`、`task_pool.zig` **保留为未接线模块**（无生产调用方；已纳入 `main.zig` 测试聚合的编译见证，见 §1.1 说明）。原 `comptime/dummy_zlquic.zig` 桩与未使用的 `build_options_witness.zig` 已删除，QUIC 凭证加载在 `core/quic_credentials.zig`。P3 进一步拆分：`config.zig` 的值类型外提为 `core/config_types.zig`；`tls_engine.zig` 的握手/记录层/测试分别外提为 `tls_engine_handshake.zig`、`tls_engine_io.zig`、`tls_engine_test.zig`；`pipeline_test.zig` 与 `worker_test.zig` 共用 `core/test_mock_net.zig`。随后 P0/P1 继续拆分：解耦 accept/出站、UDP 路由、HTTP/2 session（constants/stream/response/frames）与 pipeline 的 TLS/H2 冷分支外提。
 
@@ -154,7 +154,7 @@
 | [utils/cache_align.zig](../../src/utils/cache_align.zig) | 16 | 缓存行对齐 |
 | [utils/ring_buffer.zig](../../src/utils/ring_buffer.zig) | 16 | zlcore ring re-export |
 
-> 分节合计（2026-12-05 快照）：1,102（根，6 文件）+ 10,668（core，53 文件）+ 1,572（pipeline，7 文件）+ 598（router，2 文件）+ 4,398（protocol，18 文件）+ 1,734（handler，7 文件）+ 1,311（filter，8 文件）+ 763（observability，4 文件）+ 284（utils，4 文件）= **22,430 行 / 109 文件**；2026-12-14 全量重测为 **24,766 行 / 114 文件**。复跑：`find src -name '*.zig' | xargs wc -l | tail -1`。
+> 分节合计（2026-12-05 快照）：1,102（根，6 文件）+ 10,668（core，53 文件）+ 1,572（pipeline，7 文件）+ 598（router，2 文件）+ 4,398（protocol，18 文件）+ 1,734（handler，7 文件）+ 1,311（filter，8 文件）+ 763（observability，4 文件）+ 284（utils，4 文件）= **22,430 行 / 109 文件**；2026-12-31 全量重测为 **54,401 行 / 160 文件**。复跑：`find src -name '*.zig' | xargs wc -l | tail -1`。
 
 ## 2. 非源码资产
 

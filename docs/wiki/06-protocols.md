@@ -1,6 +1,6 @@
 # 06 — 协议栈
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-31 源码核查；§4.2 已核对 `tx_pending`）
 
 > 核对源：[protocol/http1/](../../src/protocol/http1/)、[protocol/http2/](../../src/protocol/http2/)、[protocol/http3/](../../src/protocol/http3/)、[protocol/tls/](../../src/protocol/tls/)。测试分布实测：protocol 目录命名测试 58 个（http1=12、http2=35、http3=9、tls=2）。
 
@@ -65,12 +65,16 @@ HEAD 请求三协议均只回头部：H1 由 pipeline 的 `trimBodyForHead` 裁�
 ### 4.1 TlsEngine 结构
 
 - 64 分片（`NUM_SHARDS = 64`，`TlsShard` 各持锁与连接表）；TLS 引擎指针收敛到 `core/server_context.zig`；pipeline 经 `ctx.server_ctx` + `tls_engine.engineFor` 访问，main 通过 `ServerInstance` 用 `setEngineFor(instance.ctx, engine)` 注入实例引擎；`currentEngine/setEngine` 仅保留进程级兼容入口。
-- 生命周期 API（实测）：`setup / isTls / isEstablished / getAlpn / isPeerClosed / handleHandshake / decrypt / encryptAndSend / removeConn`。
+- 生命周期 API（实测）：`setup / isTls / isEstablished / getAlpn / isPeerClosed / handleHandshake / decrypt / encryptAndSend / flushPendingTx / removeConn`。
 - 入向记录上限 `MAX_RECORD_WIRE = 16384 + 2048`（RFC 8446 §5.2 明文上限 + legacy record 裕量），超限 `error.TlsRecordTooLarge`。
 
-### 4.2 大响应分片（P1-fix，`encryptAndSend`）
+### 4.2 大响应分片与 `tx_pending` 滞留冲刷
 
-`encryptAndSend` 按 `MAX_RECORD_PLAIN = 16384` 逐条 record 分片加密发送；旧实现整段一次性交给固定缓冲，明文 >16384B 时 `encryptRecord` 失败导致大 HTTPS 响应截断、连接中断 —— README 所述「>16KB 大响应分片已修复」即此处。
+`encryptAndSend` 按 `MAX_RECORD_PLAIN = 16384` 逐条 record 分片加密发送；旧实现整段一次性交给固定缓冲，明文 >16384B 时 `encryptRecord` 失败导致大 HTTPS 响应截断、连接中断。
+
+2026-12-27（commit `f189af5`）起 `encryptAndSend` 返回 `SendOutcome{consumed, pending}`：每连接 `tx_pending` 至多滞留当前未写完的一条 TLS record 剩余密文（下次 `encryptAndSend` 先冲刷，期间不再追加新 record）：当底层 `write` 返回 `WouldBlock`/部分写时，剩余密文滞留而不是丢弃或报错；`send_ready` 事件与 TLS 响应写路径先调用 `flushPendingTx` 冲刷滞留密文，再继续新数据。已接入 `pipeline_tls`、`worker_ops_send`、`100 Continue`、流式文件与 H2 代理路径，避免 WouldBlock 导致 H2 连接关闭或 `drain_incomplete`。
+
+2026-12-31（commit `0d4c80a`）为 TLS 连接新增 AES-GCM key schedule/GHASH 预计算缓存，减少连接切换/加解密切换时的重复密钥上下文准备。
 
 ### 4.3 密码套件（[zlcore tls_record.zig](../../../zlcore/src/impl/tls/tls_record.zig) 套件枚举实测）
 

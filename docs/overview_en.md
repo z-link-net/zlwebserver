@@ -1,6 +1,6 @@
 # zlwebserver — English Overview
 
-Status: CURRENT (aligned with the Chinese Wiki, 2026-12-11 source audit).
+Status: CURRENT (aligned with the Chinese Wiki, 2026-12-31 source audit).
 
 zlwebserver is an HTTP server built on the **zlcore** abstraction layer. The network
 backend is injected through zlcore's socket trait, so the same server can run on a
@@ -21,7 +21,7 @@ This file is a short English entry point. The Chinese [Wiki](wiki/Home.md) is th
 | Proxy | Reverse proxy + round-robin LB, async bridge, health checks (`proxy.enabled=false` by default) |
 | Static files | FileCache with startup mmap warm-up; `sendfile(2)` on POSIX plaintext H1 |
 
-Scale (2026-12-14): `src/` contains 114 Zig files / 24,766 lines and 306 top-level
+Scale (2026-12-31): `src/` contains 160 Zig files / 54,401 lines and 582 top-level
 tests. `build.zig.zon` depends only on `zlcore`.
 
 ## 2. Build

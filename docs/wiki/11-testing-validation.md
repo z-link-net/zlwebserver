@@ -1,6 +1,6 @@
 # 11 — 测试与验证指南
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-31 源码核查）
 
 > 实测环境：Zig 0.16.0；统计命令与结果均在本机复跑。回归方法论参见仓库级 [AGENTS.md](../../../AGENTS.md) 的测试入口与各仓 `zig build test` 门禁。
 
@@ -31,7 +31,7 @@
 | observability/ | 27 |
 | **合计（命名测试）** | **283** |
 
-另有 2 个匿名 `test {` 块（[main.zig](../../src/main.zig) 测试聚合块、[utils/mpsc_queue.zig](../../src/utils/mpsc_queue.zig) 匿名测试）→ 顶层共 **306 个 test 块**（2026-12-14 源码核查）。具体通过/跳过数量随构建后端与 zlstackd 是否运行而变化，以本地 `zig build test` 输出为准。
+另有 2 个匿名 `test {` 块（[main.zig](../../src/main.zig) 测试聚合块、[utils/mpsc_queue.zig](../../src/utils/mpsc_queue.zig) 匿名测试）→ 顶层共 **582 个 test 块**（2026-12-31 源码核查：580 命名 + 2 匿名；`src/` 160 文件 / 54,401 行）。具体通过/跳过数量随构建后端与 zlstackd 是否运行而变化，以本地 `zig build test` 输出为准。
 
 复现命令：
 

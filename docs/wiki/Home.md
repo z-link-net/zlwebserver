@@ -1,10 +1,10 @@
 # zlwebserver Wiki 首页
 
-状态：CURRENT（2026-12-11 源码核查）
+状态：CURRENT（2026-12-31 源码核查）
 
 基于 zlcore 抽象层、可运行于用户态网络后端的 HTTP 服务器（A+B+C 混合架构）。
 
-> 本 Wiki 全部基于源码实测编写（Zig 0.16.0，2026-12-11 源码核查）。量化数据均可通过文中给出的命令复现；
+> 本 Wiki 全部基于源码实测编写（Zig 0.16.0，2026-12-31 源码核查）。量化数据均可通过文中给出的命令复现；
 > 未实现/未接线能力在 [12-源码地图与术语表](12-source-map-glossary.md) 中逐文件标注，负面清单汇总于 [15-限制与路线图](15-limitations-roadmap.md)。
 
 ## 文档目录
@@ -39,14 +39,14 @@
 
 ## 项目速览（实测数据）
 
-- 源码规模：`src/` 下 **114 个 .zig 文件、24,766 行**（`find src -name '*.zig' | xargs wc -l`）
-- 顶层测试：**306 个**（304 个命名测试 + 2 个匿名 `test {` 块）
+- 源码规模：`src/` 下 **160 个 .zig 文件、54,401 行**（`find src -name '*.zig' | wc -l` / `xargs wc -l`，2026-12-31）
+- 顶层测试：**582 个**（580 个命名测试 + 2 个匿名 `test {` 块，2026-12-31）
 - 本 Wiki：**27 页**（`docs/wiki/*.md`）
 - 依赖边：`build.zig.zon` 仅依赖 `zlcore`；2026-12 起不再直接依赖/链接 zlstack、zlquic，源码中无 `@import("zlstack")`、无 `extern fn`（QUIC 类型由 zlcore 单向拉入）
 - 生产路由：`/`、`/api/status`、`/echo` 三条精确路由 + 代理前缀 + 静态回退
 - 后端：zlstack（user / user-direct / decoupled）与 posix 内核栈容灾，配置文件 `driver` 键切换（未配置时兼容 `ZLWEBSERVER_DRIVER`）
 - 协议：HTTP/1.1 / HTTP/2 / HTTP/3(QUIC) / TLS 1.3（纯 Zig，已移除 OpenSSL）
-- 配置：`Config` 顶层 22 字段；34 个 `ZLWEBSERVER_*` 环境变量名（含 `ZLWEBSERVER_CONFIG` / `ZLWEBSERVER_CONFIG_FILE` 两个定位项）
+- 配置：`Config` 顶层字段见 [08](08-configuration.md)；66 个 `ZLWEBSERVER_*` 环境变量名（含 `ZLWEBSERVER_CONFIG` / `ZLWEBSERVER_CONFIG_FILE` 两个定位项）
 
 > 阅读建议：先看 [01-项目概览](01-overview.md) 建立全局认识；调用方看 [16-对外 HTTP 接口参考](16-http-api-reference.md)；从旧版本/旧文档迁移看 [19](19-migration-compatibility.md)；二次开发者直达 [13-开发者接口与扩展契约](13-api-extension.md) 与 [25-开发指南](25-development-guide.md)；选型/上线前必读 [15-限制与路线图](15-limitations-roadmap.md) 与 [20-安全加固基线](20-security-hardening.md)；容量评估看 [18](18-performance-capacity.md)；异常排障直接翻 [17-故障排查手册](17-troubleshooting.md)；深入理解解耦架构看 [21](21-decoupled-adapter-internals.md)、内存管理看 [22](22-memory-management.md)、并发原语看 [23](23-concurrency-primitives.md)、容错机制看 [24](24-error-handling-resilience.md)。
 
