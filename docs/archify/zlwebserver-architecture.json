@@ -1,0 +1,285 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "zlwebserver 架构",
+    "locale": "zh-CN",
+    "output": "docs/archify/zlwebserver-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/z-link-net/zlwebserver",
+      "provider": "github",
+      "revision": "7c0f2e409e71d027097d8b42b538fcc9408bc879"
+    },
+    "views": [
+      {
+        "id": "pipeline",
+        "label": "请求流水线",
+        "focus": [
+          "worker",
+          "pipeline",
+          "protocols",
+          "tls",
+          "router",
+          "filters"
+        ],
+        "note": "Worker 驱动的 Pipeline 状态机。"
+      },
+      {
+        "id": "stack",
+        "label": "软件栈",
+        "focus": [
+          "entry",
+          "worker",
+          "zlcore",
+          "backend",
+          "client"
+        ],
+        "note": "从入口到网络后端的分层。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "client",
+      "type": "external",
+      "label": "客户端",
+      "sublabel": "HTTP/1.1 · HTTP/2 · HTTP/3"
+    },
+    {
+      "id": "entry",
+      "type": "backend",
+      "label": "入口与配置",
+      "sublabel": "main · main_boot · config",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "worker",
+      "type": "backend",
+      "label": "Worker 事件循环",
+      "sublabel": "epoll · worker_dispatch",
+      "emphasis": true,
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 53
+        },
+        {
+          "path": "src/core/worker.zig",
+          "line": 31
+        }
+      ]
+    },
+    {
+      "id": "pipeline",
+      "type": "backend",
+      "label": "Pipeline 状态机",
+      "sublabel": "Accept → Parse → Route → Write",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 21
+        }
+      ]
+    },
+    {
+      "id": "protocols",
+      "type": "backend",
+      "label": "协议解析器",
+      "sublabel": "HTTP/1.1 · H2 · H3",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "tls",
+      "type": "security",
+      "label": "TLS Engine",
+      "sublabel": "handshake · record · tx_pending",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "router",
+      "type": "backend",
+      "label": "路由与处理器",
+      "sublabel": "router · static · proxy",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "filters",
+      "type": "security",
+      "label": "Filter 链",
+      "sublabel": "preflight · guard · firewall · rate_limit",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "zlcore",
+      "type": "backend",
+      "label": "zlcore 门面",
+      "sublabel": "socket trait · QUIC · utils",
+      "sources": [
+        {
+          "path": "docs/wiki/03-architecture.md",
+          "line": 7
+        }
+      ]
+    },
+    {
+      "id": "backend",
+      "type": "external",
+      "label": "网络后端",
+      "sublabel": "zlstack / posix"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "zlwebserver 进程",
+      "wraps": [
+        "entry",
+        "worker",
+        "pipeline",
+        "protocols",
+        "tls",
+        "router",
+        "filters",
+        "zlcore"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "外部",
+      "wraps": [
+        "client",
+        "backend"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "client-worker",
+      "from": "client",
+      "to": "worker",
+      "label": "连接与报文",
+      "variant": "emphasis"
+    },
+    {
+      "id": "entry-worker",
+      "from": "entry",
+      "to": "worker",
+      "label": "配置 / 启动",
+      "variant": "default"
+    },
+    {
+      "id": "worker-pipeline",
+      "from": "worker",
+      "to": "pipeline",
+      "label": "事件驱动",
+      "variant": "emphasis"
+    },
+    {
+      "id": "pipeline-protocols",
+      "from": "pipeline",
+      "to": "protocols",
+      "label": "解析 / 序列化",
+      "variant": "default"
+    },
+    {
+      "id": "pipeline-tls",
+      "from": "pipeline",
+      "to": "tls",
+      "label": "TLS 加解密",
+      "variant": "default"
+    },
+    {
+      "id": "pipeline-filters",
+      "from": "pipeline",
+      "to": "filters",
+      "label": "请求过滤",
+      "variant": "default"
+    },
+    {
+      "id": "pipeline-router",
+      "from": "pipeline",
+      "to": "router",
+      "label": "路由分发",
+      "variant": "default"
+    },
+    {
+      "id": "router-pipeline",
+      "from": "router",
+      "to": "pipeline",
+      "label": "响应回写",
+      "variant": "default"
+    },
+    {
+      "id": "worker-zlcore",
+      "from": "worker",
+      "to": "zlcore",
+      "label": "socket / event loop",
+      "variant": "default"
+    },
+    {
+      "id": "zlcore-backend",
+      "from": "zlcore",
+      "to": "backend",
+      "label": "posix / zlstack",
+      "variant": "default"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "三层软件栈",
+      "items": [
+        "业务层 HTTP/TLS/Handlers",
+        "core 框架层调度/队列/内存池",
+        "zlcore 抽象层与 zlstack/posix 后端"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "A+B+C 混合架构",
+      "items": [
+        "A：Layered 过滤器与处理器",
+        "B：Pipeline 零拷贝状态机",
+        "C：Comptime 解析器与路由器"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "关键决策",
+      "items": [
+        "Worker(comptime Net: type) 泛型后端注入",
+        "解耦模式 A+B 分离 worker 与 shard",
+        "数据面禁阻塞；健康检查独立线程"
+      ]
+    }
+  ]
+}
