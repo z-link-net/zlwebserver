@@ -52,7 +52,7 @@
 
 ## 相关外部文档
 
-- 中文速览：[../overview.md](../overview.md)
+- 中文速览：[../index.md](../index.md)
 - 英文概览（English overview）：[../overview_en.md](../overview_en.md)
 - 原设计文档（保留）：[../08_proxy_wiring_design.md](../08_proxy_wiring_design.md)（代理/WS/gRPC 接线设计稿，TARGET）
 - 旧编号文档（`01_guide` / `02_architecture` / `04_config` / `06_operations` / `07_tuning` / `api-alignment` / `flow-request-pipeline` 中英共 14 篇）已移除：内容与 Wiki 重合且部分命令/模块已漂移，统一以本 Wiki 为唯一事实来源。

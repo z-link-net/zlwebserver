@@ -1,5 +1,7 @@
 # zlwebserver — 中文速览
 
+> 架构图：[archify/zlwebserver-architecture.html](archify/zlwebserver-architecture.html)
+
 状态：CURRENT（与中文 Wiki 对齐，2026-12-31 源码核查）。
 
 zlwebserver 是基于 **zlcore** 抽象层构建的 HTTP 服务器：网络后端通过 zlcore 的 socket trait
