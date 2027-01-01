@@ -108,7 +108,7 @@ zlwebserver -d /etc/zlwebserver
 
 - zlwebserver 可与 `zlstackd` 多实例并行部署；具体性能数字以联调口径为准，不在 README 复述。
 - 权威性能数据与双机压测规范：[../zlstack/docs/dual-host-benchmark.md](../zlstack/docs/dual-host-benchmark.md)
-- 全自动化压测工具：[../zlstack/scripts/bench/http/run_stepped_bench.sh](../zlstack/scripts/bench/http/run_stepped_bench.sh)
+- 阶梯压测脚本：[../zlstack/scripts/bench/http/run_stepped_bench.sh](../zlstack/scripts/bench/http/run_stepped_bench.sh)
 - 运维与压测脚本总览：[../zlstack/scripts/README.md](../zlstack/scripts/README.md)
 
 ## 许可证

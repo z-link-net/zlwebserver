@@ -91,17 +91,17 @@ mTLS 同时覆盖 TCP/TLS 与 HTTP/3/QUIC（`client_auth=require` 可与 `enable
 
 段名兼容 `[server.tls]`（config.zig `parseLine`）。
 
-### 5.1 工业界最佳实践与设计推荐矩阵
+### 5.1 推荐配置与设计建议矩阵
 
 | 协议特性 | HTTP/2 (h2 / h2c) | HTTP/3 (h3) | 推荐处理策略 |
 | :--- | :--- | :--- | :--- |
 | **标准模式** | 支持 h2 (TLS) 和 h2c (Cleartext) | 仅支持 TLS 1.3 (无明文模式) | 差异化对待 |
 | **浏览器行为** | 强制要求 TLS (走 ALPN) | 强制要求 TLS 1.3 | 针对公网外网必须上 TLS |
 | **内网/微服务** | 普遍使用 h2c (gRPC / Service Mesh) | 暂无主流明文形态 | H2 需保障内网连通性 |
-| **TLS 缺失时的推荐策略** | 允许启动，自动走 h2c 明文模式 | 禁止启动，给出明确友好的配置报错 | 彻底消除配置黑盒 |
+| **TLS 缺失时的推荐策略** | 允许启动，自动走 h2c 明文模式 | 禁止启动，给出明确友好的配置报错 | 明确配置行为与错误提示 |
 
 - **HTTP/3 启动阻断机制 (Fail-Fast)**：若 `enable_http3 = true` 但未开启 `[tls].enabled = true`，或证书私钥文件缺失，进程启动与热加载将立即阻断，打印结构化 RFC 9000/9001 诊断横幅并返回 `error.Http3RequiresTls` / `error.TlsCertFileNotFound`。
-- **HTTP/2 明文独立性**：当 `enable_http3 = false` 且 `tls.enabled = false` 时，HTTP/2 可通过直接连接前奏（Prior Knowledge）正常工作于明文 `h2c` 模式，响应头彻底清除 `Alt-Svc` 头部，避免诱导客户端升级至不可达的 QUIC。
+- **HTTP/2 明文独立性**：当 `enable_http3 = false` 且 `tls.enabled = false` 时，HTTP/2 可通过直接连接前奏（Prior Knowledge）正常工作于明文 `h2c` 模式，响应头不输出 `Alt-Svc` 头部，避免诱导客户端升级至不可达的 QUIC。
 
 ## 6. `[proxy]`（默认全关，fail-safe）
 
